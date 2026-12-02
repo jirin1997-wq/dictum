@@ -23,7 +23,9 @@ enum UIRender {
             if let previousTab { UserDefaults.standard.set(previousTab, forKey: "overviewTab") }
             else { UserDefaults.standard.removeObject(forKey: "overviewTab") }
         }
-        let model = AppModel()
+        // Built only when a view needs it: AppModel.init reads the keychain, which can wait on a password prompt
+        // and stall a render that needs no model (the feedback sheet).
+        lazy var model = AppModel()
         // DICTUM_RENDER_EXPAND=browser opens that row of the Overview usage card.
         if let kind = ProcessInfo.processInfo.environment["DICTUM_RENDER_EXPAND"] {
             OverviewState.shared.expanded = InsightsView.AppKind.allCases.first { "\($0)" == kind }
@@ -116,6 +118,25 @@ enum UIRender {
                 LauncherState.shared.stopNotice = .init(title: L10n.t("Notetaker zastaven"), detail: L10n.t("Hovor skončil."),
                                                         done: variant != "launcher-stopping", resumable: variant == "launcher-resume")
                 part = AnyView(LauncherView(model: model).background(Color(white: 0.85)))
+            // The feedback sheet with sample text, on the window canvas as a sheet would sit.
+            case "feedback":
+                let draft = FeedbackDraft.shared
+                draft.kind = .bug
+                draft.message = "Při diktování do Outlooku se občas vloží jen polovina textu. Stalo se mi to dnes dvakrát."
+                draft.name = "Jiří"
+                draft.includeDiagnostics = true
+                // The preview open, with a sample attachment, so its look is in the PNG too.
+                draft.showAttachment = true
+                draft.attachment = FeedbackDiagnostics.redact([
+                    "2026-12-02 10:00:00.000 [start] verze 0.9 session=AB12 pid=4242",
+                    "2026-12-02 10:00:04.000 [tep] paměť=200 MB nahrávání=false soubor=- hovor=-",
+                    "2026-12-02 10:01:12.000 [diktát] zahozen šum, znaků 64 rms=0.0003 délka=4.2 s začátek=\"Ahoj\"",
+                ]).joined(separator: "\n")
+                // Natural height, as the real sheet sizes itself, not stretched to the canvas.
+                part = AnyView(FeedbackSheet(cancel: {}, submit: { _, _, _, _, _ in })
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.2), radius: 16, y: 6))
             default: part = AnyView(Text("unknown variant"))
             }
             root = AnyView(part.environment(\.font, .custom("Inter", size: 14))

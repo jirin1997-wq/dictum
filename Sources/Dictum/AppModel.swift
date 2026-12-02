@@ -536,6 +536,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelReady = false
     @Published private(set) var modelStatus = L10n.t("Načítám model…")
     @Published var lastDictation: String = ""
+    /// The "Zpětná vazba" sheet over the main window (sidebar row and menu bar item).
+    @Published var showFeedback = false {
+        // Every entry point (sidebar, menu bar) opens it with "Přiložit diagnostiku" off again.
+        didSet { if showFeedback, !oldValue { FeedbackDraft.shared.prepareForOpening() } }
+    }
     /// Recent dictations, newest first.
     @Published private(set) var history: [DictationEntry] = DictationHistory.load()
     /// The transcript as it was shown before the user's edit, to learn corrections from the diff.
@@ -885,6 +890,10 @@ final class AppModel: ObservableObject {
         }
 
         refreshMeetings()
+        // Feedback written while sending was off or the network was down goes out now, off the main thread.
+        Task.detached(priority: .utility) {
+            await FeedbackFlusher.shared.flush(.standard, sender: FeedbackSending.resolve())
+        }
         // Once per version of the cleanup: older transcripts get the same cleanup as new ones (backups kept as .orig).
         migrateTitleOrigins()
         repairPlaceholderTitles()
@@ -2032,6 +2041,54 @@ final class AppModel: ObservableObject {
         section = .settings
     }
 
+    /// Menu bar → "Napsat zpětnou vazbu…": the main window comes forward on the page it was on, with the sheet over it.
+    func openFeedback() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+        showFeedback = true
+    }
+
+    /// Saves the feedback to the outbox first, then tries to send everything waiting. File IO and the log read
+    /// run off the main thread; the toast says whether the item went out or waits for sending to be set up.
+    /// `shownDiagnostics`: the attachment the user previewed in the sheet; that exact text is sent, not a fresh read.
+    func submitFeedback(kind: FeedbackItem.Kind, message: String, name: String, includeDiagnostics: Bool,
+                        shownDiagnostics: String? = nil) {
+        showFeedback = false
+        enum Outcome { case notSaved, waitingForSetup, waitingForRetry, sent }
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> Outcome in
+                let diagnostics = includeDiagnostics ? (shownDiagnostics ?? FeedbackDiagnostics.attachment()) : nil
+                let item = FeedbackItem.make(kind: kind, message: message, name: name, diagnostics: diagnostics)
+                let outbox = FeedbackOutbox.standard
+                do {
+                    try outbox.save(item)
+                    Diagnostics.log("zpětná vazba", "uložena \(FeedbackOutbox.fileName(for: item)), diagnostika=\(item.diagnostics != nil)")
+                } catch {
+                    Diagnostics.log("zpětná vazba", "uložení selhalo: \(error.localizedDescription)")
+                    return .notSaved
+                }
+                guard let sender = FeedbackSending.resolve() else { return .waitingForSetup }
+                await FeedbackFlusher.shared.flush(outbox, sender: sender)
+                // Sent when the file left the outbox; otherwise it waits there for the next launch.
+                return outbox.pending().contains { $0.item.id == item.id } ? .waitingForRetry : .sent
+            }.value
+            guard let self else { return }
+            switch outcome {
+            case .notSaved:
+                panels.showToast(title: L10n.t("Zpětnou vazbu se nepodařilo uložit"),
+                                 message: L10n.t("Zkus to prosím znovu."), primary: nil, secondary: nil)
+            case .waitingForSetup:
+                panels.showToast(title: L10n.t("Díky za zpětnou vazbu"),
+                                 message: L10n.t("Uloženo. Odešle se, jakmile bude sběr zapnutý."), primary: nil, secondary: nil)
+            case .waitingForRetry:
+                panels.showToast(title: L10n.t("Díky za zpětnou vazbu"),
+                                 message: L10n.t("Uloženo. Odeslání zkusím znovu při příštím spuštění."), primary: nil, secondary: nil)
+            case .sent:
+                panels.showToast(title: L10n.t("Díky za zpětnou vazbu"), message: L10n.t("Odesláno."), primary: nil, secondary: nil)
+            }
+        }
+    }
+
     /// Rewrites the text selected in the front app with a transform and pastes the result over it.
     func runTransform(_ transform: Transform) {
         func toast(_ title: String, _ message: String) {
@@ -2882,7 +2939,7 @@ final class AppModel: ObservableObject {
                 let text = usedSnippet ? snippetText : WritingStyle.apply(snippetText, app: app)
                 // Nobody spoke (silence, keyboard tapping, music): the recognizer's stock phrase is not pasted.
                 if DictationNoise.isNoise(text, samples: samples) {
-                    Diagnostics.log("diktát", "zahozen tichý přepis, znaků \(text.count) rms=\(String(format: "%.4f", DictationNoise.rms(samples)))")
+                    Diagnostics.log("diktát", "zahozen tichý přepis, znaků \(text.count) rms=\(String(format: "%.4f", DictationNoise.rms(samples))) délka=\(String(format: "%.1f", Double(samples.count) / 16_000)) s")
                     panels.showToast(title: L10n.t("Nic jsem nevložil"),
                                      message: L10n.t("Nezachytil jsem žádnou řeč."),
                                      primary: nil, secondary: nil)
@@ -2894,7 +2951,10 @@ final class AppModel: ObservableObject {
                     let words = text.lowercased().split(whereSeparator: { !$0.isLetter })
                     let unique = words.isEmpty ? 1 : Double(Set(words).count) / Double(words.count)
                     let start = String(text.prefix(160)).replacingOccurrences(of: "\n", with: " ")
-                    Diagnostics.log("diktát", "zahozen šum, znaků \(text.count) komprese=\(String(format: "%.2f", RuleSummarizer.compressionRatio(text))) unikátní=\(String(format: "%.2f", unique)) halucinace=\(Notetaker.isHallucination(text)) začátek=\"\(start)\"")
+                    // rms and length tell a microphone that delivered silence from a recognizer that looped on real speech.
+                    let rms = String(format: "%.4f", DictationNoise.rms(samples))
+                    let seconds = String(format: "%.1f", Double(samples.count) / 16_000)
+                    Diagnostics.log("diktát", "zahozen šum, znaků \(text.count) komprese=\(String(format: "%.2f", RuleSummarizer.compressionRatio(text))) unikátní=\(String(format: "%.2f", unique)) halucinace=\(Notetaker.isHallucination(text)) rms=\(rms) délka=\(seconds) s začátek=\"\(start)\"")
                     panels.showToast(title: L10n.t("Nic jsem nevložil"),
                                      message: L10n.t("Přepis vypadal jako šum (opakující se slova). Zkus to znovu."),
                                      primary: nil, secondary: nil)

@@ -13,6 +13,9 @@ REPO="$(/usr/libexec/PlistBuddy -c "Print :DictumUpdateRepo" "$PLIST")"
 [[ "$REPO" == */* ]] || { echo "Set DictumUpdateRepo in $PLIST first (owner/name)."; exit 1; }
 
 [[ -z "$(git status --porcelain)" ]] || { echo "Commit your changes first (git status is not clean)."; exit 1; }
+# A release without the feedback token would leave colleagues' feedback stuck in their outbox.
+security find-generic-password -a dictum -s dictum-feedback-token >/dev/null 2>&1 || {
+    echo "Feedback token missing: security add-generic-password -U -a dictum -s dictum-feedback-token -w"; exit 1; }
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST"

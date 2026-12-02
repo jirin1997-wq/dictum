@@ -11,6 +11,7 @@ rozpoznání mluvčích, a volitelně souhrny přes lokální model v Ollamě. N
 - **Mluvčí:** učí se hlasy, pojmenuje lidi z dřívějších schůzek, odliší ozvěnu z reproduktoru.
 - **Souhrny a názvy:** přes Ollamu (gemma3:4b) na Macu, název schůzky z kalendáře Outlooku nebo ze souhrnu.
 - **Hledání** napříč schůzkami a konektor pro Claude (MCP).
+- **Zpětná vazba** přímo v aplikaci (levý panel nebo menu lišta), volitelně s anonymizovanou diagnostikou.
 
 ## Instalace
 
@@ -35,6 +36,11 @@ scripts/release.sh 0.2 "Co je nového"       # nové vydání na GitHubu (gh aut
 ```
 
 Vydání musí být vždy podepsaná stejným certifikátem: aktualizace v aplikaci jinak novou verzi odmítne.
+
+Zpětná vazba chodí jako issues do soukromého repozitáře (`DictumFeedbackEndpoint` v Info.plist). Token s právem
+jen na Issues je uložený v Klíčence (`security add-generic-password -U -a dictum -s dictum-feedback-token -w`)
+a `make-app.sh` ho vloží až do sestavené aplikace. Bez něj se zprávy drží v `feedback/outbox` a odešlou se z další
+verze, která token má.
 
 ## Licence a třetí strany
 

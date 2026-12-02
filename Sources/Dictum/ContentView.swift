@@ -95,6 +95,12 @@ struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .tint(Theme.accentDeep) // selection highlight and controls use the palette, not system blue
+        .sheet(isPresented: $model.showFeedback) {
+            FeedbackSheet(cancel: { model.showFeedback = false }) { kind, message, name, includeDiagnostics, shownDiagnostics in
+                model.submitFeedback(kind: kind, message: message, name: name, includeDiagnostics: includeDiagnostics,
+                                     shownDiagnostics: shownDiagnostics)
+            }
+        }
     }
 
     @ViewBuilder
@@ -208,11 +214,35 @@ struct Sidebar: View {
                     .padding(.bottom, 8)
                 sidebarRow(.settings)
                 sidebarRow(.help)
+                feedbackLabel
                 versionLabel
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
+    }
+
+    /// Small text row above the version, same weight as the version: present, but not a main section.
+    private var feedbackLabel: some View {
+        Button {
+            model.showFeedback = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left")
+                    .font(.system(size: 11, weight: .medium))
+                // Short, so it stays one line in the narrowest sidebar; the full wording is in the tooltip.
+                Text(L10n.t("Zpětná vazba"))
+                    .lineLimit(1)
+            }
+            .font(.fig(12))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.t("Nahlásit chybu nebo poslat nápad"))
     }
 
     /// The installed version under the last row ("Verze 0.1"), with a note when a newer one is out. A click opens

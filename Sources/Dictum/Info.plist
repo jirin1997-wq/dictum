@@ -10,6 +10,8 @@
 	<string>0.7</string>
 	<key>CFBundleVersion</key>
 	<string>0.7</string>
+	<key>DictumFeedbackEndpoint</key>
+	<string>jirin1997-wq/dictum-feedback</string>
 	<key>DictumUpdateRepo</key>
 	<string>jirin1997-wq/dictum</string>
 	<key>LSUIElement</key>

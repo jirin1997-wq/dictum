@@ -250,6 +250,9 @@ struct DictumApp: App {
             Button(L10n.t("Nastavení…")) {
                 model.openSettings()
             }
+            Button(L10n.t("Napsat zpětnou vazbu…")) {
+                model.openFeedback()
+            }
             Divider()
             // Which version runs, and the newer one when it is out (UpdateChecker).
             Text(L10n.f("Dictum %@", UpdateChecker.currentVersion))

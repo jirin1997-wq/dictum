@@ -80,6 +80,7 @@ enum SelfTest {
         captureGaps()
         voicesAndChannels()
         cleanupRules()
+        feedbackRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1624,6 +1625,161 @@ enum SelfTest {
         let shared = SpeakerAttribution.plan(lines: split, samples: samples, owner: nil)
         check(shared.labels["Host 1"] == "Anna Malá" && shared.labels["Host 2"] == nil && shared.labels["Host 3"] == "Petr Sokol",
               "one name goes to one voice only")
+    }
+
+    /// Feedback: JSON round trip, outbox → sent in a temporary folder, failures kept, log redaction, no sender by default.
+    static func feedbackRules() {
+        let item = FeedbackItem.make(kind: .idea, message: "  Chtěl bych tmavší lištu.\n", name: " ", contact: nil,
+                                     diagnostics: "řádek", created: Date(timeIntervalSince1970: 1_800_000_000))
+        check(item.message == "Chtěl bych tmavší lištu." && item.name == nil, "feedback: message trimmed, blank name dropped")
+        let decoded = (try? FeedbackItem.encoder.encode(item))
+            .flatMap { try? FeedbackItem.decoder.decode(FeedbackItem.self, from: $0) }
+        check(decoded == item, "feedback: item survives a JSON round trip")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-feedback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let outbox = FeedbackOutbox(folder: folder)
+        let saved = try? outbox.save(item)
+        check(saved?.deletingLastPathComponent().lastPathComponent == "outbox"
+              && saved?.lastPathComponent.hasSuffix("-\(item.id.uuidString.prefix(8).lowercased()).json") == true,
+              "feedback: saved into outbox/ as <time>-<id prefix>.json")
+        let pending = outbox.pending()
+        check(pending.count == 1 && pending.first?.item == item, "feedback: saved item is pending")
+        if let url = pending.first?.url { try? outbox.markSent(url) }
+        check(outbox.pending().isEmpty, "feedback: a sent item leaves the outbox")
+        let sentFiles = (try? FileManager.default.contentsOfDirectory(atPath: outbox.sentFolder.path)) ?? []
+        check(sentFiles == [FeedbackOutbox.fileName(for: item)], "feedback: a sent item lands in sent/")
+
+        // One item the sender accepts, one it refuses: the refused one waits for the next try.
+        let good = FeedbackItem.make(kind: .bug, message: "projde", name: nil, diagnostics: nil)
+        let bad = FeedbackItem.make(kind: .bug, message: "neprojde", name: nil, diagnostics: nil)
+        _ = try? outbox.save(good)
+        _ = try? outbox.save(bad)
+        let done = DispatchSemaphore(value: 0)
+        let box = FlushBox()
+        Task.detached {
+            box.result = await outbox.flush(sender: RefusingSender(refused: bad.id))
+            box.unsent = await outbox.flush(sender: nil)
+            done.signal()
+        }
+        done.wait()
+        check(box.result == FeedbackOutbox.FlushResult(sent: 1, failed: 1), "feedback: flush sends what it can and counts failures")
+        check(outbox.pending().map(\.item.id) == [bad.id], "feedback: a failed item stays in the outbox")
+        check(box.unsent == FeedbackOutbox.FlushResult(), "feedback: without a sender nothing is sent")
+
+        // Two flushes at once (launch and a submit) send each item once, and neither counts a failure.
+        let raceFolder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-feedback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: raceFolder) }
+        let raceOutbox = FeedbackOutbox(folder: raceFolder)
+        for text in ["jedna", "dvě", "tři"] {
+            _ = try? raceOutbox.save(FeedbackItem.make(kind: .other, message: text, name: nil, diagnostics: nil))
+        }
+        let counter = CountingSender()
+        let flusher = FeedbackFlusher()
+        let raced = DispatchSemaphore(value: 0)
+        let raceBox = FlushBox()
+        Task.detached {
+            async let first = flusher.flush(raceOutbox, sender: counter)
+            async let second = flusher.flush(raceOutbox, sender: counter)
+            let results = await [first, second]
+            raceBox.result = FeedbackOutbox.FlushResult(sent: results.map(\.sent).reduce(0, +),
+                                                        failed: results.map(\.failed).reduce(0, +))
+            raced.signal()
+        }
+        raced.wait()
+        check(counter.count == 3 && raceBox.result == FeedbackOutbox.FlushResult(sent: 3, failed: 0)
+              && raceOutbox.pending().isEmpty,
+              "feedback: concurrent flushes send each item once")
+
+        let log = [
+            "2026-12-01 23:59:59.000 dokončení záznamu, který začal před čteným koncem: Jan Novák",
+            "2026-12-02 10:00:00.000 [diktát] zahozen šum, znaků 12",
+            "2026-12-02 10:00:01.000 [teams] okna: Porada s Janem Novákem | Microsoft Teams",
+            "2026-12-02 10:00:02.000 [hovor] okno hovoru: Jan Novák",
+            "2026-12-02 10:00:03.000 [kalendář] pozvánka od jan.novak@example.com a Petra.K@firma.cz",
+            "2026-12-02 10:00:04.000 [tep] paměť=200 MB nahrávání=true soubor=schuzka-2026-12-02_10-00 Porada s Janem.md hovor=Porada s Janem",
+            "2026-12-02 10:00:05.000 [mluvčí] pojmenován S2 → Jan Novák",
+            "2026-12-02 10:00:06.000 [mluvčí-strom] strom:",
+            "  dlaždice: Jan Novák",
+            "  dlaždice: Petra Králová",
+            "2026-12-02 10:00:07.000 [učení] Porada s Janem: S1 → Jan Novák",
+            "2026-12-02 10:00:08.000 [název] schuzka-2026-12-02_10-00.md: z kalendáře Porada → Porada s Janem",
+            "2026-12-02 10:00:09.000 [schůzka] start titul=Porada s Janem auto=true soubor=-",
+            "2026-12-02 10:00:10.000 [souhrn] start auto: schuzka-2026-12-02_10-00 Porada s Janem.md",
+            "2026-12-02 10:00:11.000 [nová-kategorie] Jan Novák",
+            "2026-12-02 10:00:12.000 [diktát] zahozen šum, znaků 40 rms=0.0002 délka=3.1 s začátek=\"Ahoj Petře, posílám\"",
+            "2026-12-02 10:00:13.000 [zvuk] wav uložen: schuzka-2026-12-02_10-00 Porada s Janem.wav vzorků=10/10 bajtů=99",
+            "2026-12-02 10:00:14.000 [výjimka] NSRangeException: mimo rozsah",
+            "0   Dictum  0x0001 AppModel.save + 12",
+            "2026-12-02 10:00:15.000 [chyba] Soubor /Users/jan.novak/Documents/x.md nelze uložit",
+        ]
+        let redacted = FeedbackDiagnostics.redact(log)
+        let leaked = redacted.filter { $0.contains("Nov") || $0.contains("Král") || $0.contains("Porada") || $0.contains("Petř") }
+        check(leaked.isEmpty, "feedback: no names or meeting titles reach the attachment")
+        check(!redacted.contains { $0.contains("[teams]") || $0.contains("[hovor]") || $0.contains("[mluvčí")
+                  || $0.contains("[učení]") || $0.contains("[název]") || $0.contains("[schůzka]") || $0.contains("[souhrn]") },
+              "feedback: categories with names and titles are dropped")
+        check(!redacted.contains { $0.contains("[nová-kategorie]") }, "feedback: an unknown category is dropped")
+        check(!redacted.contains { $0.hasPrefix("  dlaždice") }, "feedback: continuation lines go with their entry")
+        check(redacted.first == log[1], "feedback: lines before the first entry are dropped, others kept as they are")
+        check(redacted.contains("2026-12-02 10:00:03.000 [kalendář] pozvánka od <e-mail> a <e-mail>"),
+              "feedback: e-mail addresses are masked")
+        check(redacted.contains("2026-12-02 10:00:04.000 [tep] paměť=200 MB nahrávání=true soubor=<skryto> hovor=<skryto>"),
+              "feedback: the file and call title in the heartbeat are hidden")
+        check(redacted.contains("2026-12-02 10:00:12.000 [diktát] zahozen šum, znaků 40 rms=0.0002 délka=3.1 s začátek=<skryto>"),
+              "feedback: the start of a dropped dictation is hidden")
+        check(redacted.contains("2026-12-02 10:00:13.000 [zvuk] wav uložen: schuzka-2026-12-02_10-00.wav vzorků=10/10 bajtů=99"),
+              "feedback: meeting file names keep the date, lose the title")
+        check(redacted.contains("0   Dictum  0x0001 AppModel.save + 12"), "feedback: a backtrace stays with its exception")
+        check(redacted.last == "2026-12-02 10:00:15.000 [chyba] Soubor /Users/<uživatel>/Documents/x.md nelze uložit",
+              "feedback: the account name in paths is hidden")
+
+        check(FeedbackSending.resolve(info: [:]) == nil, "feedback: no sender without the Info.plist key")
+        let hidden = FeedbackSending.hideToken("github_pat_ABC123")
+        check(!hidden.contains("github_pat") && FeedbackSending.revealToken(hidden) == "github_pat_ABC123",
+              "feedback: the stored token round-trips and is not plain text")
+        check(FeedbackSending.resolve(info: [FeedbackSending.endpointKey: "owner/repo"]) == nil,
+              "feedback: no sender without the token")
+        check(FeedbackSending.resolve(info: [FeedbackSending.endpointKey: "owner", FeedbackSending.tokenKey: hidden]) == nil,
+              "feedback: no sender for a malformed repository")
+        let github = FeedbackSending.resolve(info: [FeedbackSending.endpointKey: "owner/repo",
+                                                    FeedbackSending.tokenKey: hidden]) as? GitHubFeedbackSender
+        check(github?.repo == "owner/repo" && github?.token == "github_pat_ABC123", "feedback: repository and token make a GitHub sender")
+        check((Bundle.main.object(forInfoDictionaryKey: FeedbackSending.endpointKey) as? String) == "jirin1997-wq/dictum-feedback",
+              "feedback: the shipped Info.plist names the feedback repository")
+        let issueItem = FeedbackItem.make(kind: .bug, message: String(repeating: "Dlouhý první řádek ", count: 6) + "\nDruhý řádek",
+                                          name: nil, diagnostics: "2026-12-02 10:00:00.000 [start] ~~~~ konec")
+        let issue = GitHubFeedbackSender.issue(for: issueItem)
+        check((issue["title"] ?? "").hasPrefix("[Chyba] Dlouhý") && (issue["title"] ?? "").count <= 79 && (issue["title"] ?? "").hasSuffix("…"),
+              "feedback: the issue title is the kind and the shortened first line")
+        let issueBody = issue["body"] ?? ""
+        check(issueBody.contains("Druhý řádek") && issueBody.contains("- Od: neuvedeno") && issueBody.contains(issueItem.id.uuidString),
+              "feedback: the issue body has the message, sender and id")
+        check(issueBody.contains("<details>") && !issueBody.contains("[start] ~~~~"),
+              "feedback: diagnostics are folded and cannot close their fence")
+    }
+
+    private final class FlushBox: @unchecked Sendable {
+        var result = FeedbackOutbox.FlushResult()
+        var unsent = FeedbackOutbox.FlushResult(sent: -1)
+    }
+
+    /// Counts deliveries, slowly enough that two flushes would overlap without FeedbackFlusher.
+    private final class CountingSender: FeedbackSender, @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent = 0
+        var count: Int { lock.withLock { sent } }
+        func send(_ item: FeedbackItem) async throws {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            lock.withLock { sent += 1 }
+        }
+    }
+
+    private struct RefusingSender: FeedbackSender {
+        let refused: UUID
+        func send(_ item: FeedbackItem) async throws {
+            if item.id == refused { throw CocoaError(.fileWriteUnknown) }
+        }
     }
 
     static func diagnosticsBasics() {
