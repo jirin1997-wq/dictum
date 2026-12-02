@@ -679,22 +679,62 @@ struct TranscriptBubble: View {
         inline.index = nil
     }
 
-    /// Own colour per speaker, the same on every launch (a plain hash of the name). "Já" is always the accent.
-    static let palette: [Color] = [
-        Color(red: 0.20, green: 0.62, blue: 0.42),
-        Color(red: 0.25, green: 0.52, blue: 0.90),
-        Color(red: 0.90, green: 0.55, blue: 0.25),
-        Color(red: 0.58, green: 0.42, blue: 0.86),
-        Color(red: 0.86, green: 0.36, blue: 0.58),
-        Color(red: 0.18, green: 0.66, blue: 0.68),
-        Color(red: 0.78, green: 0.62, blue: 0.15),
-        Color(red: 0.85, green: 0.36, blue: 0.33)
+    /// Own colour per speaker, the same on every launch (a plain hash of the name), or the one chosen in the speaker's
+    /// menu (Barva). "Já" is always the green accent, so the palette has no green: a green remote speaker looked
+    /// like the user (2026-12-02).
+    static let palette: [(name: String, color: Color)] = [
+        ("Modrá", Color(red: 0.25, green: 0.52, blue: 0.90)),
+        ("Oranžová", Color(red: 0.92, green: 0.55, blue: 0.22)),
+        ("Fialová", Color(red: 0.62, green: 0.42, blue: 0.88)),
+        ("Růžová", Color(red: 0.90, green: 0.36, blue: 0.60)),
+        ("Zlatá", Color(red: 0.82, green: 0.64, blue: 0.14)),
+        ("Azurová", Color(red: 0.16, green: 0.66, blue: 0.86)),
+        ("Červená", Color(red: 0.88, green: 0.34, blue: 0.32)),
+        ("Hnědá", Color(red: 0.66, green: 0.47, blue: 0.32))
     ]
 
     static func color(for speaker: String) -> Color {
         if speaker == "Já" { return Theme.accentDeep }
+        return palette[meetingColors[speaker] ?? paletteIndex(for: speaker)].color
+    }
+
+    /// Colours of the open meeting: every speaker a different one while the palette lasts (two names with the same
+    /// hash looked alike, 2026-12-02). Chosen colours stay; the others take their own colour when it is free, else the
+    /// next free one, the speakers with most lines first.
+    nonisolated(unsafe) static var meetingColors: [String: Int] = [:]
+
+    static func assignColors(_ speakers: [String]) {
+        var lines: [String: Int] = [:]
+        for speaker in speakers where speaker != "Já" { lines[speaker, default: 0] += 1 }
+        let chosen = (UserDefaults.standard.dictionary(forKey: colorsKey) as? [String: Int]) ?? [:]
+        var used = Set(lines.keys.compactMap { chosen[$0] })
+        var result: [String: Int] = [:]
+        for speaker in lines.keys.sorted(by: { (lines[$0]!, $1) > (lines[$1]!, $0) }) {
+            if let index = chosen[speaker], palette.indices.contains(index) { result[speaker] = index; continue }
+            var index = paletteIndex(for: speaker)
+            if used.contains(index), let free = palette.indices.first(where: { !used.contains($0) }) { index = free }
+            used.insert(index)
+            result[speaker] = index
+        }
+        meetingColors = result
+    }
+
+    /// The chosen colour (Settings are per name, `speakerColors` in the defaults) or the one from the name's hash.
+    static func paletteIndex(for speaker: String) -> Int {
+        if let chosen = (UserDefaults.standard.dictionary(forKey: colorsKey) as? [String: Int])?[speaker],
+           palette.indices.contains(chosen) { return chosen }
         let hash = speaker.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return palette[abs(hash) % palette.count]
+        return abs(hash) % palette.count
+    }
+
+    static let colorsKey = "speakerColors"
+
+    /// Remembers a colour for a speaker's name, in every meeting.
+    static func setColor(_ index: Int, for speaker: String) {
+        var chosen = (UserDefaults.standard.dictionary(forKey: colorsKey) as? [String: Int]) ?? [:]
+        chosen[speaker] = index
+        UserDefaults.standard.set(chosen, forKey: colorsKey)
+        meetingColors[speaker] = index
     }
 
     private var tint: Color { Self.color(for: entry.speaker) }

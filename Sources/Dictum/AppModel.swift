@@ -1383,7 +1383,10 @@ final class AppModel: ObservableObject {
             return
         }
         let text = (try? String(contentsOf: selected.url, encoding: .utf8)) ?? ""
-        entries = Self.parse(text)
+        let parsed = Self.parse(text)
+        // Colours first: the views drawn for the new entries read them.
+        TranscriptBubble.assignColors(parsed.map(\.speaker))
+        entries = parsed
         meetingNotes = (try? String(contentsOf: Self.notesURL(for: selected.url), encoding: .utf8)) ?? ""
         summary = (try? String(contentsOf: Self.summaryURL(for: selected.url), encoding: .utf8)) ?? ""
         hasAudio = FileManager.default.fileExists(atPath: Notetaker.audioURL(for: selected.url).path)

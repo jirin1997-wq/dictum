@@ -799,6 +799,11 @@ enum SelfTest {
         check(keep == [true, false, true, true], "a mic line that repeats the other side at the same time is dropped")
         check(Notetaker.echoFlags([(isMe: true, time: 5, text: "Ahoj, jak se mas dneska")]) == [true], "a mic line alone is kept")
         check(TranscriptBubble.color(for: "Kristýna Marková") == TranscriptBubble.color(for: "Kristýna Marková"), "a speaker keeps the same colour")
+        let saved = TranscriptBubble.meetingColors
+        TranscriptBubble.assignColors(["Já", "Jan Šebek", "Kristýna Marková", "Osoba 1", "Ostatní", "Host 1", "Jan Šebek"])
+        check(Set(TranscriptBubble.meetingColors.values).count == 5 && TranscriptBubble.meetingColors["Já"] == nil,
+              "every speaker of a meeting has a colour of their own; Já keeps the green")
+        TranscriptBubble.meetingColors = saved
     }
 
     static func speakerUnify() {

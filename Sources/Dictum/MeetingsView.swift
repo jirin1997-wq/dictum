@@ -1060,6 +1060,7 @@ struct MeetingsView: View {
                 }
                 if !people.isEmpty { Divider() }
                 Button(L10n.t("Jiné jméno…")) { SpeakerDialogState.shared.ask(label: label) }
+                colorMenu(label)
                 if !others.isEmpty {
                     Divider()
                     Menu(L10n.t("Sloučit s")) {
@@ -1248,6 +1249,25 @@ struct MeetingsView: View {
             Menu(L10n.t("Sloučit s")) {
                 ForEach(others, id: \.self) { other in
                     Button(other) { model.mergeSpeaker(label: label, into: other) }
+                }
+            }
+        }
+        colorMenu(label)
+    }
+
+    /// "Barva" in a speaker's menu: the colour of their name and bubbles, kept for the name in every meeting.
+    /// "Já" keeps the green.
+    @ViewBuilder
+    private func colorMenu(_ label: String) -> some View {
+        if label != "Já" {
+            Divider()
+            Menu(L10n.t("Barva")) {
+                ForEach(TranscriptBubble.palette.indices, id: \.self) { index in
+                    Button(((TranscriptBubble.meetingColors[label] ?? TranscriptBubble.paletteIndex(for: label)) == index ? "✓ " : "")
+                           + L10n.t(TranscriptBubble.palette[index].name)) {
+                        TranscriptBubble.setColor(index, for: label)
+                        model.objectWillChange.send()
+                    }
                 }
             }
         }
