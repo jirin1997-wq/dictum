@@ -106,8 +106,13 @@ enum MeetingSummarizer {
         }
         if LanguageModel.isAvailable {
             // Invited people need not be the speakers, and need not have come: said so, or the model gives them speech.
-            let people = participants.isEmpty ? ""
-                : "Pozvaní účastníci (nemusí odpovídat mluvčím v přepisu a nemusí být přítomni): " + participants.joined(separator: ", ") + ".\n"
+            // Every name in one spelling, the one with diacritics: Teams writes "Adam Tkac", the transcript "Adam Tkáč".
+            let names = participants + SpeakerUnify.labels(in: transcript).filter { !SpeakerNaming.isGeneric($0) && $0 != "Já" }
+                + SpeakerProfile.load().map(\.name)
+            var seen = Set<String>()
+            let invited = participants.map { NameSpelling.spelled($0, among: names) }.filter { seen.insert(NameSpelling.fold($0)).inserted }
+            let people = invited.isEmpty ? ""
+                : "Pozvaní účastníci (nemusí odpovídat mluvčím v přepisu a nemusí být přítomni): " + invited.joined(separator: ", ") + ".\n"
             let speech = meetingLines(transcript)
             let lines = modelLines(transcript)
             guard !lines.isEmpty else { throw Failure.tooShort }
@@ -120,7 +125,9 @@ enum MeetingSummarizer {
                 total <= OllamaConnector.summarySinglePassLimit ? [lines] : chunked(lines, limit: evenLimit(lines, limit: limit))
             } ?? [lines]
             let evidence = Evidence(lines: speech, participants: participants, notes: trimmedNotes)
-            func finish(_ answer: String) -> String { cleaned(normalized(answer), evidence: evidence) }
+            func finish(_ answer: String) -> String {
+                NameSpelling.respelled(cleaned(normalized(answer), evidence: evidence), names: names)
+            }
             if chunks.count <= 1 {
                 // The whole meeting fits one request: the summary straight from the transcript.
                 return finish(try await LanguageModel.send(system: finalInstructions,

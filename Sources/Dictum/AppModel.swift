@@ -369,6 +369,8 @@ final class AppModel: ObservableObject {
         SpeakerLearning.backup()
         if let index = list.firstIndex(where: { SpeakerLearning.sameName($0.name, name) }) {
             if let meeting, list[index].learnedFrom?.contains(meeting) == true { return }
+            // "Adam Tkac" from the Teams list and "Adam Tkáč" typed: the saved voice keeps the spelling with diacritics.
+            list[index].name = NameSpelling.spelled(list[index].name, among: [name])
             list[index].improve(with: embedding, seconds: min(seconds, SpeakerLearning.meetingLimit))
             if let meeting { list[index].learnedFrom = (list[index].learnedFrom ?? []) + [meeting] }
         } else {
@@ -399,7 +401,9 @@ final class AppModel: ObservableObject {
 
     /// Names a speaker of the selected meeting: saves their voice for next time and renames the label in the transcript.
     func nameSpeaker(label: String, name: String) {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A name picked from the Teams list ("Adam Tkac") takes the spelling of a saved voice or a speaker ("Adam Tkáč").
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = NameSpelling.spelled(typed, among: SpeakerProfile.load().map(\.name) + entries.map(\.speaker))
         guard let url = selected?.url, !clean.isEmpty, clean != label else { return }
         guard !isBusy(url) else { return }
 
@@ -883,6 +887,7 @@ final class AppModel: ObservableObject {
         refreshMeetings()
         // Once per version of the cleanup: older transcripts get the same cleanup as new ones (backups kept as .orig).
         migrateTitleOrigins()
+        fixNameSpellings()
         // The cleanup first, then learning and naming read the cleaned files (both change the same files).
         improveAllTranscripts(auto: true) { [weak self] in self?.learnFromSavedMeetings() }
         offerLaunchAtLoginOnce()
@@ -982,6 +987,45 @@ final class AppModel: ObservableObject {
         }
         refreshMeetings()
         loadSelected()
+    }
+
+    /// Once (2026-12-02): saved voices and summaries use the spelling of a name with diacritics found in the meetings
+    /// ("Adam Tkac" from Teams → "Adam Tkáč"). Summaries are copied to `.summary.txt.bak` before they change.
+    func fixNameSpellings() {
+        let key = "nameSpellingV1"
+        let env = ProcessInfo.processInfo.environment
+        guard !UserDefaults.standard.bool(forKey: key),
+              ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        let urls = meetings.map(\.url).filter { !isWorking($0) }
+        var names = SpeakerProfile.load().map(\.name)
+        for url in urls {
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            names += SpeakerUnify.labels(in: text).filter { !SpeakerNaming.isGeneric($0) && $0 != "Já" }
+            names += TeamsParticipants.load(for: url)
+        }
+        var profiles = SpeakerProfile.load()
+        let renamed = profiles.indices.filter { NameSpelling.spelled(profiles[$0].name, among: names) != profiles[$0].name }
+        if !renamed.isEmpty {
+            SpeakerLearning.backup()
+            for index in renamed { profiles[index].name = NameSpelling.spelled(profiles[index].name, among: names) }
+            SpeakerProfile.save(profiles)
+            speakerProfiles = profiles
+        }
+        var summaries = 0
+        for url in urls {
+            let file = Self.summaryURL(for: url)
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let fixed = NameSpelling.respelled(text, names: names)
+            guard fixed != text else { continue }
+            let backup = file.appendingPathExtension("bak")
+            if !FileManager.default.fileExists(atPath: backup.path) { try? FileManager.default.copyItem(at: file, to: backup) }
+            try? fixed.write(to: file, atomically: true, encoding: .utf8)
+            summaries += 1
+        }
+        Diagnostics.log("jména", "pravopis jmen: hlasy \(renamed.count), souhrny \(summaries)")
+        UserDefaults.standard.set(true, forKey: key)
+        if summaries > 0 { loadSelected() }
     }
 
     /// Once after the update that keeps who named a meeting (2026-11-30): names typed by the user before are marked so,
@@ -1358,6 +1402,7 @@ final class AppModel: ObservableObject {
             TeamsParticipants.fileURL(for: transcript),
             SpeakingWatch.fileURL(for: transcript),
             MeetingTitles.originURL(for: transcript),
+            summaryURL(for: transcript).appendingPathExtension("bak"),
             transcript.appendingPathExtension("pre-cleanup-V5")
         ].filter { FileManager.default.fileExists(atPath: $0.path) }
     }

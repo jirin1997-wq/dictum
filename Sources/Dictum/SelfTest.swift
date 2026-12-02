@@ -63,6 +63,7 @@ enum SelfTest {
         calendarRules()
         sharingRules()
         dictationShortcutLabel()
+        nameSpellingRules()
         speakerUnify()
         writingFeatures()
         audioImport()
@@ -178,6 +179,15 @@ enum SelfTest {
               "naming a mixed voice by hand renames the transcript but does not learn it")
         check(AppModel.mayLearnNamedVoice(unit([0, 0, 0, 1]), name: "Nový Člověk", profiles: [roman, simona], user: me),
               "naming a new person by hand saves their voice")
+    }
+
+    static func nameSpellingRules() {
+        let names = ["Adam Tkac", "Adam Tkáč", "Simona Horakova", "Simona Horáková", "Jan Novák"]
+        check(NameSpelling.spelled("Adam Tkac", among: names) == "Adam Tkáč", "the spelling with diacritics wins")
+        check(NameSpelling.respelled("**Adam Tkac** – poslat reminder, Simona Horakova souhlasí. Adam Tkacovi nic.", names: names)
+              == "**Adam Tkáč** – poslat reminder, Simona Horáková souhlasí. Adam Tkacovi nic.",
+              "names in a summary get diacritics, other words stay")
+        check(NameSpelling.spelled("Petr Novák", among: names) == "Petr Novák", "an unknown name stays")
     }
 
     static func dictationShortcutLabel() {
