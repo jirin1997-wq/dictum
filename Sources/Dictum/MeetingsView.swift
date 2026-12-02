@@ -998,7 +998,8 @@ struct MeetingsView: View {
         let labels = Array(Set(model.entries.map(\.speaker)))
             .filter { $0 != "Já" && !SpeakerNaming.isGeneric($0) }
             .sorted()
-        if !labels.isEmpty && !model.isMeetingRecording {
+        let mine = speechShare(of: "Já")
+        if (!labels.isEmpty || mine > 0) && !model.isMeetingRecording {
             let people = TeamsParticipants.load(for: meeting.url)
             let suggested = SpeakerNaming.suggestions(
                 lines: model.entries.map { (speaker: $0.speaker, text: $0.text) },
@@ -1009,6 +1010,8 @@ struct MeetingsView: View {
                 caption(L10n.t("Mluvčí v této schůzce"))
                 // Wraps onto more rows instead of running off the right edge.
                 FlowLayout(spacing: 8, lineSpacing: 8) {
+                    // The user first: how much of the meeting was their own speech.
+                    if mine > 0 { myChip(share: mine) }
                     ForEach(labels, id: \.self) { label in
                         speakerChip(label: label, people: people, suggestion: suggested[label], others: labels.filter { $0 != label },
                                     share: speechShare(of: label))
@@ -1042,6 +1045,24 @@ struct MeetingsView: View {
         let total = model.entries.reduce(0) { $0 + $1.text.count }
         guard total > 0 else { return 0 }
         return Double(model.entries.filter { $0.speaker == label }.reduce(0) { $0 + $1.text.count }) / Double(total)
+    }
+
+    /// "Já" in the strip with the share of the speech; nothing to rename, so no menu.
+    private func myChip(share: Double) -> some View {
+        let tint = TranscriptBubble.color(for: "Já")
+        return HStack(spacing: 6) {
+            Circle().fill(tint).frame(width: 7, height: 7)
+            Text(L10n.t("Já"))
+                .font(.fig(12, .semibold))
+                .foregroundStyle(tint)
+            Text(L10n.f("%d %%", max(1, Int((share * 100).rounded()))))
+                .font(.fig(11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(tint.opacity(0.14)))
+        .help(L10n.t("Kolik z řeči ve schůzce jsi mluvil ty"))
     }
 
     /// One speaker in the strip, in the speaker's bubble colour. Click for the name menu; a suggested name

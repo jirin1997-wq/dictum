@@ -712,6 +712,7 @@ enum L10n {
         ("Verze", "Version"),
         ("Verze %@", "Version %@"),
         ("Barva", "Colour"),
+        ("Kolik z řeči ve schůzce jsi mluvil ty", "How much of the meeting's speech was yours"),
         ("Modrá", "Blue"), ("Oranžová", "Orange"), ("Fialová", "Purple"), ("Růžová", "Pink"),
         ("Azurová", "Azure"), ("Zlatá", "Gold"), ("Červená", "Red"), ("Hnědá", "Brown"),
         ("nová %@", "new %@"),
