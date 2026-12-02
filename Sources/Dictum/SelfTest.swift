@@ -188,6 +188,8 @@ enum SelfTest {
               == "**Adam Tkáč** – poslat reminder, Simona Horáková souhlasí. Adam Tkacovi nic.",
               "names in a summary get diacritics, other words stay")
         check(NameSpelling.spelled("Petr Novák", among: names) == "Petr Novák", "an unknown name stays")
+        let rule = AppModel.meetingAnswerInstructions(userName: "Jiří Novák")
+        check(rule.contains("2. osobě") && rule.contains("(Jiří)"), "answers speak to the user, not about \"Jirko\"")
     }
 
     static func dictationShortcutLabel() {

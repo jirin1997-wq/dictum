@@ -76,6 +76,20 @@ struct DictumApp: App {
             exit(0)
         }
         // Read only: the name a meeting would get from its saved summary (MeetingTitles), next to its current name.
+        // Read only: the answer to DICTUM_ASK_QUESTION about one meeting, with the same instructions as the app.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_ASK_PREVIEW"],
+           let question = ProcessInfo.processInfo.environment["DICTUM_ASK_QUESTION"] {
+            Task { @MainActor in
+                let text = (try? String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)) ?? ""
+                let transcript = RuleSummarizer.usableLines(text).joined(separator: "\n")
+                let reply = (try? await LanguageModel.send(system: AppModel.meetingAnswerInstructions(),
+                                                           user: "Přepis schůzky:\n" + transcript + "\n\nOtázka: " + question,
+                                                           maxTokens: 1_000)) ?? "-"
+                print("ANSWER:\n" + reply)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
         if let path = ProcessInfo.processInfo.environment["DICTUM_TITLE_PREVIEW"] {
             Task { @MainActor in
                 let url = URL(fileURLWithPath: path)

@@ -1491,7 +1491,7 @@ final class AppModel: ObservableObject {
             defer { isAsking = false }
             do {
                 let reply = try await LanguageModel.send(
-                    system: "Odpovídej česky. Vycházej jen z přepisu schůzky, který dostaneš. Když odpověď v přepisu není, napiš to.",
+                    system: Self.meetingAnswerInstructions(),
                     user: "Přepis schůzky:\n" + transcript + "\n\nOtázka: " + q,
                     maxTokens: 1_000)
                 // A late answer never lands under another meeting.
@@ -1505,6 +1505,24 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var answer: String = ""
     @Published private(set) var isAsking = false
+
+    /// Instructions for a question about one meeting.
+    nonisolated static func meetingAnswerInstructions(userName: String = NSFullUserName()) -> String {
+        "Odpovídej česky. Vycházej jen z přepisu schůzky, který dostaneš. Když odpověď v přepisu není, napiš to. "
+            + userAddressRule(userName: userName)
+    }
+
+    /// The user asks and is "Já" in the transcript, where others call them by name in the vocative ("Jirko"). Copied
+    /// into an answer it read "informovat Adama (nebo Jirko)" (2026-12-02): the answer speaks to the user instead, and
+    /// a third person's name is declined.
+    nonisolated static func userAddressRule(userName: String = NSFullUserName()) -> String {
+        let first = userName.split(separator: " ").first.map(String.init) ?? ""
+        let who = first.isEmpty ? "uživatel" : "uživatel (\(first))"
+        return "Mluvčí Já je \(who), který se ptá; ostatní ho v přepisu oslovují i zdrobněle (5. pád, např. „Jirko“). "
+            + "O něm piš ve 2. osobě: ty, tebe, tobě, s tebou, abys, nikdy jeho jménem ani oslovením z přepisu, "
+            + "i když se ptá v 1. osobě (já, mně): na „Co po mně chtěli?“ odpověz „Chtěli po tobě, abys…“. "
+            + "Jména ostatních lidí skloňuj podle věty (Adam, Adama, Adamovi, s Adamem), oslovení z přepisu nepřebírej."
+    }
 
     /// Meetings whose summary is being made right now.
     @Published private(set) var summarizing: Set<URL> = []
@@ -1733,7 +1751,7 @@ final class AppModel: ObservableObject {
                     Odpovídej česky, stručně a věcně. Dostaneš výpisy ze schůzek uživatele: název, datum, shrnutí \
                     a řádky přepisu, které souvisí s otázkou. Odpovídej jen z nich. U každého faktu uveď v závorce \
                     název schůzky a datum. Když odpověď ve výpisech není, napiš to. Přepis může obsahovat chyby rozpoznání.
-                    """,
+                    """ + " " + Self.userAddressRule(),
                     user: context + "\n\nOtázka: " + q,
                     maxTokens: 1_500)
                 guard libraryQuestion == q else { return }
