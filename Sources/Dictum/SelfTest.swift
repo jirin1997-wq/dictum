@@ -282,6 +282,9 @@ enum SelfTest {
         check(MeetingTitles.calendarEvent(forRecordingAt: at(26, 17, 40), teamsTitle: "Kontrola journey", in: call)?.id == "a",
               "a late join still matches the event with the same subject")
         check(MeetingTitles.people(in: "Kampaň, Roman", known: ["Roman Bílý"]).isEmpty, "a topic with one name in it is no list of people")
+        let busy = [CalendarEvent(id: "x", title: "Busy", start: at(26, 17, 0), end: at(26, 18, 0), isOnline: false, joinURL: nil)]
+        check(MeetingTitles.calendarEvent(forRecordingAt: at(26, 17, 2), teamsTitle: nil, in: busy) == nil,
+              "a free/busy calendar (\"Busy\") names no meeting")
         check(MeetingTitles.isFileTitle("Meeting in Campaigns", of: URL(fileURLWithPath: "/x/schuzka-2026-11-26_17-12 Meeting in Campaigns.md"))
               && MeetingTitles.isFileTitle("A/B: test", of: URL(fileURLWithPath: "/x/schuzka-2026-11-26_17-12-05 A-B- test.md")),
               "the name the file started with, made safe, imported files with seconds too")

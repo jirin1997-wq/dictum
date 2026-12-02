@@ -97,8 +97,7 @@ enum MeetingTitles {
     /// So a call of its own made in the middle of a blocked hour ("Focus time", or another meeting) keeps its own name.
     static func calendarEvent(forRecordingAt start: Date, teamsTitle: String?, in events: [CalendarEvent]) -> CalendarEvent? {
         let running = events.filter { event in
-            !event.title.trimmingCharacters(in: .whitespaces).isEmpty
-                && event.start.addingTimeInterval(-600) <= start && start < event.end
+            !isPlaceholderTitle(event.title) && event.start.addingTimeInterval(-600) <= start && start < event.end
         }
         if let teamsTitle, !teamsTitle.isEmpty {
             let wanted = TranscriptCleanup.folded(teamsTitle)
@@ -108,6 +107,17 @@ enum MeetingTitles {
             .filter { abs($0.start.timeIntervalSince(start)) <= calendarStartTolerance }
             .sorted { (!$0.isOnline ? 1 : 0, abs($0.start.timeIntervalSince(start))) < (!$1.isOnline ? 1 : 0, abs($1.start.timeIntervalSince(start))) }
             .first
+    }
+
+    /// Subjects a calendar shows when it is shared with free/busy only (Outlook "Can view when I'm busy"): no name.
+    static let placeholderTitles: Set<String> = [
+        "busy", "free", "tentative", "away", "out of office", "working elsewhere", "private appointment", "private",
+        "obsazeno", "volno", "nezávazně", "predbezne", "předběžně", "mimo kancelář", "soukromá schůzka", "soukrome", "soukromé"
+    ]
+
+    static func isPlaceholderTitle(_ title: String) -> Bool {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return clean.isEmpty || placeholderTitles.contains(clean)
     }
 
     // MARK: - Names that are no topic
