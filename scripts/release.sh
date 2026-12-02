@@ -12,8 +12,15 @@ PLIST=Sources/Dictum/Info.plist
 REPO="$(/usr/libexec/PlistBuddy -c "Print :DictumUpdateRepo" "$PLIST")"
 [[ "$REPO" == */* ]] || { echo "Set DictumUpdateRepo in $PLIST first (owner/name)."; exit 1; }
 
+[[ -z "$(git status --porcelain)" ]] || { echo "Commit your changes first (git status is not clean)."; exit 1; }
+
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST"
 scripts/make-dmg.sh
-gh release create "v$VERSION" "build/Dictum-$VERSION.dmg" --repo "$REPO" --title "Dictum $VERSION" --notes "$NOTES"
+# The release tag points at the commit that holds this version number.
+git add "$PLIST"
+git commit -q -m "Release $VERSION"
+git push -q origin HEAD
+gh release create "v$VERSION" "build/Dictum-$VERSION.dmg" --repo "$REPO" --target "$(git rev-parse HEAD)" \
+    --title "Dictum $VERSION" --notes "$NOTES"
 echo "Released v$VERSION to $REPO"
