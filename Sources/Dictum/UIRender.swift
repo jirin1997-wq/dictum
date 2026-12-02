@@ -104,6 +104,14 @@ enum UIRender {
             }.navigationSplitViewStyle(.balanced).tint(Theme.accentDeep))
             case "c-full": part = AnyView(ContentView(model: model))
             // The launcher's "Notetaker zastaven" banner, while morphing (stopping) and finished (stopped).
+            // A toast with its panel edge drawn, to check the shadow fits inside the panel.
+            case "toast":
+                part = AnyView(ToastView(title: L10n.t("Nic se nevložilo"), message: L10n.t("Nezachytil jsem žádnou řeč."),
+                                         primary: nil, secondary: nil)
+                    .fixedSize()
+                    .border(Color.red.opacity(0.6), width: 1)
+                    .padding(20)
+                    .background(Color(white: 0.85)))
             case "launcher-stopping", "launcher-stopped", "launcher-resume":
                 LauncherState.shared.stopNotice = .init(title: L10n.t("Notetaker zastaven"), detail: L10n.t("Hovor skončil."),
                                                         done: variant != "launcher-stopping", resumable: variant == "launcher-resume")

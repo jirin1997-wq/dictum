@@ -292,9 +292,14 @@ struct ToastView: View {
         .frame(width: 380, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.92)))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.1), lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
-        .padding(10)
+        // The panel is only as large as its content: the padding has to hold the whole shadow, or the panel edge
+        // cuts it into a grey rectangle around the toast (2026-12-02).
+        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+        .padding(Self.shadowRoom)
     }
+
+    /// Transparent room around the card for its shadow (radius 14, 6 down).
+    static let shadowRoom: CGFloat = 32
 }
 
 struct ToastButtonStyle: ButtonStyle {
@@ -370,8 +375,9 @@ struct MeetingPromptView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(.white.opacity(0.08), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        .padding(12)
+        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+        // Room for the whole shadow inside the panel (see ToastView.shadowRoom).
+        .padding(ToastView.shadowRoom)
         .fixedSize()
     }
 }
