@@ -901,7 +901,16 @@ final class AppModel: ObservableObject {
         writeStatusFile()
         probeScreenCapture()
         // A newer release on GitHub is offered once a day (UpdateChecker), never while a meeting records.
-        UpdateChecker.shared.start { [weak self] release in
+        if let note = UpdateChecker.takeUpdateNote() {
+            panels.showToast(title: L10n.f("Dictum aktualizováno na %@", note.to),
+                             message: L10n.f("Z verze %@. Co je nového: Nastavení → Obecné → Aktualizace.", note.from),
+                             primary: nil, secondary: nil)
+        }
+        UpdateChecker.shared.start(canQuit: { [weak self] in
+            guard let self else { return false }
+            return !self.isMeetingRecording && !self.isFinalizing && !self.isDictating && self.refining.isEmpty
+                && self.converting.isEmpty && self.summarizing.isEmpty && self.batchBusy.isEmpty
+        }) { [weak self] release in
             guard let self, !self.isMeetingRecording else { return }
             self.panels.showToast(
                 title: L10n.f("Nová verze Dictum %@", release.version),

@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import Security
 
@@ -69,20 +70,71 @@ final class UpdateChecker: ObservableObject {
                        page: (json["html_url"] as? String).flatMap(URL.init(string:)))
     }
 
-    /// At launch (after a minute) and then once a day, unless switched off in Settings.
-    func start(onFound: @escaping (Release) -> Void) {
+    static let autoInstallKey = "updatesAutoInstall"
+
+    /// Install a found update by itself, while nobody uses the Mac and Dictum has nothing running (on by default).
+    static var autoInstall: Bool {
+        UserDefaults.standard.object(forKey: autoInstallKey) as? Bool ?? true
+    }
+
+    /// The Mac counts as unused after this long without a key press, click or mouse move.
+    static let idleBeforeInstall: TimeInterval = 300
+    private var idleTimer: Timer?
+
+    /// Seconds since the last keyboard or mouse input on this Mac.
+    nonisolated static func secondsSinceInput() -> TimeInterval {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    }
+
+    /// True when an update may install now: switched on, Dictum idle (`canQuit`), and the user away `idleBeforeInstall`.
+    nonisolated static func mayInstallQuietly(autoInstall: Bool, dictumIdle: Bool, secondsSinceInput: TimeInterval) -> Bool {
+        autoInstall && dictumIdle && secondsSinceInput >= idleBeforeInstall
+    }
+
+    /// At launch (after a minute) and then every 6 hours, unless switched off in Settings. A newer version installs by
+    /// itself once the Mac and Dictum are idle (`canQuit`); with automatic installs off, `onFound` offers it.
+    func start(canQuit: @escaping () -> Bool, onFound: @escaping (Release) -> Void) {
         guard Self.repository != nil else { return }
         timer?.invalidate()
         let run = { [weak self] in
             Task { @MainActor in
-                guard let self, Self.autoCheck else { return }
-                if let found = await self.check(), found.version != UserDefaults.standard.string(forKey: "updateSkipped") {
+                guard let self, Self.autoCheck, !self.installing else { return }
+                guard let found = await self.check() else { return }
+                if Self.autoInstall {
+                    self.installWhenIdle(found, canQuit: canQuit)
+                } else if found.version != UserDefaults.standard.string(forKey: "updateSkipped") {
                     onFound(found)
                 }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { run() }
-        timer = Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { _ in run() }
+        timer = Timer.scheduledTimer(withTimeInterval: 6 * 3_600, repeats: true) { _ in run() }
+    }
+
+    /// Checks every minute whether the update may install now (`mayInstallQuietly`), then installs it.
+    private func installWhenIdle(_ release: Release, canQuit: @escaping () -> Bool) {
+        idleTimer?.invalidate()
+        Diagnostics.log("aktualizace", "verze \(release.version) se nainstaluje sama, až bude Mac chvíli nečinný")
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.installing,
+                      Self.mayInstallQuietly(autoInstall: Self.autoInstall, dictumIdle: canQuit(),
+                                             secondsSinceInput: Self.secondsSinceInput()) else { return }
+                self.idleTimer?.invalidate()
+                // Not installed (download or signature failed): the next check, in 6 hours, tries again.
+                await self.install(release, canQuit: canQuit)
+            }
+        }
+    }
+
+    /// The version an automatic update replaced, read once at the next launch for the "Dictum aktualizováno" note.
+    static let updatedFromKey = "updatedFromVersion"
+
+    /// The release note of an automatic update that just finished (nil when none), read once.
+    static func takeUpdateNote() -> (from: String, to: String)? {
+        guard let from = UserDefaults.standard.string(forKey: updatedFromKey) else { return nil }
+        UserDefaults.standard.removeObject(forKey: updatedFromKey)
+        return from == currentVersion ? nil : (from, currentVersion)
     }
 
     /// Asks GitHub for the newest release. Returns it when it is newer than this build.
@@ -167,6 +219,8 @@ final class UpdateChecker: ObservableObject {
             guard copy.status == 0 else { throw UpdateError.mount(copy.output) }
             Diagnostics.log("aktualizace", "instaluji verzi \(release.version)")
             try Self.swapAndRelaunch(staged: staged, target: Bundle.main.bundleURL)
+            // The new version says it was updated, once, at its first launch.
+            UserDefaults.standard.set(Self.currentVersion, forKey: Self.updatedFromKey)
             NSApp.terminate(nil)
         } catch {
             message = L10n.f("Aktualizace selhala: %@", error.localizedDescription)

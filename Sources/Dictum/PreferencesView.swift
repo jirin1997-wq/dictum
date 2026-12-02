@@ -654,6 +654,7 @@ struct UpdatesRow: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var updates = UpdateChecker.shared
     @AppStorage(UpdateChecker.autoCheckKey) private var autoCheck: Bool = true
+    @AppStorage(UpdateChecker.autoInstallKey) private var autoInstall: Bool = true
 
     var body: some View {
         LabeledContent(L10n.t("Verze"), value: UpdateChecker.currentVersion)
@@ -662,7 +663,12 @@ struct UpdatesRow: View {
                 .font(.fig(12))
                 .foregroundStyle(.secondary)
         } else {
-            Toggle(L10n.t("Jednou denně zkontrolovat novou verzi"), isOn: $autoCheck)
+            Toggle(L10n.t("Kontrolovat nové verze"), isOn: $autoCheck)
+            Toggle(L10n.t("Instalovat aktualizace automaticky"), isOn: $autoInstall)
+                .disabled(!autoCheck)
+            Text(L10n.t("Nová verze se nainstaluje sama, když Mac 5 minut nepoužíváš a Dictum nic nenahrává ani nezpracovává."))
+                .font(.fig(12))
+                .foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 if let release = updates.available {
                     Button(updates.installing ? L10n.t("Instaluji…") : L10n.f("Nainstalovat verzi %@", release.version)) {

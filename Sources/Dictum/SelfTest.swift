@@ -208,6 +208,11 @@ enum SelfTest {
         let release = UpdateChecker.release(fromGitHub: Data(api.utf8))
         check(release?.version == "0.3" && release?.download.lastPathComponent == "Dictum-0.3.dmg", "the newest GitHub release and its disk image")
         check(UpdateChecker.release(fromGitHub: Data(#"{"tag_name":"v1","assets":[]}"#.utf8)) == nil, "a release without a disk image is no update")
+        check(UpdateChecker.mayInstallQuietly(autoInstall: true, dictumIdle: true, secondsSinceInput: 400)
+              && !UpdateChecker.mayInstallQuietly(autoInstall: true, dictumIdle: true, secondsSinceInput: 30)
+              && !UpdateChecker.mayInstallQuietly(autoInstall: true, dictumIdle: false, secondsSinceInput: 4_000)
+              && !UpdateChecker.mayInstallQuietly(autoInstall: false, dictumIdle: true, secondsSinceInput: 4_000),
+              "an update installs by itself only while the Mac and Dictum are idle")
         var pull = OllamaConnector.PullProgress()
         pull.add(#"{"status":"pulling manifest"}"#)
         pull.add(#"{"status":"pulling aa","digest":"aa","total":300,"completed":150}"#)
