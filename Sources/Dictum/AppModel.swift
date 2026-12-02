@@ -887,6 +887,7 @@ final class AppModel: ObservableObject {
         refreshMeetings()
         // Once per version of the cleanup: older transcripts get the same cleanup as new ones (backups kept as .orig).
         migrateTitleOrigins()
+        repairPlaceholderTitles()
         fixNameSpellings()
         // The cleanup first, then learning and naming read the cleaned files (both change the same files).
         improveAllTranscripts(auto: true) { [weak self] in self?.learnFromSavedMeetings() }
@@ -987,6 +988,34 @@ final class AppModel: ObservableObject {
         }
         refreshMeetings()
         loadSelected()
+    }
+
+    /// Version 0.4 named meetings after a free/busy Outlook calendar ("Busy", "Tentative", 2026-12-02). Their names
+    /// before that are in the origin file: they come back, and the origin says the name is no longer the calendar's.
+    func repairPlaceholderTitles() {
+        let key = "calendarPlaceholderRepairV1"
+        let env = ProcessInfo.processInfo.environment
+        guard !UserDefaults.standard.bool(forKey: key),
+              ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        var repaired = 0
+        for meeting in meetings where !isWorking(meeting.url) {
+            guard let origin = MeetingTitles.origin(of: meeting.url), origin.source == .calendar,
+                  let heading = Self.headingTitle(of: meeting.url), MeetingTitles.isPlaceholderTitle(heading),
+                  let text = try? String(contentsOf: meeting.url, encoding: .utf8) else { continue }
+            if let original = origin.original, !original.isEmpty {
+                try? Self.renamedTranscript(text, to: original, start: meeting.date).write(to: meeting.url, atomically: true, encoding: .utf8)
+                if MeetingTitles.isFileTitle(original, of: meeting.url) {
+                    try? FileManager.default.removeItem(at: MeetingTitles.originURL(for: meeting.url))
+                } else {
+                    MeetingTitles.save(.init(source: .summary, original: nil), for: meeting.url)
+                }
+                Diagnostics.log("název", "\(meeting.url.lastPathComponent): vrácen název \(heading) → \(original)")
+                repaired += 1
+            }
+        }
+        UserDefaults.standard.set(true, forKey: key)
+        if repaired > 0 { refreshMeetings() }
     }
 
     /// Once (2026-12-02): saved voices and summaries use the spelling of a name with diacritics found in the meetings
