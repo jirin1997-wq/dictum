@@ -331,7 +331,8 @@ final class Notetaker {
                   let raw = await transcribeUnit(part, depth: 0) else { continue }
             let text = Corrections.apply(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            if persistsLearning { LearnedVocabulary.learn(text) }
+            // Meeting text teaches no dictation words: its live lines hold Whisper's guesses ("Thank you", "Pay"),
+            // which came back as prompt words and then as dictations "Thank, Pay, Pay." (2026-12-02).
             let speaker = await liveSpeaker(for: part, source: .system)
             lastSpeechAt = Date()
             entries.append(Entry(
@@ -363,7 +364,6 @@ final class Notetaker {
         }
         // A result cut at Whisper's limit is decoded again in halves (transcribeUnit).
         var text = (await transcribeUnit(samples, depth: 0) ?? "")
-        if persistsLearning { LearnedVocabulary.learn(text) }
         // Drop the first word if it repeats the last word of this source's previous chunk (overlap).
         if let previous = entries.last(where: { $0.source == source })?.text.split(separator: " ").last,
            let first = text.split(separator: " ").first,

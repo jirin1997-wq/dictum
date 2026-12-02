@@ -62,6 +62,7 @@ enum SelfTest {
         summaryInput()
         calendarRules()
         sharingRules()
+        promptEchoRules()
         dictationShortcutLabel()
         nameSpellingRules()
         speakerUnify()
@@ -199,6 +200,19 @@ enum SelfTest {
         check(shown.caps == [rightOption.label] && !shown.caps.contains("Space"), "the dictation page shows the key set in Settings")
         check(DictationView.dictationShortcut([ShortcutBinding(action: .handsFree, key: rightOption, doubleTap: true)]).caps.first == "2×",
               "hands-free only: the double tap is shown")
+    }
+
+    static func promptEchoRules() {
+        let prompt = ["MOD", "Friday", "Black", "Promo", "Thank", "Pay", "Park", "KW", "PI", "Petr"]
+        check(LearnedVocabulary.isPromptEcho("Thank, Pay, Pay.", prompt: prompt), "a short echo of the prompt list is caught")
+        check(LearnedVocabulary.isPromptEcho("PY, Pay, KW, Park, Pl.", prompt: prompt), "clipped prompt words count as the echo")
+        check(!LearnedVocabulary.isPromptEcho("Abych měl možnost pokračovat.", prompt: prompt), "real speech is no echo")
+        check(!LearnedVocabulary.isPromptEcho("Pay to Park spustíme zítra.", prompt: prompt), "a sentence with prompt words is no echo")
+        check(LearnedVocabulary.isOnlyStockWords("Thank you.") && !LearnedVocabulary.isOnlyStockWords("Black Friday"),
+              "silence words versus a real short dictation")
+        var counts: [String: Int] = [:]
+        LearnedVocabulary.add("Thank you, Petr. Dank.", to: &counts)
+        check(counts["Thank"] == nil && counts["Dank"] == nil, "silence words are never learned")
     }
 
     static func sharingRules() {

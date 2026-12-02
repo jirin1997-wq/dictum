@@ -44,14 +44,21 @@ actor Transcriber {
         // The learned words go to Whisper as a comma list ("KW, Promo, Pay2Park"). Sometimes Whisper continues
         // that list instead of writing the speech, and loops ("Pay2Park, Pay2Park, …"; 100+ dictations dropped
         // on 20. and 23. 11. 2026). Such a result is decoded once more without the list.
-        if RuleSummarizer.isLooping(text) {
+        // A short echo of the list ("Thank, Pay, Pay.", "PY, Pay, KW, Park, Pl.", seen 2026-12-02) does not loop but is
+        // the list too: decoded again without it, and when that is no speech either, nothing is pasted.
+        let echo = LearnedVocabulary.isPromptEcho(text, prompt: LearnedVocabulary.promptWords())
+        if RuleSummarizer.isLooping(text) || echo {
             let plain = try await transcribeSmart(samples, prompt: false)
             let plainText = Self.joined(plain.segments)
-            let fixed = !RuleSummarizer.isLooping(plainText)
-            Diagnostics.log("diktát", "smyčka s nápovědou slovníku, bez ní \(fixed ? "v pořádku" : "taky šum"), znaků \(plainText.count)")
+            // Without the list Whisper cannot echo it: a result of prompt words ("Black Friday") is then really said.
+            // Empty or only "Thank you" means there was no speech.
+            let fixed = !RuleSummarizer.isLooping(plainText) && !LearnedVocabulary.isOnlyStockWords(plainText)
+            Diagnostics.log("diktát", "\(echo ? "ozvěna" : "smyčka") nápovědy slovníku, bez ní \(fixed ? "v pořádku" : "taky šum"), znaků \(plainText.count)")
             if fixed {
                 result = plain
                 text = plainText
+            } else if echo {
+                return (text: "", confidence: nil)
             }
         }
         guard !result.segments.isEmpty else { return (text: text, confidence: nil) }
