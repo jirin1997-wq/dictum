@@ -1,0 +1,2955 @@
+import ApplicationServices
+import AVFoundation
+import AppKit
+import Foundation
+import ScreenCaptureKit
+import ServiceManagement
+
+/// Sidebar sections of the main window.
+enum AppSection: String, CaseIterable, Identifiable, Hashable {
+    case dictation, meetings, insights, dictionary, snippets, style, transforms, scratchpad, story, settings, help
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dictation: "Diktování"
+        case .meetings: "Schůzky"
+        case .insights: "Přehled"
+        case .dictionary: "Slovník"
+        case .snippets: "Snippety"
+        case .style: "Styl"
+        case .transforms: "Transformace"
+        case .scratchpad: "Poznámkový blok"
+        case .story: "Příběh"
+        case .settings: "Nastavení"
+        case .help: "Nápověda"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .dictation: "mic.fill"
+        case .meetings: "record.circle"
+        case .insights: "chart.bar.xaxis"
+        case .dictionary: "character.book.closed"
+        case .snippets: "scissors"
+        case .style: "textformat"
+        case .transforms: "wand.and.stars"
+        case .scratchpad: "note.text"
+        case .story: "sparkles"
+        case .settings: "gearshape"
+        case .help: "questionmark.circle"
+        }
+    }
+
+    /// Rows of the main list in the sidebar; Settings and Help sit at the bottom.
+    static let mainRows: [AppSection] = [.dictation, .meetings, .insights, .dictionary, .snippets, .style, .transforms, .scratchpad, .story]
+}
+
+/// Shared app state for the window and the menu bar.
+@MainActor
+final class AppModel: ObservableObject {
+    struct MeetingFile: Identifiable, Hashable {
+        let url: URL
+        let date: Date
+        /// Name from the transcript heading ("# <name> · date"), when it is not the default "Schůzka".
+        var heading: String? = nil
+        var id: URL { url }
+        /// Without a name of its own the meeting shows as "Schůzka bez názvu" (the file name said nothing:
+        /// "schuzka-2026-11-20_14-03"). The list shows the date and time next to it.
+        var title: String { heading ?? L10n.t("Schůzka bez názvu") }
+    }
+
+    struct TranscriptEntry: Identifiable {
+        var id: Int { index }
+        let speaker: String
+        let time: String
+        let text: String
+        /// Position among the transcript lines of the file.
+        var index = 0
+    }
+
+    struct Permission: Identifiable {
+        let id: String
+        let title: String
+        let granted: Bool
+    }
+
+    /// Remembers the last opened section across launches.
+    @Published var section: AppSection? = AppSection(rawValue: UserDefaults.standard.string(forKey: "lastSection") ?? "") ?? .meetings {
+        didSet { UserDefaults.standard.set(section?.rawValue, forKey: "lastSection") }
+    }
+    @Published var meetingQuery = ""
+
+    // MARK: - Outlook calendar
+
+    @Published private(set) var outlookConnected = MicrosoftCalendar.shared.isConnected
+    /// Calendar access granted in macOS (EventKit). Set on refresh, so the settings views update.
+    @Published private(set) var systemCalendarAllowed = SystemCalendar.hasAccess
+    @Published private(set) var calendarEvents: [CalendarEvent] = []
+    @Published private(set) var calendarError: String?
+    /// The Outlook calendar is read from its published ICS link (ICSCalendar).
+    @Published private(set) var icsConnected = ICSCalendar.isConnected
+    @Published private(set) var icsChecking = false
+
+    /// Any calendar source is set up: the macOS Calendar app, an Outlook ICS link, or Microsoft 365 sign-in.
+    var calendarConnected: Bool { systemCalendarAllowed || icsConnected || outlookConnected }
+
+    /// Saves the Outlook ICS link after reading it once; a link that does not return a calendar is not kept.
+    func connectICS(_ text: String) {
+        guard let url = ICSCalendar.normalizedURL(text) else {
+            calendarError = L10n.t("To není odkaz na kalendář (má začínat https:// nebo webcal://).")
+            return
+        }
+        icsChecking = true
+        Keychain.save(url.absoluteString, account: ICSCalendar.keychainAccount)
+        Task {
+            defer { icsChecking = false }
+            do {
+                let text = try await ICSCalendar.text(force: true)
+                let count = ICSCalendar.parse(text).count
+                icsConnected = true
+                calendarError = nil
+                Diagnostics.log("kalendář", "Outlook ICS připojen, událostí v souboru: \(count)")
+                await refreshCalendar()
+            } catch {
+                ICSCalendar.forget()
+                icsConnected = false
+                calendarError = L10n.f("Kalendář se nepodařilo načíst: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    func disconnectICS() {
+        ICSCalendar.forget()
+        icsConnected = false
+        Task { await refreshCalendar() }
+    }
+
+    /// Events of every connected source between two moments, without duplicates (the same subject and start in two sources).
+    func eventsInCalendar(from start: Date, to end: Date) -> [CalendarEvent] {
+        var events = SystemCalendar.events(from: start, to: end)
+        if icsConnected, let text = ICSCalendar.cachedText { events += ICSCalendar.events(in: text, from: start, to: end) }
+        if outlookConnected { events += calendarEvents.filter { $0.end > start && $0.start < end } }
+        var seen = Set<String>()
+        return events.filter { seen.insert(TranscriptCleanup.folded($0.title) + "|\(Int($0.start.timeIntervalSince1970 / 60))").inserted }
+            .sorted { $0.start < $1.start }
+    }
+    private var calendarTimer: Timer?
+
+    func connectOutlook(clientID: String) {
+        Task {
+            do {
+                try await MicrosoftCalendar.shared.connect(clientID: clientID)
+                outlookConnected = true
+                calendarError = nil
+                await refreshCalendar()
+            } catch {
+                calendarError = error.localizedDescription
+            }
+        }
+    }
+
+    func disconnectOutlook() {
+        MicrosoftCalendar.shared.disconnect()
+        outlookConnected = false
+        calendarEvents = []
+    }
+
+    /// Calendar access through the macOS Calendar app (see SystemCalendar). Asks for permission once.
+    func enableSystemCalendar() async {
+        _ = await SystemCalendar.requestAccess()
+        await refreshCalendar()
+    }
+
+    /// Reloads today's events from every connected source. Runs at start, after connect, and every 10 minutes.
+    /// Then saved meetings are named after the calendar event they were recorded in (`applyCalendarTitles`).
+    func refreshCalendar() async {
+        systemCalendarAllowed = SystemCalendar.hasAccess
+        icsConnected = ICSCalendar.isConnected
+        var events = SystemCalendar.todayEvents()
+        var problem: String?
+        if icsConnected {
+            do {
+                _ = try await ICSCalendar.text()
+            } catch {
+                problem = L10n.f("Kalendář se nepodařilo načíst: %@", error.localizedDescription)
+            }
+        }
+        let clientID = UserDefaults.standard.string(forKey: "m365ClientID") ?? ""
+        if outlookConnected, !clientID.isEmpty {
+            do {
+                events += try await MicrosoftCalendar.shared.todayEvents(clientID: clientID)
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        calendarEvents = events
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) {
+            calendarEvents = eventsInCalendar(from: today, to: tomorrow)
+        }
+        calendarError = problem
+        if calendarConnected { applyCalendarTitles() }
+    }
+
+    /// Names saved meetings of the last 60 days after the calendar event they were recorded in (MeetingTitles.calendarEvent):
+    /// the event's subject is the meeting's own name. Never a name the user typed, never one already from the calendar;
+    /// a meeting whose origin is unknown keeps a name unless it is empty, generic, made by the rules, or the Teams name.
+    func applyCalendarTitles() {
+        let env = ProcessInfo.processInfo.environment
+        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil }),
+              let oldest = Calendar.current.date(byAdding: .day, value: -60, to: Date()) else { return }
+        let candidates = meetings.filter { $0.date >= oldest && !isWorking($0.url) }
+        guard let first = candidates.map(\.date).min() else { return }
+        let events = eventsInCalendar(from: first.addingTimeInterval(-86_400), to: Date().addingTimeInterval(86_400))
+        guard !events.isEmpty else { return }
+        var renamed = 0
+        for meeting in candidates {
+            let origin = MeetingTitles.origin(of: meeting.url)
+            let heading = Self.headingTitle(of: meeting.url)
+            switch origin?.source {
+            case .user?, .calendar?: continue
+            case .transcript?, .summary?: break
+            case nil:
+                let fileTitle = MeetingTitles.fileTitle(of: meeting.url)
+                guard heading == nil || heading == fileTitle || heading.map(Self.isRuleTitle) == true else { continue }
+            }
+            let teamsTitle = origin?.original ?? MeetingTitles.fileTitle(of: meeting.url)
+            guard let event = MeetingTitles.calendarEvent(forRecordingAt: meeting.date, teamsTitle: teamsTitle, in: events),
+                  TranscriptCleanup.folded(event.title) != TranscriptCleanup.folded(heading ?? ""),
+                  let text = try? String(contentsOf: meeting.url, encoding: .utf8) else { continue }
+            let name = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.backupBeforeRename(meeting.url) else { continue }
+            try? Self.renamedTranscript(text, to: name, start: meeting.date).write(to: meeting.url, atomically: true, encoding: .utf8)
+            MeetingTitles.save(.init(source: .calendar, original: origin?.original ?? heading), for: meeting.url)
+            Diagnostics.log("název", "\(meeting.url.lastPathComponent): z kalendáře \(heading ?? "bez názvu") → \(name)")
+            renamed += 1
+        }
+        if renamed > 0 {
+            refreshMeetings()
+            if let current = selected?.url { selected = meetings.first { $0.url == current } }
+        }
+    }
+
+    func startCalendarTimer() {
+        calendarTimer?.invalidate()
+        calendarTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refreshCalendar() }
+        }
+    }
+
+    /// Title of the calendar event running now (or starting within 10 minutes), if any.
+    func currentCalendarTitle() -> String? {
+        let now = Date()
+        return calendarEvents.first { event in
+            event.start.addingTimeInterval(-600) <= now && now <= event.end
+        }?.title
+    }
+
+    /// Records a calendar entry, named by its subject.
+    func recordCalendarEvent(_ event: CalendarEvent) {
+        startMeeting(title: event.title)
+    }
+
+    // MARK: - Account
+
+    @Published private(set) var account: GoogleAccount? = {
+        guard let data = UserDefaults.standard.data(forKey: "googleAccount") else { return nil }
+        return try? JSONDecoder().decode(GoogleAccount.self, from: data)
+    }()
+    @Published private(set) var isSigningIn = false
+    private let googleSignIn = GoogleSignIn()
+
+    func signInWithGoogle(clientID: String) {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        Task {
+            defer { isSigningIn = false }
+            do {
+                let signedIn = try await googleSignIn.signIn(clientID: clientID)
+                account = signedIn
+                UserDefaults.standard.set(try JSONEncoder().encode(signedIn), forKey: "googleAccount")
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func signOut() {
+        account = nil
+        UserDefaults.standard.removeObject(forKey: "googleAccount")
+    }
+
+    // MARK: - Voice profile (speaker recognition)
+
+    @Published private(set) var isEnrolling = false
+    @Published private(set) var voiceProfile: VoiceProfile? = VoiceProfile.load()
+    private let speakerDiarizer = SpeakerDiarizer()
+
+    var hasVoiceProfile: Bool { voiceProfile != nil }
+
+    var voiceProfileStatus: String {
+        guard let voiceProfile else { return L10n.t("Zatím žádný. Naučím se ho z diktování.") }
+        return L10n.f("%d s hlasu, učí se dál z diktování", Int(voiceProfile.seconds))
+    }
+
+    /// Records 30 s of the user's voice and stores the speaker embedding of the dominant speaker.
+    func enrollVoice() {
+        guard !isEnrolling, !isDictating, !isMeetingRecording else { return }
+        isEnrolling = true
+        lastError = nil
+        let enrollRecorder = Recorder()
+        Task {
+            defer { isEnrolling = false }
+            do {
+                try enrollRecorder.start()
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                enrollRecorder.stop()
+                let samples = enrollRecorder.drain()
+                let result = try await speakerDiarizer.diarize(samples)
+                guard let dominant = result.seconds.max(by: { $0.value < $1.value }),
+                      let embedding = result.embeddings[dominant.key] else {
+                    lastError = L10n.t("Hlas se nepodařilo rozpoznat. Mluv nahlas a sám.")
+                    return
+                }
+                let profile = VoiceProfile(embedding: embedding, seconds: dominant.value)
+                profile.save()
+                voiceProfile = profile
+            } catch {
+                lastError = L10n.f("Nahrání hlasu selhalo: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    func clearVoiceProfile() {
+        VoiceProfile.delete()
+        voiceProfile = nil
+    }
+
+    // MARK: - Named speakers
+
+    /// Named people recognised in meetings (Settings → Lidé and naming in a transcript).
+    @Published private(set) var speakerProfiles: [SpeakerProfile] = SpeakerProfile.load()
+
+    /// Records 30 s of another person's voice and saves it under `name`.
+    func enrollPerson(name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !isEnrolling, !isDictating, !isMeetingRecording else { return }
+        isEnrolling = true
+        lastError = nil
+        let recorder = Recorder()
+        Task {
+            defer { isEnrolling = false }
+            do {
+                try recorder.start()
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                recorder.stop()
+                let samples = recorder.drain()
+                let result = try await speakerDiarizer.diarize(samples)
+                guard let dominant = result.seconds.max(by: { $0.value < $1.value }),
+                      let embedding = result.embeddings[dominant.key] else {
+                    lastError = L10n.t("Hlas se nepodařilo rozpoznat. Mluv nahlas a sám.")
+                    return
+                }
+                addOrUpdateSpeaker(name: clean, embedding: embedding, seconds: dominant.value)
+            } catch {
+                lastError = L10n.f("Nahrání hlasu selhalo: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    /// Adds a person, or refines the voice of an existing person with the same name (case and diacritics
+    /// ignored: Teams writes "Horakova", the user "Horáková"). `meeting` is remembered so it never teaches twice.
+    private func addOrUpdateSpeaker(name: String, embedding: [Float], seconds: Double, meeting: String? = nil) {
+        var list = SpeakerProfile.load()
+        SpeakerLearning.backup()
+        if let index = list.firstIndex(where: { SpeakerLearning.sameName($0.name, name) }) {
+            if let meeting, list[index].learnedFrom?.contains(meeting) == true { return }
+            list[index].improve(with: embedding, seconds: min(seconds, SpeakerLearning.meetingLimit))
+            if let meeting { list[index].learnedFrom = (list[index].learnedFrom ?? []) + [meeting] }
+        } else {
+            list.append(SpeakerProfile(name: name, embedding: embedding, seconds: seconds, learnedFrom: meeting.map { [$0] }))
+        }
+        SpeakerProfile.save(list)
+        speakerProfiles = list
+    }
+
+    /// Whether a voice named by hand may refine the saved voice of that person: it must sound like them
+    /// (at least 0.60) and clearly more like them than like anybody else (0.15 ahead). A new person always may.
+    /// A loudspeaker copy on the microphone mixes two people (0.75 / 0.63 on 2026-11-26) and fails the margin.
+    nonisolated static func mayLearnNamedVoice(_ embedding: [Float], name: String, profiles: [SpeakerProfile],
+                                               user: VoiceProfile?) -> Bool {
+        guard let profile = profiles.first(where: { SpeakerLearning.sameName($0.name, name) }) else { return true }
+        let own = cosine(profile.embedding, embedding)
+        var others = profiles.filter { !SpeakerLearning.sameName($0.name, name) }.map { cosine($0.embedding, embedding) }
+        if let user { others.append(cosine(user.embedding, embedding)) }
+        return own >= 0.60 && own - (others.max() ?? -1) >= 0.15
+    }
+
+    func deleteSpeakerProfile(_ profile: SpeakerProfile) {
+        // From disk, not the copy in memory: learning may have saved a newer list meanwhile.
+        let list = SpeakerProfile.load().filter { $0.id != profile.id }
+        SpeakerProfile.save(list)
+        speakerProfiles = list
+    }
+
+    /// Names a speaker of the selected meeting: saves their voice for next time and renames the label in the transcript.
+    func nameSpeaker(label: String, name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = selected?.url, !clean.isEmpty, clean != label else { return }
+        guard !isBusy(url) else { return }
+
+        let sidecar = SpeakerSample.sidecarURL(for: url)
+        var savedVoice = false
+        var voiceMismatch = false
+        if let data = try? Data(contentsOf: sidecar),
+           var samples = try? JSONDecoder().decode([SpeakerSample].self, from: data),
+           let index = samples.firstIndex(where: { $0.label == label }) {
+            let sample = samples[index]
+            let meeting = url.deletingPathExtension().lastPathComponent
+            if Self.mayLearnNamedVoice(sample.embedding, name: clean, profiles: SpeakerProfile.load(), user: voiceProfile) {
+                addOrUpdateSpeaker(name: clean, embedding: sample.embedding, seconds: sample.seconds, meeting: meeting)
+                savedVoice = true
+            } else {
+                voiceMismatch = true
+            }
+            samples[index] = SpeakerSample(label: clean, embedding: sample.embedding, seconds: sample.seconds)
+            if let out = try? JSONEncoder().encode(samples) {
+                try? out.write(to: sidecar, options: .atomic)
+            }
+        }
+        // Without a voice sample the name only changes the transcript. Say so instead of failing silently.
+        if voiceMismatch {
+            lastError = L10n.f("Hlas nezní jako uložený hlas %@, uloží se jen přepis.", clean)
+        } else if !savedVoice {
+            lastError = L10n.t("U této schůzky není uložený vzorek hlasu. Uloží se jen přepis.")
+        }
+
+        // The name is already a speaker of this meeting: the two are one person, joined with their voice samples.
+        if entries.contains(where: { $0.speaker == clean }) {
+            _ = SpeakerUnify.merge(label, into: clean, transcript: url)
+        } else if let text = try? String(contentsOf: url, encoding: .utf8) {
+            let renamed = text.replacingOccurrences(of: "**\(label)**", with: "**\(clean)**")
+            try? renamed.write(to: url, atomically: true, encoding: .utf8)
+        }
+        // The summary names the same speaker: it gets the name too, without writing the summary again.
+        let summaryURL = Self.summaryURL(for: url)
+        if let summary = try? String(contentsOf: summaryURL, encoding: .utf8) {
+            let renamed = Self.renamedSpeaker(in: summary, label: label, name: clean)
+            if renamed != summary { try? renamed.write(to: summaryURL, atomically: true, encoding: .utf8) }
+        }
+        Diagnostics.log("mluvčí", "pojmenován \(label) → \(clean), hlas \(savedVoice ? "uložen" : voiceMismatch ? "neodpovídá, neuložen" : "bez vzorku")")
+        loadSelected()
+    }
+
+    /// `label` replaced by `name` wherever it stands as a whole label: "Osoba 3" but not "Osoba 33",
+    /// "**Host 2**" and "Host 2 navrhl". The same speaker joined with "&" is written once.
+    nonisolated static func renamedSpeaker(in text: String, label: String, name: String) -> String {
+        let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: label) + "(?![\\p{L}\\p{N}])"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let template = NSRegularExpression.escapedTemplate(for: name)
+        let replaced = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+        return replaced.replacingOccurrences(of: "**\(name) & \(name)**", with: "**\(name)**")
+    }
+
+    /// The text names this speaker as a whole label: "Osoba 3" is not found in "Osoba 33".
+    nonisolated static func mentions(_ label: String, in text: String) -> Bool {
+        renamedSpeaker(in: text, label: label, name: "\u{1}") != text
+    }
+
+    /// Speakers the recognizer could not name ("Osoba 3", "Host 2", "Ostatní"), the most heard first, with
+    /// their share of the speech, number of lines and their longest line as a sample.
+    struct UnnamedSpeaker: Identifiable {
+        let label: String
+        let lines: Int
+        let share: Double
+        let sample: String
+        var id: String { label }
+    }
+
+    var unnamedSpeakers: [UnnamedSpeaker] {
+        let total = max(1, entries.reduce(0) { $0 + $1.text.count })
+        let groups = Dictionary(grouping: entries.filter { SpeakerNaming.isGeneric($0.speaker) }, by: \.speaker)
+        return groups.map { label, lines in
+            let size = lines.reduce(0) { $0 + $1.text.count }
+            let sample = lines.map(\.text).filter { !RuleSummarizer.isLooping($0) && !MeetingSummarizer.isFiller($0) }
+                .max { $0.count < $1.count } ?? lines.first?.text ?? ""
+            return UnnamedSpeaker(label: label, lines: lines.count, share: Double(size) / Double(total), sample: sample)
+        }
+        .sorted { $0.share > $1.share }
+    }
+
+    /// Joins two speakers of the open meeting: every line of `label` gets `into`.
+    func mergeSpeaker(label: String, into: String) {
+        guard let url = selected?.url, label != into, !isBusy(url) else { return }
+        if SpeakerUnify.merge(label, into: into, transcript: url) {
+            Diagnostics.log("mluvčí", "ručně sloučeno \(label) → \(into)")
+            panels.showToast(title: L10n.t("Mluvčí sloučeni"),
+                             message: "\(label) → \(into)",
+                             primary: nil, secondary: nil)
+        }
+        loadSelected()
+    }
+
+    /// Speakers of the open meeting that sound like another speaker (score ≥ 0.70), to offer a merge.
+    func sameVoiceSuggestions() -> [(from: String, into: String, score: Float)] {
+        guard let url = selected?.url,
+              let data = try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)),
+              let samples = try? JSONDecoder().decode([SpeakerSample].self, from: data) else { return [] }
+        let present = Set(entries.map(\.speaker))
+        return SpeakerUnify.sameVoicePairs(samples, threshold: SpeakerUnify.suggestThreshold)
+            .filter { present.contains($0.from) && present.contains($0.into) }
+    }
+
+    /// Whether the open meeting has a voice sample for this label, so naming it also saves the voice.
+    func hasVoiceSample(label: String) -> Bool {
+        guard let url = selected?.url,
+              let data = try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)),
+              let samples = try? JSONDecoder().decode([SpeakerSample].self, from: data) else { return false }
+        return samples.contains { $0.label == label }
+    }
+    @Published private(set) var modelProgress: Double = 0
+    @Published private(set) var detectedMeeting: String?
+    @Published var autoRecordTeams: Bool = UserDefaults.standard.bool(forKey: "autoRecordTeams") {
+        didSet { UserDefaults.standard.set(autoRecordTeams, forKey: "autoRecordTeams") }
+    }
+    @Published var meetings: [MeetingFile] = []
+    /// Folder names under the transcript directory. Empty when there are none.
+    @Published private(set) var folders: [String] = []
+    /// Folder shown in the list; nil = all meetings.
+    @Published var folderFilter: String?
+    @Published var selected: MeetingFile? {
+        didSet { loadSelected() }
+    }
+    @Published private(set) var entries: [TranscriptEntry] = []
+    @Published private(set) var isMeetingRecording = false
+    @Published private(set) var isFinalizing = false
+    @Published private(set) var isDictating = false
+    @Published private(set) var modelReady = false
+    @Published private(set) var modelStatus = L10n.t("Načítám model…")
+    @Published var lastDictation: String = ""
+    /// Recent dictations, newest first.
+    @Published private(set) var history: [DictationEntry] = DictationHistory.load()
+    /// The transcript as it was shown before the user's edit, to learn corrections from the diff.
+    var shownDictation = ""
+
+    /// Loads a past dictation into the editor, so a correction can be saved from it.
+    func loadDictation(_ entry: DictationEntry) {
+        lastDictation = entry.text
+        shownDictation = entry.text
+    }
+    @Published private(set) var corrections: [String: String] = Corrections.all
+    @Published var lastError: String? {
+        didSet {
+            if let lastError, lastError != oldValue { Diagnostics.log("chyba", lastError) }
+        }
+    }
+
+    let transcriber = Transcriber()
+    let usage = UsageStore()
+    private let panels = FloatingPanels()
+    private var cancelledSamples: [Float]?
+    private var meetingStartedAt: Date?
+    private let recorder = Recorder()
+    /// Hotkeys of the shortcut bindings that are key combinations (Carbon). Modifier-only keys use the event monitor.
+    private var shortcutHotKeys: [HotKey] = []
+    private var shortcutSignature = ""
+    /// Whether each modifier binding's key is down, so one press fires once.
+    private var modifierDown: [UUID: Bool] = [:]
+    private var tapDetector = TapDetector()
+    /// Dictation started with a press (hands-free): releasing the key does not stop it.
+    private var handsFreeActive = false
+    private lazy var notetaker = Notetaker(transcriber: transcriber)
+    private var started = false
+    private var liveTimer: Timer?
+    private var teamsTimer: Timer?
+    private var autoStarted = false
+    /// When the call window was last seen missing during a recording; nil while it is visible.
+    private var callGoneSince: Date?
+    private var callHits = 0
+    /// Last time the Teams participants were read during a recording.
+    private var lastParticipantScan = Date.distantPast
+    /// Title of the call window seen at the last check, for logging changes only.
+    private var lastCallTitle: String?
+    /// An automatic recording stops only when the call window has been gone this long AND nobody spoke
+    /// for the quiet time. Switching to another window, or Teams changing its view, must never end a recording.
+    static let autoStopAbsence: TimeInterval = 15 * 60
+    static let autoStopQuiet: TimeInterval = 10 * 60
+
+    static func shouldAutoStop(absent: TimeInterval, quiet: TimeInterval) -> Bool {
+        absent >= autoStopAbsence && quiet >= autoStopQuiet
+    }
+
+    // Fast end of a Teams call. Leaving a call closes its window AND Teams stops capturing from the microphone
+    // in the same 5 s check (seen at every real call end 2026-11-23 to 11-27). Teams keeps the microphone open
+    // while muted, so during a call the window may vanish (view switch, reload) but the microphone stays on.
+    // The longest gap with both signs gone while the call went on was 5 s (logged), 35 s inferred (Teams relaunch).
+    /// The end signs must hold this long and for this many checks (a main-thread stall or sleep skips checks).
+    static let endConfirm: TimeInterval = 60
+    static let endChecksNeeded = 10
+    /// From here a toast counts down with "Keep recording".
+    static let endWarn: TimeInterval = 40
+    /// The fast rule needs the call seen this long: a 5 s splash window once looked like a call (2026-11-19).
+    static let armAfter: TimeInterval = 30
+    /// A Teams process younger than this is rejoining a call (relaunch on 2026-11-26 took 30 s), not ending it.
+    static let relaunchGrace: TimeInterval = 120
+    /// Teams quit (Cmd+Q) this long after a Teams call ends the recording.
+    static let teamsQuitStop: TimeInterval = 180
+
+    /// What the detectors say about the call of a running recording.
+    enum EndSignal: Equatable {
+        /// A call window is there.
+        case present
+        /// Teams runs, no call window, and Teams does not capture from the microphone.
+        case teamsEnded
+        /// The call was in Teams and the Teams process is gone.
+        case teamsQuit
+        /// No window, but nothing proves the end (microphone on or unknown, another app, Teams just relaunched).
+        case unknown
+    }
+
+    enum StopKind: Equatable { case teamsEnded, teamsQuit, fallback }
+
+    enum AutoStopVerdict: Equatable {
+        case keep
+        case warn(remaining: Int)
+        case stop(StopKind)
+    }
+
+    /// The auto-stop rule, pure so the self-test can run it. `endFor`/`endChecks`: how long and over how many
+    /// checks `.teamsEnded` has held; `armed`: the Teams call was seen long enough; `keepAfterCall`: the user
+    /// chose "Keep recording"; `absent`/`quiet`: for the slow fallback (other apps, microphone unknown).
+    /// `quitFor`: how long the Teams process has been gone.
+    static func autoStopVerdict(signal: EndSignal, endFor: TimeInterval, endChecks: Int, armed: Bool,
+                                keepAfterCall: Bool, absent: TimeInterval, quiet: TimeInterval,
+                                quitFor: TimeInterval = 0) -> AutoStopVerdict {
+        switch signal {
+        case .present:
+            return .keep
+        case .teamsEnded where armed && !keepAfterCall:
+            // 2 s tolerance: the 5 s timer drifts, the 13th check may land at 59.9 s.
+            if endFor >= endConfirm - 2 && endChecks >= endChecksNeeded { return .stop(.teamsEnded) }
+            // After sleep or a stall the time may be up while checks are missing: count those at 5 s each.
+            let byTime = Int((endConfirm - endFor).rounded(.up))
+            let byChecks = (endChecksNeeded - endChecks) * 5
+            if endFor >= endWarn { return .warn(remaining: max(1, byTime, byChecks)) }
+            return .keep
+        case .teamsQuit where armed && !keepAfterCall:
+            if quitFor >= teamsQuitStop { return .stop(.teamsQuit) }
+        default:
+            break
+        }
+        return shouldAutoStop(absent: absent, quiet: quiet) ? .stop(.fallback) : .keep
+    }
+
+    /// Since when `.teamsEnded` holds, and over how many checks; nil while it does not.
+    private var endSince: Date?
+    private var endCount = 0
+    /// How long the Teams call of this recording was seen, counted per check (sleep does not count).
+    private var callSeenFor: TimeInterval = 0
+    private var lastTeamsTick: Date?
+    /// The last call window seen during this recording was Teams.
+    private var lastCallWasTeams = false
+    /// The user chose "Keep recording" after the call ended: no automatic stop for this recording.
+    private var keepAfterCall = false
+    /// The countdown toast is showing (so only that toast is hidden when the call comes back).
+    private var endToastShown = false
+    /// Last time Teams captured from the microphone while the call window was there. A missing microphone
+    /// proves the end only if it was on just before the window went: a call joined without computer audio
+    /// (room system, phone, "Don't use audio"), or moved to one mid-call, never has it on.
+    private var lastMicOnAt: Date?
+    static let micRecent: TimeInterval = 30
+    /// Teams process seen at the last check and when that process was first seen (launchDate can be nil).
+    private var teamsPid: pid_t = 0
+    private var teamsFirstSeen: Date?
+    /// The recording belongs to the call: it started with the call window open, or the call came within
+    /// `callJoinWindow` of the start (started by hand just before joining). A recording of an in-person meeting
+    /// with a short Teams call in the middle keeps the slow, speech-aware rule.
+    private var fastEligible = false
+    static let callJoinWindow: TimeInterval = 2 * 60
+    /// Since when the Teams process is gone.
+    private var quitSince: Date?
+
+    private func resetAutoStopState() {
+        endSince = nil
+        endCount = 0
+        callSeenFor = 0
+        lastTeamsTick = nil
+        lastCallWasTeams = false
+        keepAfterCall = false
+        callGoneSince = nil
+        lastMicOnAt = nil
+        fastEligible = false
+        quitSince = nil
+        if endToastShown {
+            endToastShown = false
+            panels.hideToast()
+        }
+    }
+    private var dismissedTitle: String?
+    /// Call whose pop-up was already shown. Cleared when the call window disappears.
+    private var promptedTitle: String?
+
+    /// Current state of the permissions the app needs.
+    var permissions: [Permission] {
+        [
+            Permission(id: "mic", title: "Mikrofon",
+                       granted: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized),
+            Permission(id: "ax", title: "Vkládání textu (Přístupnost)",
+                       granted: AXIsProcessTrusted()),
+            Permission(id: "sck", title: "Systémový zvuk (Záznam obrazovky)",
+                       granted: CGPreflightScreenCaptureAccess()),
+            // Without it the dictation key (fn, Right Shift) is only seen while Dictum is the front app.
+            Permission(id: "listen", title: "Sledování klávesy (Input Monitoring)",
+                       granted: CGPreflightListenEventAccess()),
+        ]
+    }
+
+    /// Whether Dictum starts at login. Only works for the installed .app bundle (see scripts/make-app.sh).
+    @Published private(set) var launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            lastError = L10n.f("Nastavení přihlášení selhalo: %@", error.localizedDescription)
+        }
+        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    /// First launch only: offers to start Dictum at login. The question is never asked again,
+    /// later changes go through Settings → Obecné.
+    private func offerLaunchAtLoginOnce() {
+        guard !UserDefaults.standard.bool(forKey: "launchAtLoginAsked") else { return }
+        UserDefaults.standard.set(true, forKey: "launchAtLoginAsked")
+        guard !launchAtLoginEnabled else { return }
+        Task { @MainActor [weak self] in
+            // Let the window and the status card settle first.
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self?.panels.showToast(
+                title: L10n.t("Spouštět Dictum po přihlášení?"),
+                message: L10n.t("Dictum bude připravený hned po startu Macu."),
+                primary: (label: L10n.t("Zapnout"), action: { [weak self] in self?.setLaunchAtLogin(true) }),
+                secondary: (label: L10n.t("Teď ne"), action: {})
+            )
+        }
+    }
+
+    // MARK: - Status file (read by scripts/verify-install.sh)
+
+    /// Where the running app reports what macOS really lets it do.
+    static var statusFileURL: URL {
+        Notetaker.outputDirectory().deletingLastPathComponent().appendingPathComponent("status.json")
+    }
+
+    /// Result of the ScreenCaptureKit probe: nil until it has run.
+    private var screenCaptureProbe: Bool?
+    private var lastStatusLine = ""
+
+    /// Writes the permission state as this process sees it: the system flags and real probes.
+    /// A flag can say "granted" while the call still fails (stale entry for an older build), so both are recorded.
+    private func writeStatusFile() {
+        let accessibility = AXIsProcessTrusted()
+        let screenCapture = CGPreflightScreenCaptureAccess()
+        let microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        // Probe: reading the focused app works only with the Accessibility permission.
+        var focused: CFTypeRef?
+        let axError = AXUIElementCopyAttributeValue(
+            AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &focused)
+        let accessibilityProbe = axError != .apiDisabled
+
+        let line = "\(accessibility)|\(accessibilityProbe)|\(screenCapture)|\(String(describing: screenCaptureProbe))|\(microphone)|\(modelReady)"
+        guard line != lastStatusLine else { return }
+        lastStatusLine = line
+
+        var payload: [String: Any] = [
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "updated": ISO8601DateFormatter().string(from: Date()),
+            "accessibility": accessibility,
+            "accessibilityProbe": accessibilityProbe,
+            "screenCapture": screenCapture,
+            "microphone": microphone,
+            "modelReady": modelReady
+        ]
+        if let screenCaptureProbe { payload["screenCaptureProbe"] = screenCaptureProbe }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
+        try? data.write(to: Self.statusFileURL, options: .atomic)
+    }
+
+    /// Probe: listing shareable content succeeds only with the Screen Recording permission. Nothing is captured.
+    private func probeScreenCapture() {
+        Task { @MainActor [weak self] in
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            self?.screenCaptureProbe = content != nil
+            self?.writeStatusFile()
+        }
+    }
+
+    /// Asks macOS again for one permission and opens its pane in System Settings.
+    /// After a denial macOS shows no prompt, so the pane is the only way to re-enable it.
+    func grantPermission(id: String) {
+        switch id {
+        case "mic":
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            openPrivacyPane("Privacy_Microphone")
+        case "ax":
+            _ = Paster.hasAccessibility(prompt: true)
+            openPrivacyPane("Privacy_Accessibility")
+        case "sck":
+            _ = CGRequestScreenCaptureAccess()
+            openPrivacyPane("Privacy_ScreenCapture")
+        case "listen":
+            _ = CGRequestListenEventAccess()
+            openPrivacyPane("Privacy_ListenEvent")
+        default:
+            break
+        }
+    }
+
+    private func openPrivacyPane(_ anchor: String) {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        AppTheme.apply()
+        Notifier.install()
+        Diagnostics.status = { [weak self] in
+            guard let self else { return "" }
+            // "zpřesňování": a refine pass runs; quitting or reinstalling now interrupts it.
+            return "nahrávání=\(self.isMeetingRecording) diktování=\(self.isDictating) zpřesňování=\(self.refining.count) "
+                + "souhrny=\(self.summarizing.count) model=\(self.modelReady) "
+                + "soubor=\(self.notetaker.currentFile?.lastPathComponent ?? "-") hovor=\(self.lastCallTitle ?? "-")"
+        }
+        resumeUnfinishedRefines()
+        SpeakerDialogState.participantsProvider = { [weak self] in self?.participantsOfSelected() ?? [] }
+        SpeakerDialogState.voiceProvider = { [weak self] label in self?.hasVoiceSample(label: label) ?? false }
+
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        AppIcon.install()
+        // Relearn names and jargon from clean text only: saved meeting lines and dictations, noise skipped.
+        LearnedVocabulary.migrateIfNeeded { [history] in
+            let folder = Notetaker.outputDirectory()
+            let files = (FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?
+                .compactMap { $0 as? URL } ?? [])
+                .filter { $0.pathExtension == "md" }
+            let lines = files.flatMap { url -> [String] in
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+                // All lines, noise included: rebuild() learns from the clean ones and blocks the noise words.
+                return text.split(separator: "\n").compactMap { line in
+                    String(line).firstMatch(of: MeetingMerge.linePattern).map { String($0.3) }
+                }
+            }
+            return lines + history.map(\.text)
+        }
+
+        // Right Shift held = dictation (push-to-talk). Option+Space stays as well.
+        // The dictation key needs Input Monitoring to be seen in other apps. Ask once, and say in the log.
+        if !CGPreflightListenEventAccess() {
+            Diagnostics.log("oprávnění", "Input Monitoring chybí, žádám o něj: klávesa diktování funguje jen v Dictum")
+            _ = CGRequestListenEventAccess()
+        }
+        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor in self?.handleModifier(event) }
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor in self?.handleModifier(event) }
+            return event
+        }
+
+        _ = Paster.hasAccessibility(prompt: true)
+        AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        // Registers Dictum in "Screen & System Audio Recording" on first launch, so the user only has to switch it on.
+        if !CGPreflightScreenCaptureAccess() {
+            _ = CGRequestScreenCaptureAccess()
+        }
+
+        refreshShortcuts()
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refreshShortcuts() }
+        }
+
+        refreshMeetings()
+        // Once per version of the cleanup: older transcripts get the same cleanup as new ones (backups kept as .orig).
+        migrateTitleOrigins()
+        // The cleanup first, then learning and naming read the cleaned files (both change the same files).
+        improveAllTranscripts(auto: true) { [weak self] in self?.learnFromSavedMeetings() }
+        offerLaunchAtLoginOnce()
+        // Development aids for checking the UI without a live call: DICTUM_SECTION opens a section,
+        // DICTUM_DEMO_PROMPT shows the meeting prompt once.
+        let environment = ProcessInfo.processInfo.environment
+        if let raw = environment["DICTUM_SECTION"], let opened = AppSection(rawValue: raw) { section = opened }
+        if environment["DICTUM_DEMO_PROMPT"] != nil { offerRecording("Demo: porada týmu") }
+        if environment["DICTUM_LAUNCHER_DEMO"] != nil { setLauncher(true) }
+        writeStatusFile()
+        probeScreenCapture()
+        // A newer release on GitHub is offered once a day (UpdateChecker), never while a meeting records.
+        UpdateChecker.shared.start { [weak self] release in
+            guard let self, !self.isMeetingRecording else { return }
+            self.panels.showToast(
+                title: L10n.f("Nová verze Dictum %@", release.version),
+                message: release.notes.split(separator: "\n").first.map(String.init) ?? L10n.t("Schůzky a nastavení zůstanou."),
+                primary: (label: L10n.t("Nainstalovat"), action: { [weak self] in Task { await self?.installUpdate(release) } }),
+                secondary: (label: L10n.t("Později"), action: {})
+            )
+        }
+
+        loadModel()
+        startTeamsWatch()
+        startCalendarTimer()
+        if UserDefaults.standard.bool(forKey: "launcherEnabled") {
+            setLauncher(true)
+        }
+        Task { await refreshCalendar() }
+    }
+
+    /// Downloads and loads the model. Safe to call again after a failure (retry button).
+    func loadModel() {
+        guard !modelReady else { return }
+        modelStatus = "Stahuji model…"
+        lastError = nil
+        Task {
+            do {
+                try await transcriber.load { [weak self] fraction in
+                    Task { @MainActor in self?.modelProgress = fraction }
+                }
+                modelReady = true
+                modelStatus = L10n.t("Model připraven, offline")
+                Diagnostics.log("model", "přepis načten")
+            } catch {
+                modelStatus = "Model selhal"
+                lastError = L10n.f("Model se nepodařilo stáhnout: %@", error.localizedDescription)
+                Diagnostics.log("model", "přepis selhal: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Meetings list
+
+    /// Folder names under the transcript directory (one level, no nesting).
+    func refreshFolders() {
+        let directory = Notetaker.outputDirectory()
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        folders = items
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+            .map { $0.lastPathComponent }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Creates a folder under the transcript directory. Returns false if the name is empty or taken.
+    @discardableResult
+    func createFolder(named name: String) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        guard !clean.isEmpty else { return false }
+        let url = Notetaker.outputDirectory().appendingPathComponent(clean, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: url.path) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+        refreshFolders()
+        return true
+    }
+
+    /// Moves a transcript into a folder (nil = top level). The recording meeting cannot be moved.
+    /// Takes the noise lines out of the selected transcript (repeated words, hallucinations). Keeps a `.bak` copy first.
+    func cleanSelectedTranscript() {
+        guard let meeting = selected, !isBusy(meeting.url) else { return }
+        let result = TranscriptCleanup.improve(meeting.url)
+        if result.changed {
+            panels.showToast(title: L10n.t("Přepis vylepšen"),
+                             message: L10n.f("Šum: %d, ozvěna: %d, sloučené hlasy: %d. Původní verze je uložená vedle.",
+                                             result.noise, result.echo, result.merges.count),
+                             primary: nil, secondary: nil)
+        } else {
+            lastError = L10n.t("Nenašel jsem žádný šum k odstranění.")
+        }
+        refreshMeetings()
+        loadSelected()
+    }
+
+    /// Once after the update that keeps who named a meeting (2026-11-30): names typed by the user before are marked so,
+    /// names made from the transcript can be replaced by one from the summary (MeetingTitles.migratedOrigins).
+    func migrateTitleOrigins() {
+        let key = "titleOriginV1"
+        let env = ProcessInfo.processInfo.environment
+        guard !UserDefaults.standard.bool(forKey: key),
+              ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        let logs = [Diagnostics.logURL.appendingPathExtension("1"), Diagnostics.logURL]
+        let log = logs.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+        // The oldest line of the log: renames before it are not known.
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let start = log.split(separator: "\n").lazy.compactMap { formatter.date(from: String($0.prefix(19))) }.first
+        guard let start else { UserDefaults.standard.set(true, forKey: key); return }
+        let found = MeetingTitles.migratedOrigins(meetings: meetings.map { ($0.url, $0.date, Self.headingTitle(of: $0.url)) },
+                                                  log: log, logStart: start)
+        for (url, origin) in found where MeetingTitles.origin(of: url) == nil { MeetingTitles.save(origin, for: url) }
+        Diagnostics.log("název", "původ názvů: ručně \(found.values.filter { $0.source == .user }.count), z přepisu \(found.values.filter { $0.source == .transcript }.count)")
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    /// Once after the update that brought voice learning (2026-11-30): the saved meetings, oldest first, teach
+    /// the saved voices of the people named in them, with the same gates as a new meeting.
+    func learnFromSavedMeetings() {
+        let key = "speakerLearningV1"
+        // Once after the update of 2026-11-30: "Host N" voices of older meetings that are clearly a saved person get the name.
+        let namingKey = "retroNamingV1"
+        let env = ProcessInfo.processInfo.environment
+        let learn = !UserDefaults.standard.bool(forKey: key), name = !UserDefaults.standard.bool(forKey: namingKey)
+        guard learn || name,
+              ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        let urls = meetings.map(\.url).sorted { $0.lastPathComponent < $1.lastPathComponent }.filter { !isWorking($0) }
+        batchBusy.formUnion(urls)
+        let folder = Notetaker.outputDirectory().deletingLastPathComponent().appendingPathComponent("zalohy", isDirectory: true)
+        Task {
+            let outcome = await Task.detached(priority: .utility) { () -> (profiles: [SpeakerProfile]?, renamed: Int) in
+                var last: [SpeakerProfile]?
+                if learn {
+                    for url in urls { if let profiles = SpeakerLearning.learn(fromTranscript: url) { last = profiles } }
+                }
+                var renamed = 0
+                if name {
+                    let profiles = last ?? SpeakerProfile.load()
+                    let user = VoiceProfile.load()
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.dateFormat = "yyyy-MM-dd_HH-mm"
+                    let backup = folder.appendingPathComponent("\(formatter.string(from: Date()))-pred-pojmenovanim", isDirectory: true)
+                    for url in urls {
+                        renamed += SpeakerLearning.nameFromProfiles(transcript: url, profiles: profiles, user: user, backup: backup).count
+                    }
+                }
+                return (last, renamed)
+            }.value
+            UserDefaults.standard.set(true, forKey: key)
+            UserDefaults.standard.set(true, forKey: namingKey)
+            batchBusy.subtract(urls)
+            // From disk: a name given meanwhile (or a refine that learned) saved a newer list than the batch saw.
+            if outcome.profiles != nil { speakerProfiles = SpeakerProfile.load() }
+            if outcome.renamed > 0 {
+                Diagnostics.log("učení", "pojmenováno hlasů ve starších schůzkách: \(outcome.renamed)")
+                refreshMeetings()
+                loadSelected()
+            }
+        }
+    }
+
+    /// Runs the transcript cleanup over every saved meeting that is not being recorded or processed.
+    /// Runs once by itself after an update (`auto`), and on demand from Settings → Data.
+    func improveAllTranscripts(auto: Bool = false, then next: (() -> Void)? = nil) {
+        // V4 (2026-11-27): Whisper's stock lines under voiceless labels in English calls, sound tags, cut sentences.
+        // V5 (2026-11-30): short non-Czech lines under junk labels of Czech meetings; voices merged from 0.70.
+        let key = "transcriptsImprovedV5"
+        if auto, UserDefaults.standard.bool(forKey: key) { next?(); return }
+        let urls = meetings.map(\.url).filter { !isWorking($0) }
+        batchBusy.formUnion(urls)
+        Task {
+            let results = await Task.detached(priority: .utility) {
+                urls.map { TranscriptCleanup.improve($0) }
+            }.value
+            batchBusy.subtract(urls)
+            UserDefaults.standard.set(true, forKey: key)
+            let changed = results.filter(\.changed).count
+            let noise = results.reduce(0) { $0 + $1.noise }
+            let echo = results.reduce(0) { $0 + $1.echo }
+            let merges = results.reduce(0) { $0 + $1.merges.count }
+            Diagnostics.log("čištění", "hromadně: schůzek \(urls.count), změněno \(changed), šum \(noise), ozvěna \(echo), hlasy \(merges)")
+            refreshMeetings()
+            loadSelected()
+            next?()
+            if changed > 0 || !auto {
+                panels.showToast(title: L10n.f("Vylepšeno přepisů: %d", changed),
+                                 message: L10n.f("Šum: %d, ozvěna: %d, sloučené hlasy: %d. Původní verze jsou uložené vedle.", noise, echo, merges),
+                                 primary: nil, secondary: nil)
+            }
+        }
+    }
+
+    /// Saves the open meeting as one Markdown file: the transcript, then the summary when there is one.
+    func exportSelected() {
+        guard let meeting = selected,
+              let text = try? String(contentsOf: meeting.url, encoding: .utf8) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(meeting.title).md"
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        var out = text
+        if !summary.isEmpty {
+            out += "\n\n---\n\n# Shrnutí\n\n" + summary + "\n"
+        }
+        do {
+            try out.write(to: target, atomically: true, encoding: .utf8)
+            Diagnostics.log("export", "\(meeting.url.lastPathComponent) → \(target.lastPathComponent)")
+        } catch {
+            lastError = L10n.f("Export selhal: %@", error.localizedDescription)
+        }
+    }
+
+    /// Imports a transcript (.md) or a Dictum recording (.wav) into the meetings folder.
+    /// A recording gets its transcript made by the accurate second pass, as after a meeting.
+    func importMeetingsFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedFileTypes = ["md"] + AudioImport.extensions
+        panel.message = L10n.t("Vyber přepis (.md) nebo nahrávku (wav, m4a, mp3…).")
+        guard panel.runModal() == .OK else { return }
+
+        let folder = Notetaker.outputDirectory()
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let displayFormatter = DateFormatter()
+        displayFormatter.locale = Locale(identifier: "cs_CZ")
+        displayFormatter.dateFormat = "d. M. yyyy H:mm"
+        var last: URL?
+        var recordings: [(source: URL, audio: URL, transcript: URL, heading: String)] = []
+        let manager = FileManager.default
+        for source in panel.urls {
+            let name = source.deletingPathExtension().lastPathComponent
+            // Starts with "schuzka-<date>" so the meeting list reads the date from the name. Unique, so two files
+            // with the same name in the same second never overwrite each other.
+            let stem = "schuzka-\(formatter.string(from: Date())) \(name)"
+            var base = stem
+            var counter = 2
+            while manager.fileExists(atPath: folder.appendingPathComponent("\(base).md").path)
+                    || manager.fileExists(atPath: folder.appendingPathComponent("\(base).wav").path)
+                    || recordings.contains(where: { $0.transcript.lastPathComponent == "\(base).md" }) {
+                base = "\(stem) \(counter)"
+                counter += 1
+            }
+            let transcript = folder.appendingPathComponent("\(base).md")
+            if source.pathExtension.lowercased() == "md" {
+                do {
+                    try manager.copyItem(at: source, to: transcript)
+                    Diagnostics.log("import", "\(source.lastPathComponent) → \(transcript.lastPathComponent)")
+                    last = transcript
+                } catch {
+                    lastError = L10n.f("Import selhal: %@", error.localizedDescription)
+                }
+            } else {
+                let heading = "# \(name) · \(displayFormatter.string(from: Date()))\n\n"
+                recordings.append((source, folder.appendingPathComponent("\(base).wav"), transcript, heading))
+            }
+        }
+        refreshMeetings()
+        if let last {
+            UserDefaults.standard.set(true, forKey: "importedMeetings")
+            selected = meetings.first { $0.url == last }
+        }
+        if !panel.urls.isEmpty, recordings.isEmpty {
+            panels.showToast(title: L10n.t("Import hotový"),
+                             message: L10n.f("Přepisů importováno: %d", panel.urls.count),
+                             primary: nil, secondary: nil)
+        }
+        guard !recordings.isEmpty else { return }
+
+        // Decoding and resampling a long recording takes seconds: off the main thread, the meeting
+        // marked busy meanwhile. Each recording then gets the accurate pass, as after a meeting.
+        for item in recordings { converting.insert(item.transcript) }
+        Task {
+            for item in recordings {
+                let outcome: Error? = await Task.detached(priority: .utility) {
+                    do {
+                        try AudioImport.importRecording(item.source, as: item.audio)
+                        try item.heading.write(to: item.transcript, atomically: true, encoding: .utf8)
+                        return nil
+                    } catch {
+                        return error
+                    }
+                }.value
+                converting.remove(item.transcript)
+                if let outcome {
+                    lastError = L10n.f("Import selhal: %@", outcome.localizedDescription)
+                    continue
+                }
+                Diagnostics.log("import", "\(item.source.lastPathComponent) → \(item.transcript.lastPathComponent)")
+                UserDefaults.standard.set(true, forKey: "importedMeetings")
+                refineMeeting(at: item.transcript)
+            }
+            refreshMeetings()
+            panels.showToast(title: L10n.t("Import hotový"),
+                             message: L10n.f("Nahrávek k přepisu: %d. Přepis se zpřesní na pozadí.", recordings.count),
+                             primary: nil, secondary: nil)
+        }
+    }
+
+    /// Imported recordings being decoded, before their accurate pass starts.
+    @Published private(set) var converting: Set<URL> = []
+
+    /// Renames a meeting: the name in the transcript heading "# name · date". The file name stays as it is.
+    func renameMeeting(_ meeting: MeetingFile, to newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != meeting.title else { return }
+        guard !isBusy(meeting.url) else { return }
+        guard let text = try? String(contentsOf: meeting.url, encoding: .utf8) else { return }
+        let renamed = Self.renamedTranscript(text, to: clean, start: meeting.date)
+        Diagnostics.log("přejmenování", meeting.url.lastPathComponent)
+        do {
+            try renamed.write(to: meeting.url, atomically: true, encoding: .utf8)
+        } catch {
+            lastError = L10n.f("Přejmenování selhalo: %@", error.localizedDescription)
+            return
+        }
+        // A name the user typed is never replaced by a generated one.
+        MeetingTitles.save(.init(source: .user, original: meeting.title), for: meeting.url)
+        refreshMeetings()
+        if selected?.url == meeting.url {
+            selected = meetings.first { $0.url == meeting.url }
+        }
+        panels.showToast(title: L10n.t("Schůzka přejmenována"), message: clean, primary: nil, secondary: nil)
+    }
+
+    /// Joins meetings that are one call (recording stopped and started again). Asks first; the parts go to the Trash.
+    func mergeMeetings(_ items: [MeetingFile]) {
+        guard items.count >= 2 else { return }
+        guard !isMeetingRecording, !isFinalizing else {
+            lastError = L10n.t("Nahrávanou schůzku nejde přesunout.")
+            return
+        }
+        // A summary being written would land on the merged meeting with the content of one part only.
+        guard !items.contains(where: { isBusy($0.url) || summarizing.contains($0.url) }) else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.t("Sloučit vybrané schůzky?")
+        alert.informativeText = L10n.t("Přepis a zvuk se spojí do nejstarší schůzky. Ostatní soubory se přesunou do koše.")
+        alert.addButton(withTitle: L10n.t("Sloučit"))
+        alert.addButton(withTitle: L10n.t("Zrušit"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        // Reading and writing audio of several hours takes seconds: run off the main thread, and lock the files meanwhile.
+        let parts = items.map { MeetingMerge.Part(transcript: $0.url, start: $0.date) }
+        let urls = items.map(\.url)
+        refining.formUnion(urls)
+        lastError = L10n.t("Slučuji schůzky…")
+        Task {
+            do {
+                let merged = try await Task.detached(priority: .utility) {
+                    try MeetingMerge.merge(parts)
+                }.value
+                refining.subtract(urls)
+                lastError = nil
+                selected = nil
+                refreshMeetings()
+                selected = meetings.first { $0.url == merged }
+                Diagnostics.log("sloučení", "\(urls.count) schůzek → \(merged.lastPathComponent)")
+            } catch {
+                refining.subtract(urls)
+                lastError = L10n.f("Sloučení selhalo: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    /// Installs a newer release (UpdateChecker) when nothing records, refines, converts or summarizes; Dictum restarts.
+    func installUpdate(_ release: UpdateChecker.Release) async {
+        await UpdateChecker.shared.install(release) {
+            !isMeetingRecording && !isFinalizing && !isDictating && refining.isEmpty && converting.isEmpty
+                && summarizing.isEmpty && batchBusy.isEmpty
+        }
+        if let message = UpdateChecker.shared.message, !UpdateChecker.shared.installing, UpdateChecker.shared.available != nil {
+            lastError = message
+        }
+    }
+
+    /// Moves a meeting with all its files (transcript, audio, notes, summary, speaker and participant data) to the Trash.
+    /// Asks first. Nothing is deleted for good, so it can be restored from the Trash.
+    func deleteMeeting(_ meeting: MeetingFile) {
+        guard !(isMeetingRecording && notetaker.currentFile == meeting.url) else {
+            lastError = L10n.t("Nahrávanou schůzku nejde smazat.")
+            return
+        }
+        guard !isBusy(meeting.url) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.t("Smazat schůzku?")
+        alert.informativeText = L10n.f("„%@“ se přesune do koše spolu s přepisem a zvukem. Obnovit ji půjde z koše.", meeting.title)
+        alert.addButton(withTitle: L10n.t("Smazat"))
+        alert.addButton(withTitle: L10n.t("Zrušit"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let files = [meeting.url]
+            + Self.companionFiles(of: meeting.url)
+        for file in files where FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.trashItem(at: file, resultingItemURL: nil)
+        }
+        if selected == meeting { selected = nil }
+        Diagnostics.log("schůzka", "přesunuta do koše: \(meeting.url.lastPathComponent)")
+        refreshMeetings()
+    }
+
+    func moveMeeting(_ meeting: MeetingFile, toFolder folder: String?) {
+        guard meeting.url != notetaker.currentFile || !isMeetingRecording else {
+            lastError = L10n.t("Nahrávanou schůzku nejde přesunout.")
+            return
+        }
+        guard !isBusy(meeting.url) else { return }
+        let base = Notetaker.outputDirectory()
+        let targetDirectory = folder.map { base.appendingPathComponent($0, isDirectory: true) } ?? base
+        let target = targetDirectory.appendingPathComponent(meeting.url.lastPathComponent)
+        guard target != meeting.url else { return }
+        do {
+            try FileManager.default.moveItem(at: meeting.url, to: target)
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
+        for companion in Self.companionFiles(of: meeting.url) {
+            let destination = targetDirectory.appendingPathComponent(companion.lastPathComponent)
+            try? FileManager.default.moveItem(at: companion, to: destination)
+        }
+        if selected == meeting {
+            selected = nil
+        }
+        refreshMeetings()
+        if let moved = meetings.first(where: { $0.url == target }) {
+            selected = moved
+        }
+    }
+
+    func refreshMeetings() {
+        refreshFolders()
+        let directory = Notetaker.outputDirectory()
+        // Transcripts live at the top level and inside folders.
+        var urls: [URL] = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for folder in folders {
+            let inside = (try? FileManager.default.contentsOfDirectory(
+                at: directory.appendingPathComponent(folder, isDirectory: true),
+                includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            urls.append(contentsOf: inside)
+        }
+        meetings = urls
+            .filter { $0.pathExtension == "md" }
+            .map { url in
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                return MeetingFile(url: url, date: Self.startDate(of: url) ?? modified, heading: Self.headingTitle(of: url))
+            }
+            // Only real meetings: a transcript with at least one line. Empty test starts stay on disk, hidden.
+            .filter { Self.hasTranscriptLines($0.url) }
+            .sorted { $0.date > $1.date }
+    }
+
+    /// Files that belong to a transcript and sit next to it: audio, notes, summary, speaker samples, backup.
+    nonisolated static func companionFiles(of transcript: URL) -> [URL] {
+        [
+            Notetaker.audioURL(for: transcript),
+            notesURL(for: transcript),
+            summaryURL(for: transcript),
+            SpeakerSample.sidecarURL(for: transcript),
+            transcript.appendingPathExtension("bak"),
+            transcript.appendingPathExtension("orig"),
+            SpeakerSample.sidecarURL(for: transcript).appendingPathExtension("orig"),
+            TeamsParticipants.fileURL(for: transcript),
+            SpeakingWatch.fileURL(for: transcript),
+            MeetingTitles.originURL(for: transcript),
+            transcript.appendingPathExtension("pre-cleanup-V5")
+        ].filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// True when the transcript has at least one "**Speaker** _mm:ss_: text" line.
+    static func hasTranscriptLines(_ url: URL) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return text.contains("**")
+    }
+
+    /// Meeting the current answer belongs to; the answer is cleared when another meeting opens.
+    private var answerURL: URL?
+
+    private func loadSelected() {
+        if answerURL != selected?.url {
+            answer = ""
+            answerURL = nil
+        }
+        guard let selected else {
+            entries = []
+            meetingNotes = ""
+            summary = ""
+            return
+        }
+        let text = (try? String(contentsOf: selected.url, encoding: .utf8)) ?? ""
+        entries = Self.parse(text)
+        meetingNotes = (try? String(contentsOf: Self.notesURL(for: selected.url), encoding: .utf8)) ?? ""
+        summary = (try? String(contentsOf: Self.summaryURL(for: selected.url), encoding: .utf8)) ?? ""
+        hasAudio = FileManager.default.fileExists(atPath: Notetaker.audioURL(for: selected.url).path)
+        // An older meeting without a real summary gets one when it is opened (Claude or the on-device model).
+        if !entries.isEmpty { autoSummarizeIfNeeded(selected.url) }
+    }
+
+    // MARK: - Re-transcription
+
+    /// True when the selected meeting has its audio saved, so it can be transcribed again.
+    @Published private(set) var hasAudio = false
+    var isRetranscribing: Bool { selected.map { refining.contains($0.url) } ?? false }
+
+    /// Transcribes the selected meeting again from its saved audio. The previous transcript is kept as `.md.bak`.
+    func retranscribeSelected() {
+        guard let meeting = selected, !isBusy(meeting.url) else { return }
+        guard FileManager.default.fileExists(atPath: Notetaker.audioURL(for: meeting.url).path) else {
+            lastError = L10n.t("K této schůzce není uložený zvuk.")
+            return
+        }
+        let backup = meeting.url.appendingPathExtension("bak")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.copyItem(at: meeting.url, to: backup)
+        lastError = nil
+        refineMeeting(at: meeting.url)
+    }
+
+    // MARK: - Summary
+
+    /// Summary of the selected meeting, kept in `<schůzka>.summary.txt` (not listed as a meeting).
+    @Published private(set) var summary: String = ""
+
+    nonisolated static func summaryURL(for transcript: URL) -> URL {
+        transcript.deletingPathExtension().appendingPathExtension("summary.txt")
+    }
+
+    /// Question about the open meeting, answered from its transcript by the language model (Ollama, or Claude).
+    func askSelected(_ question: String) {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = selected?.url, !q.isEmpty, !isAsking else { return }
+        guard LanguageModel.isAvailable else {
+            lastError = L10n.t("Dotazy na schůzku potřebují jazykový model: Ollama, nebo Claude v Nastavení → Propojení.")
+            return
+        }
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        var transcript = RuleSummarizer.usableLines(text).joined(separator: "\n")
+        if let limit = LanguageModel.chunkLimit, transcript.count > limit {
+            // Too long for the local model: the summary and the lines that share words with the question.
+            let source = Self.LibrarySource(title: selected?.title ?? "", date: selected?.date ?? Date(), transcript: text,
+                                            summary: (try? String(contentsOf: Self.summaryURL(for: url), encoding: .utf8)) ?? "")
+            transcript = Self.libraryContext(question: q, sources: [source], limit: limit, linesPerMeeting: 150)
+        }
+        isAsking = true
+        answer = ""
+        answerURL = url
+        Task {
+            defer { isAsking = false }
+            do {
+                let reply = try await LanguageModel.send(
+                    system: "Odpovídej česky. Vycházej jen z přepisu schůzky, který dostaneš. Když odpověď v přepisu není, napiš to.",
+                    user: "Přepis schůzky:\n" + transcript + "\n\nOtázka: " + q,
+                    maxTokens: 1_000)
+                // A late answer never lands under another meeting.
+                guard selected?.url == url else { return }
+                answer = reply
+            } catch {
+                lastError = L10n.f("Dotaz selhal: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    @Published private(set) var answer: String = ""
+    @Published private(set) var isAsking = false
+
+    /// Meetings whose summary is being made right now.
+    @Published private(set) var summarizing: Set<URL> = []
+    /// The selected meeting's summary is being made.
+    var isSummarizing: Bool { selected.map { summarizing.contains($0.url) } ?? false }
+    /// Meetings already summarized on their own in this run (successfully or not): never tried twice.
+    private var autoSummaryTried: Set<URL> = []
+    /// An automatic summary failed in this run. Its error is shown once, not for every meeting opened.
+    private var autoSummaryErrorShown = false
+
+    /// A summary written by the fallback rules (no language model), which a real model may replace.
+    nonisolated static func isRuleSummary(_ text: String) -> Bool {
+        text.contains("Souhrn podle pravidel")
+    }
+
+    /// A language model can write summaries and names: Ollama, Claude switched on, or Apple's on-device model.
+    var canWriteSummaries: Bool {
+        LanguageModel.isAvailable || MeetingSummarizer.unavailableReason() == nil
+    }
+
+    func summarizeSelected() {
+        guard let url = selected?.url, !isBusy(url) else { return }
+        summarize(url: url, auto: false)
+    }
+
+    /// Makes the summary of one meeting and saves it next to the transcript. `auto`: started by Dictum
+    /// (after a meeting, or when a meeting without a summary is opened), so no toast, and only the first
+    /// failure of the run is shown. A meeting without a name, or with a name made by the rules, gets one too.
+    func summarize(url: URL, auto: Bool) {
+        guard !summarizing.contains(url) else { return }
+        let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        guard !RuleSummarizer.usableLines(transcript).isEmpty else { return }
+        summarizing.insert(url)
+        if !auto { lastError = nil }
+        let notes = (try? String(contentsOf: Self.notesURL(for: url), encoding: .utf8)) ?? ""
+        Diagnostics.log("souhrn", "start \(auto ? "auto" : "ručně"): \(url.lastPathComponent)")
+        Task {
+            defer { summarizing.remove(url) }
+            do {
+                let text = try await MeetingSummarizer.summarize(transcript: transcript, notes: notes,
+                                                                 participants: TeamsParticipants.load(for: url))
+                // The meeting may have been renamed or moved meanwhile: write only where it still is.
+                guard FileManager.default.fileExists(atPath: url.path) else { return }
+                try text.write(to: Self.summaryURL(for: url), atomically: true, encoding: .utf8)
+                Diagnostics.log("souhrn", "hotovo, znaků \(text.count): \(url.lastPathComponent)")
+                if selected?.url == url { summary = text }
+                if !Self.isRuleSummary(text), Self.needsModelTitle(url) {
+                    await nameMeeting(at: url, summary: text)
+                }
+                if !auto {
+                    panels.showToast(title: L10n.t("Souhrn je hotový"),
+                                     message: Self.headingTitle(of: url) ?? url.deletingPathExtension().lastPathComponent,
+                                     primary: nil, secondary: nil)
+                }
+            } catch {
+                Diagnostics.log("souhrn", "selhal: \(error.localizedDescription)")
+                if !auto || !autoSummaryErrorShown {
+                    autoSummaryErrorShown = autoSummaryErrorShown || auto
+                    lastError = L10n.f("Shrnutí selhalo: %@", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// Summarizes the meeting on its own when it has no summary yet, or only one made by the rules, and a
+    /// language model is available. At most once per meeting and run. Not while the meeting records or refines.
+    func autoSummarizeIfNeeded(_ url: URL) {
+        // Test and render runs (selftest, UI render, eval, reprocess) never send anything on their own.
+        let env = ProcessInfo.processInfo.environment
+        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS"].allSatisfy({ env[$0] == nil }) else { return }
+        guard canWriteSummaries, !autoSummaryTried.contains(url), !summarizing.contains(url),
+              !refining.contains(url), !converting.contains(url),
+              !((isMeetingRecording || isFinalizing) && url == notetaker.currentFile) else { return }
+        let existing = (try? String(contentsOf: Self.summaryURL(for: url), encoding: .utf8)) ?? ""
+        guard existing.isEmpty || Self.isRuleSummary(existing) else { return }
+        // A microphone test or an empty lobby: nothing to summarize, and no error to show for it.
+        let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        guard MeetingSummarizer.hasEnoughContent(transcript) else { return }
+        autoSummaryTried.insert(url)
+        summarize(url: url, auto: true)
+    }
+
+    /// The meeting has no name of its own: a generic heading, one the rules made ("Thank · Psala · Samozřejmě"), one
+    /// from the first minutes of the transcript, or a Teams name that lists people or a channel ("Bílý, Roman",
+    /// "Meeting in Campaigns"). A name the user typed always stays.
+    static func needsModelTitle(_ url: URL) -> Bool {
+        let origin = MeetingTitles.origin(of: url)
+        if origin?.source == .user || origin?.source == .calendar { return false }
+        guard let name = headingTitle(of: url) else { return true }
+        if (origin == nil && isRuleTitle(name)) || origin?.source == .transcript { return true }
+        // A name with no known origin is replaced only while it is still the Teams name the recording started with.
+        return origin == nil && MeetingTitles.isFileTitle(name, of: url) && MeetingTitles.isNoTopic(name, known: knownPeople(for: url))
+    }
+
+    /// Before a name is written by Dictum itself (model, summary, calendar): the transcript as it was, once, next to it
+    /// (`.md.bak`). False when no backup could be made; the name is then not written.
+    nonisolated static func backupBeforeRename(_ url: URL) -> Bool {
+        let backup = url.appendingPathExtension("bak")
+        let manager = FileManager.default
+        if manager.fileExists(atPath: backup.path) { return true }
+        return (try? manager.copyItem(at: url, to: backup)) != nil
+    }
+
+    /// People a meeting name may list: the Teams participants, the named speakers, and the saved voices.
+    static func knownPeople(for url: URL) -> [String] {
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let speakers = SpeakerUnify.labels(in: text).filter { $0 != "Já" && !SpeakerNaming.isGeneric($0) }
+        return TeamsParticipants.load(for: url) + speakers + SpeakerProfile.load().map(\.name)
+    }
+
+    /// A name made by `RuleSummarizer.title`: frequent words joined by " · ". People do not name meetings so.
+    nonisolated static func isRuleTitle(_ name: String) -> Bool {
+        name.contains(" · ")
+    }
+
+    // MARK: - Search and questions across all meetings
+
+    /// Transcript, summary and notes of each meeting for the search, kept until one of the files changes.
+    private var searchCache: [URL: (stamp: Date, text: String)] = [:]
+
+    /// Everything searchable of one meeting: its transcript, summary and notes.
+    func searchableText(_ url: URL) -> String {
+        let files = [url, Self.summaryURL(for: url), Self.notesURL(for: url)]
+        let stamp = files.compactMap {
+            (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }.max() ?? .distantPast
+        if let hit = searchCache[url], hit.stamp == stamp { return hit.text }
+        let text = files.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+        searchCache[url] = (stamp, text)
+        return text
+    }
+
+    /// The first line of the meeting that contains the query (case and diacritics ignored), shortened around
+    /// the match. Nil when nothing matches or the query is empty.
+    func searchSnippet(for url: URL, query: String) -> String? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        for raw in searchableText(url).split(separator: "\n") {
+            if let snippet = Self.snippet(String(raw), query: q) { return snippet }
+        }
+        return nil
+    }
+
+    /// The line without Markdown marks, cut to about `radius` characters on each side of the query.
+    nonisolated static func snippet(_ line: String, query: String, radius: Int = 42) -> String? {
+        var plain = line.replacingOccurrences(of: "**", with: "")
+        if plain.hasPrefix("# ") { plain.removeFirst(2) }
+        if plain.hasPrefix("- ") { plain.removeFirst(2) }
+        plain = plain.replacingOccurrences(of: " _", with: " ").replacingOccurrences(of: "_: ", with: ": ")
+        guard let range = plain.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+        let start = plain.index(range.lowerBound, offsetBy: -radius, limitedBy: plain.startIndex) ?? plain.startIndex
+        let end = plain.index(range.upperBound, offsetBy: radius, limitedBy: plain.endIndex) ?? plain.endIndex
+        var cut = String(plain[start..<end]).trimmingCharacters(in: .whitespaces)
+        if start > plain.startIndex { cut = "…" + cut }
+        if end < plain.endIndex { cut += "…" }
+        return cut
+    }
+
+    /// Last question asked about all meetings, and its answer.
+    @Published private(set) var libraryQuestion = ""
+    @Published private(set) var libraryAnswer = ""
+    @Published private(set) var isAskingLibrary = false
+
+    /// Lines and summary points of all saved meetings that match `query`, best first (see MeetingSearch).
+    func searchMeetings(_ query: String, limit: Int = 60) -> [MeetingSearch.Hit] {
+        let sources = meetings.map { meeting -> MeetingSearch.Source in
+            let texts = MeetingSearch.texts(of: meeting.url)
+            return MeetingSearch.Source(id: meeting.url.deletingPathExtension().lastPathComponent, url: meeting.url,
+                                        title: meeting.title, date: meeting.date,
+                                        transcript: texts.transcript, summary: texts.summary)
+        }
+        return MeetingSearch.search(query, in: sources, limit: limit)
+    }
+
+    /// Opens a search hit: its meeting, on the transcript at that line (or on the summary for a summary point).
+    func openSearchHit(_ hit: MeetingSearch.Hit) {
+        guard let meeting = meetings.first(where: { $0.url == hit.url }) else { return }
+        section = .meetings
+        if selected?.url != meeting.url { selected = meeting }
+        if hit.isSummary {
+            MeetingDetailTab.shared.select(.summary, for: meeting.url)
+            return
+        }
+        MeetingDetailTab.shared.select(.transcript, for: meeting.url)
+        TranscriptSearch.shared.query = ""
+        // The same line in the loaded transcript: by time and text, else the nearest position.
+        let target = entries.first { $0.time == hit.time && $0.text == hit.text }
+            ?? entries.min { abs($0.index - hit.index) < abs($1.index - hit.index) }
+        TranscriptFocus.shared.focus(target?.index)
+    }
+
+    func clearLibraryAnswer() {
+        libraryQuestion = ""
+        libraryAnswer = ""
+    }
+
+    /// Question about all meetings ("Co jsme se dohodli o Black Friday?"), answered by Claude from the summaries
+    /// and the transcript lines that share words with the question. Needs a language model (Ollama, or Claude).
+    func askAllMeetings(_ question: String) {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !isAskingLibrary else { return }
+        guard LanguageModel.isAvailable else {
+            lastError = L10n.t("Dotazy na schůzky potřebují jazykový model: Ollama, nebo Claude v Nastavení → Propojení.")
+            return
+        }
+        let sources = meetings.map { meeting in
+            Self.LibrarySource(
+                title: meeting.title,
+                date: meeting.date,
+                transcript: (try? String(contentsOf: meeting.url, encoding: .utf8)) ?? "",
+                summary: (try? String(contentsOf: Self.summaryURL(for: meeting.url), encoding: .utf8)) ?? "")
+        }
+        // The local model reads less at once than Claude: fewer lines per meeting, smaller total.
+        let context = LanguageModel.chunkLimit.map {
+            Self.libraryContext(question: q, sources: sources, limit: $0, linesPerMeeting: 15)
+        } ?? Self.libraryContext(question: q, sources: sources)
+        libraryQuestion = q
+        libraryAnswer = ""
+        isAskingLibrary = true
+        Diagnostics.log("dotaz", "napříč schůzkami, znaků kontextu \(context.count)")
+        Task {
+            defer { isAskingLibrary = false }
+            do {
+                let reply = try await LanguageModel.send(
+                    system: """
+                    Odpovídej česky, stručně a věcně. Dostaneš výpisy ze schůzek uživatele: název, datum, shrnutí \
+                    a řádky přepisu, které souvisí s otázkou. Odpovídej jen z nich. U každého faktu uveď v závorce \
+                    název schůzky a datum. Když odpověď ve výpisech není, napiš to. Přepis může obsahovat chyby rozpoznání.
+                    """,
+                    user: context + "\n\nOtázka: " + q,
+                    maxTokens: 1_500)
+                guard libraryQuestion == q else { return }
+                libraryAnswer = reply
+            } catch {
+                lastError = L10n.f("Dotaz selhal: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    struct LibrarySource {
+        let title: String
+        let date: Date
+        let transcript: String
+        let summary: String
+    }
+
+    /// Words of the question that carry meaning, folded (no case, no diacritics), at most their first 5 letters,
+    /// so Czech word forms still match ("kampaně", "kampaní" → "kampa").
+    nonisolated static func questionStems(_ question: String) -> Set<String> {
+        let stop: Set<String> = ["jsme", "jste", "bylo", "byla", "bude", "které", "ktery", "který", "jaké", "jaký",
+                                 "kdy", "kde", "proč", "jako", "taky", "také", "tom", "tohle", "toho", "něco",
+                                 "about", "what", "when", "which", "with", "that", "this", "have"]
+        return Set(question.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { $0.count >= 4 && !stop.contains($0) }
+            .map { String($0.folding(options: .diacriticInsensitive, locale: nil).prefix(5)) })
+    }
+
+    /// Text sent with a question about all meetings, newest meeting first, at most `limit` characters.
+    /// Each meeting gives its summary (not one made by the rules) and up to `linesPerMeeting` transcript lines
+    /// that share a word with the question. When no line matches anywhere, the newest meetings give their
+    /// summaries and first lines instead, so a broad question ("co je nového?") still has material.
+    nonisolated static func libraryContext(question: String, sources: [LibrarySource], limit: Int = 60_000,
+                                           linesPerMeeting: Int = 30) -> String {
+        let stems = questionStems(question)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "cs_CZ")
+        formatter.dateFormat = "d. M. yyyy H:mm"
+        func score(_ line: String) -> Int {
+            let words = line.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map { String(String($0).folding(options: .diacriticInsensitive, locale: nil).prefix(5)) }
+            return words.filter { stems.contains($0) }.count
+        }
+        var blocks: [(matched: Bool, text: String)] = []
+        for source in sources.sorted(by: { $0.date > $1.date }) {
+            let lines = RuleSummarizer.usableLines(source.transcript)
+            let scored = lines.enumerated().map { (index: $0.offset, line: $0.element, score: score($0.element)) }
+            let hits = scored.filter { $0.score > 0 }
+                .sorted { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
+                .prefix(linesPerMeeting)
+                .sorted { $0.index < $1.index }
+                .map(\.line)
+            let summary = isRuleSummary(source.summary) ? "" : source.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = "### \(source.title) · \(formatter.string(from: source.date))\n"
+            if !summary.isEmpty { text += "Shrnutí:\n" + String(summary.prefix(2_000)) + "\n" }
+            if !hits.isEmpty {
+                text += "Související řádky přepisu:\n" + hits.joined(separator: "\n") + "\n"
+            } else if summary.isEmpty {
+                text += "Začátek přepisu:\n" + lines.prefix(25).joined(separator: "\n") + "\n"
+            }
+            blocks.append((!hits.isEmpty || (!summary.isEmpty && score(summary) > 0), text))
+        }
+        // Meetings that relate to the question first; the rest fills what room is left, newest first.
+        let ordered = blocks.filter(\.matched) + blocks.filter { !$0.matched }
+        var out = ""
+        for block in ordered {
+            if out.count + block.text.count > limit { continue }
+            out += block.text + "\n"
+        }
+        return out
+    }
+
+    // MARK: - Meeting notes
+
+    /// Your own notes for a meeting, kept in `<schůzka>.notes.txt` next to the transcript.
+    @Published private(set) var meetingNotes: String = ""
+
+    nonisolated static func notesURL(for transcript: URL) -> URL {
+        transcript.deletingPathExtension().appendingPathExtension("notes.txt")
+    }
+
+    /// Saves the notes of the selected meeting. An empty note removes the file.
+    func updateNotes(_ text: String) {
+        guard let url = selected?.url else { return }
+        meetingNotes = text
+        let notes = Self.notesURL(for: url)
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? FileManager.default.removeItem(at: notes)
+        } else {
+            try? text.write(to: notes, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Parses lines written by Notetaker: `**Speaker** _mm:ss_: text`.
+    /// One transcript line: speaker, time, text. Minutes can have three digits in meetings over 99 minutes.
+    static var linePattern: Regex<(Substring, Substring, Substring, Substring)> {
+        try! Regex(#"^\*\*(.+?)\*\* _(\d{2,}:\d{2})_: (.*)$"#)
+    }
+
+    static func parse(_ markdown: String) -> [TranscriptEntry] {
+        var index = 0
+        return markdown.split(separator: "\n", omittingEmptySubsequences: true).compactMap { (line: Substring) -> TranscriptEntry? in
+            guard let match = String(line).firstMatch(of: linePattern) else { return nil }
+            defer { index += 1 }
+            return TranscriptEntry(speaker: String(match.1), time: String(match.2), text: String(match.3), index: index)
+        }
+    }
+
+    // MARK: - Meeting notetaker
+
+    /// Tap-to-toggle dictation for the launcher (the hold-to-talk keys still work as before).
+    func toggleDictationTap() {
+        if isDictating {
+            stopDictation()
+        } else {
+            startDictation()
+        }
+    }
+
+    /// Brings the main window forward on the Dictation section.
+    func openMainWindow() {
+        section = .dictation
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Opens the main window on the meetings list, Notes tab, with the newest recording selected (menu bar → Minulé poznámky).
+    func openPastNotes() {
+        openMainWindow()
+        section = .meetings
+        MeetingsLayoutState.shared.tab = 0
+        selected = meetings.first
+    }
+
+    /// Name from the transcript heading, or nil when the meeting kept the default name.
+    static func headingTitle(of url: URL) -> String? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
+        let name = headingParts(String(firstLine))?.name ?? ""
+        return (name.isEmpty || Self.genericTitles.contains(name)) ? nil : name
+    }
+
+    /// The transcript with a new name in its heading. Keeps the date of the heading; a heading without one
+    /// gets the meeting start; a file without a heading gets one.
+    nonisolated static func renamedTranscript(_ text: String, to name: String, start: Date) -> String {
+        let first = String(text.prefix { $0 != "\n" })
+        let fallback: String = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "cs_CZ")
+            formatter.dateFormat = "d. M. yyyy H:mm"
+            return formatter.string(from: start)
+        }()
+        guard let parts = headingParts(first) else {
+            return "# \(name) · \(fallback)\n\n" + text
+        }
+        return "# \(name) · \(parts.date ?? fallback)" + text.dropFirst(first.count)
+    }
+
+    /// Name and date of a heading "# name · date". The date is after the LAST " · ", so a name may contain
+    /// " · " itself ("Microsoft · Google · 16. 11. 2026 15:36"). A heading without a date is all name.
+    nonisolated static func headingParts(_ line: String) -> (name: String, date: String?)? {
+        guard line.hasPrefix("# ") else { return nil }
+        let body = String(line.dropFirst(2))
+        guard let separator = body.range(of: " · ", options: .backwards),
+              body[separator.upperBound...].contains(where: \.isNumber) else {
+            return (body.trimmingCharacters(in: .whitespaces), nil)
+        }
+        return (String(body[..<separator.lowerBound]).trimmingCharacters(in: .whitespaces),
+                String(body[separator.upperBound...]))
+    }
+
+    /// Titles that say nothing about the meeting (app names, lobby labels, the default). Such meetings get a name from their content.
+    static let genericTitles: Set<String> = [
+        "Schůzka", "Meeting join", "Meeting", "Google Meet", "Zoom schůzka", "Webex schůzka", "Hovor", "Call",
+        "Meeting compact view", "Sharing control bar", "Search", "teams.microsoft.com/v2/", "Schůzka v Teams", "Schůzka z Teams"
+    ]
+
+    /// Gives a meeting with a generic name a short name made from its content.
+    private func nameMeeting(at url: URL, replacingRuleTitle: Bool = false) async {
+        func wanted() -> Bool {
+            MeetingTitles.origin(of: url)?.source != .user
+                && (replacingRuleTitle ? Self.needsModelTitle(url) : Self.headingTitle(of: url) == nil)
+        }
+        guard wanted(), let transcript = try? String(contentsOf: url, encoding: .utf8),
+              let name = await MeetingSummarizer.title(transcript: transcript),
+              // The user may have typed a name while the model answered.
+              wanted(), Self.backupBeforeRename(url),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let renamed = Self.renamedTranscript(text, to: name, start: Self.startDate(of: url) ?? Date())
+        try? renamed.write(to: url, atomically: true, encoding: .utf8)
+        // Rule names ("Thank · Psala") are no model's: only a model name waits to be replaced from the summary.
+        if !Self.isRuleTitle(name) { MeetingTitles.save(.init(source: .transcript, original: nil), for: url) }
+        refreshMeetings()
+    }
+
+    /// Names a meeting from its finished summary (`MeetingTitles`). The one other person of a call or the channel stays
+    /// in the name; a user's name is never touched. Without an answer from the model, a meeting with no name at all
+    /// gets one from the transcript; a Teams name stays.
+    private func nameMeeting(at url: URL, summary: String) async {
+        guard Self.needsModelTitle(url), let transcript = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let original = Self.headingTitle(of: url)
+        let known = Self.knownPeople(for: url)
+        let teamsName = original.flatMap { MeetingTitles.isNoTopic($0, known: known) ? $0 : nil }
+        guard let topic = await MeetingSummarizer.title(summary: summary, transcript: transcript,
+                                                        participants: TeamsParticipants.load(for: url), people: known) else {
+            if original == nil || original.map(Self.isRuleTitle) == true { await nameMeeting(at: url, replacingRuleTitle: true) }
+            return
+        }
+        // The file may have changed while the model answered (renamed by the user, refined again).
+        guard Self.needsModelTitle(url), Self.backupBeforeRename(url), let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let name = MeetingTitles.compose(topic: topic, original: teamsName, known: known)
+        let renamed = Self.renamedTranscript(text, to: name, start: Self.startDate(of: url) ?? Date())
+        try? renamed.write(to: url, atomically: true, encoding: .utf8)
+        let previous = MeetingTitles.origin(of: url)?.original ?? original
+        MeetingTitles.save(.init(source: .summary, original: previous), for: url)
+        Diagnostics.log("název", "\(url.lastPathComponent): \(original ?? "bez názvu") → \(name)")
+        refreshMeetings()
+        if selected?.url == url { selected = meetings.first { $0.url == url } }
+    }
+
+    // MARK: - Menu bar actions
+
+    /// Meetings list with the calendar card (menu bar → Zobrazit nadcházející schůzky).
+    func openUpcomingMeetings() {
+        openMainWindow()
+        section = .meetings
+        MeetingsLayoutState.shared.tab = 0
+    }
+
+    /// Opens one meeting in the Meetings view (menu bar → Minulé poznámky).
+    func openMeeting(_ meeting: MeetingFile) {
+        openUpcomingMeetings()
+        selected = meeting
+    }
+
+    func openSettings() {
+        openMainWindow()
+        section = .settings
+    }
+
+    /// Rewrites the text selected in the front app with a transform and pastes the result over it.
+    func runTransform(_ transform: Transform) {
+        func toast(_ title: String, _ message: String) {
+            panels.showToast(title: title, message: message, primary: nil, secondary: nil)
+        }
+        guard LanguageModel.isAvailable else {
+            toast(L10n.t(transform.name), L10n.t("Transformace potřebují jazykový model: Ollama, nebo Claude v Nastavení → Propojení."))
+            return
+        }
+        guard Paster.hasAccessibility(prompt: false) else {
+            toast(L10n.t(transform.name), L10n.t("Chybí oprávnění Usnadnění přístupu. Text je ve schránce, vlož ho přes Cmd+V."))
+            return
+        }
+        guard let text = Transforms.selectedText() else {
+            toast(L10n.t("Nic není označené"), L10n.t("Označ text v aplikaci a vyber transformaci znovu."))
+            return
+        }
+        // The answer takes seconds; it replaces the selection only if the same app is still in front.
+        let target = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        Diagnostics.log("transformace", "\(transform.name), znaků \(text.count)")
+        toast(L10n.t(transform.name), L10n.t("Pracuji…"))
+        Task {
+            do {
+                let result = try await Transforms.run(transform, on: text)
+                guard !result.isEmpty else { return }
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == target {
+                    Paster.paste(result)
+                } else {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(result, forType: .string)
+                    toast(L10n.t(transform.name), L10n.t("Mezitím se přepnula aplikace. Výsledek je ve schránce."))
+                }
+            } catch {
+                toast(L10n.t(transform.name), L10n.f("Transformace selhala: %@", error.localizedDescription))
+            }
+        }
+    }
+
+    /// Pastes the last dictation into the active app (menu bar → Vložit poslední přepis).
+    func pasteLastDictation() {
+        guard !lastDictation.isEmpty else { return }
+        _ = Paster.paste(lastDictation)
+    }
+
+    /// Shows or hides the floating launcher.
+    func setLauncher(_ enabled: Bool) {
+        if enabled {
+            panels.showLauncher(LauncherView(model: self))
+        } else {
+            panels.hideLauncher()
+        }
+    }
+
+    func toggleMeeting() {
+        if isMeetingRecording {
+            stopMeeting()
+        } else {
+            startMeeting()
+        }
+    }
+
+    /// Participants of the selected meeting, for naming voices.
+    private func participantsOfSelected() -> [String] {
+        selected.map { TeamsParticipants.load(for: $0.url) } ?? []
+    }
+
+    /// True from the moment a start is requested until the notetaker reports it running.
+    private var isStartingMeeting = false
+
+    /// The meeting a recording started with "Pokračovat" continues; it is joined to it when it stops.
+    private var resumeTarget: URL?
+
+    /// "Pokračovat" after the meeting ended: records on under the same name, and when that recording stops, its part is
+    /// joined to the stopped meeting (MeetingMerge) and the whole meeting is refined again. Waits for the stop to finish.
+    func resumeMeeting(after previous: URL?) {
+        Task {
+            var waited = 0
+            while isFinalizing && waited < 150 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                waited += 1
+            }
+            guard !isMeetingRecording else { return }
+            // Its own summary would describe only the first part: the joined meeting gets one when it is refined.
+            if let previous { autoSummaryTried.insert(previous) }
+            Diagnostics.log("schůzka", "pokračování po konci hovoru: \(previous?.lastPathComponent ?? "-")")
+            startMeeting(title: previous.flatMap { Self.headingTitle(of: $0) }, resumeOf: previous)
+        }
+    }
+
+    /// Joins the part recorded after "Pokračovat" to the meeting it continues, once that meeting is no longer being
+    /// refined or summarized, then refines the joined meeting as a whole (speakers across both parts) and summarizes it.
+    private func joinResumed(_ part: URL, into meeting: URL) {
+        refining.insert(part)
+        Task {
+            var waited = 0
+            while (refining.contains(meeting) || summarizing.contains(meeting) || batchBusy.contains(meeting)) && waited < 3_600 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                waited += 1
+            }
+            let parts = [meeting, part].map { MeetingMerge.Part(transcript: $0, start: Self.startDate(of: $0) ?? Date()) }
+            refining.insert(meeting)
+            do {
+                let merged = try await Task.detached(priority: .utility) { try MeetingMerge.merge(parts) }.value
+                refining.remove(meeting)
+                refining.remove(part)
+                // A summary of the first part only (made before "Pokračovat" was clicked) goes to the Trash.
+                let summary = Self.summaryURL(for: merged)
+                if FileManager.default.fileExists(atPath: summary.path) { try? FileManager.default.trashItem(at: summary, resultingItemURL: nil) }
+                autoSummaryTried.remove(merged)
+                Diagnostics.log("schůzka", "pokračování připojeno: \(part.lastPathComponent) → \(merged.lastPathComponent)")
+                refreshMeetings()
+                refineMeeting(at: merged)
+            } catch {
+                refining.remove(meeting)
+                refining.remove(part)
+                Diagnostics.log("schůzka", "připojení pokračování selhalo: \(error.localizedDescription)")
+                lastError = L10n.f("Sloučení selhalo: %@", error.localizedDescription)
+                refineMeeting(at: part)
+            }
+        }
+    }
+
+    private func startMeeting(title: String? = nil, resumeOf: URL? = nil) {
+        guard !isMeetingRecording, !isStartingMeeting else { return }
+        guard !isDictating, !isFinalizing else {
+            lastError = isFinalizing ? L10n.t("Předchozí schůzka se ještě zpracovává.") : L10n.t("Diktování právě běží.")
+            return
+        }
+        isStartingMeeting = true
+        Task {
+            defer { isStartingMeeting = false }
+            do {
+                // Name: Teams window title first, then the calendar event running now.
+                // A start that never returns must not leave the app unable to record: after 20 s it is abandoned.
+                let worker = notetaker
+                // The calendar event of this moment names the meeting (its subject is the meeting's own name); the
+                // Teams window title only when no event fits (a call of its own, or no calendar connected).
+                let event = MeetingTitles.calendarEvent(forRecordingAt: Date(), teamsTitle: title, in: calendarEvents)
+                let fromCalendar = event?.title ?? (title == nil ? currentCalendarTitle() : nil)
+                let name = fromCalendar ?? title
+                let profile = voiceProfile
+                let outcome: String? = await Notetaker.withDeadline(20, "spuštění nahrávání") { () async -> String? in
+                    do {
+                        try await worker.start(title: name, profile: profile)
+                        return ""
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }
+                guard let outcome else {
+                    notetaker = Notetaker(transcriber: transcriber)
+                    throw NSError(domain: "Dictum", code: 5, userInfo: [NSLocalizedDescriptionKey: L10n.t("nahrávání se nespustilo do 20 s, zkus to znovu")])
+                }
+                if !outcome.isEmpty {
+                    throw NSError(domain: "Dictum", code: 6, userInfo: [NSLocalizedDescriptionKey: outcome])
+                }
+                // Follows the call: a meeting started while a call window is open stops when the call ends,
+                // also when it was started by hand or from the calendar. Without a call it runs until stopped.
+                // The call seen at the last check; a second detector pass here would walk the Teams windows again.
+                autoStarted = title != nil || lastCallTitle != nil
+                liveShown = false
+                // Who is in the call, read from the open call window while it is still there.
+                if let url = notetaker.currentFile, fromCalendar != nil {
+                    MeetingTitles.save(.init(source: .calendar, original: title), for: url)
+                }
+                if let url = notetaker.currentFile {
+                    let people = TeamsParticipants.names()
+                    TeamsParticipants.save(people, for: url)
+                    notetaker.participants = people
+                }
+                liveTimer?.invalidate()
+                resetAutoStopState()
+                lastCallWasTeams = lastCallWasTeamsAtCheck
+                // Only a Teams call open right now makes the recording the call's; a calendar title does not.
+                fastEligible = lastCallWasTeamsAtCheck
+                meetingStartedAt = Date()
+                isMeetingRecording = true
+                // A "Notetaker zastaven" banner of the previous recording would hide the recording handle.
+                LauncherState.shared.hideStopped()
+                if let resumeOf {
+                    // Recording on after the call ended: no call to follow, so only the long silence fallback stops it.
+                    resumeTarget = resumeOf
+                    keepAfterCall = true
+                }
+                Self.logMeeting("start titul=\(title ?? "ručně/kalendář") auto=\(autoStarted) soubor=\(notetaker.currentFile?.lastPathComponent ?? "-")")
+                speakingWatch.begin(at: Date())
+                if autoStarted {
+                    // Visible without looking at the handle: the recording started by itself, with a stop button.
+                    panels.showToast(
+                        title: L10n.t("Nahrávám schůzku"),
+                        message: title ?? L10n.t("Schůzka z Teams"),
+                        primary: (label: L10n.t("Zastavit"), action: { [weak self] in self?.toggleMeeting() }),
+                        secondary: (label: L10n.t("Skrýt"), action: {})
+                    )
+                }
+                lastError = nil
+                section = .meetings
+                refreshMeetings()
+                liveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.refreshLive() }
+                }
+            } catch {
+                Self.logMeeting("start selhal: \(error.localizedDescription)")
+                lastError = L10n.f("Schůzku nelze spustit: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    /// One line per meeting start and stop in Dictum/meetings.log, so the reason for a stop is visible without Console.
+    static func logMeeting(_ text: String) {
+        Diagnostics.log("schůzka", text)
+    }
+
+    /// Stops the recording. `detail` says why for the "Notetaker zastaven" banner of the launcher (or a toast when the
+    /// launcher is off and the recording stopped by itself); nil for a stop by hand, which says the transcript is being finished.
+    /// `resumable`: the recording stopped because the meeting ended; the banner (or toast) offers "Pokračovat", which
+    /// records on and joins the new part to this meeting (resumeMeeting).
+    private func stopMeeting(reason: String = "ručně", detail: String? = nil, resumable: Bool = false) {
+        // The countdown toast "Hovor skončil, zastavím za …" goes now, before the stop is announced, so the later reset
+        // of the countdown state cannot hide the announcement.
+        if endToastShown {
+            endToastShown = false
+            panels.hideToast()
+        }
+        let stopped = notetaker.currentFile
+        let resume: (() -> Void)? = resumable ? { [weak self] in self?.resumeMeeting(after: stopped) } : nil
+        if UserDefaults.standard.bool(forKey: "launcherEnabled") {
+            LauncherState.shared.showStopped(detail: detail ?? L10n.t("Dokončuji přepis…"), onResume: resume)
+        } else if let detail {
+            panels.showToast(title: L10n.t("Nahrávání ukončeno"), message: detail,
+                             primary: resume.map { action in (label: L10n.t("Pokračovat"), action: action) }, secondary: nil)
+        }
+        // A part recorded after "Pokračovat" is joined to the meeting it continues once it is saved.
+        let continues = resumeTarget
+        resumeTarget = nil
+        // Participants again at the end: people who joined later are added, the list only grows.
+        if let url = notetaker.currentFile {
+            let known = TeamsParticipants.load(for: url)
+            let merged = known + TeamsParticipants.names().filter { !known.contains($0) }
+            TeamsParticipants.save(merged, for: url)
+        }
+        liveTimer?.invalidate()
+        liveTimer = nil
+        resetAutoStopState()
+        speakingWatch.finish(transcript: notetaker.currentFile)
+        Self.logMeeting("stop důvod=\(reason) délka=\(Int(meetingStartedAt.map { Date().timeIntervalSince($0) } ?? 0)) s soubor=\(notetaker.currentFile?.lastPathComponent ?? "-")")
+        if let started = meetingStartedAt {
+            usage.addMeeting(seconds: Int(Date().timeIntervalSince(started)))
+            meetingStartedAt = nil
+        }
+        isMeetingRecording = false
+        isFinalizing = true
+        Task {
+            // notetaker.stop() can hang (audio stream or transcription). Wait at most 120 s, then free the
+            // recorder so the next meeting can start. The partial transcript stays on disk and is refined as usual.
+            var finished = false
+            let worker = notetaker
+            let job = Task { () -> URL? in
+                let result = await worker.stop()
+                finished = true
+                return result
+            }
+            var waited = 0
+            while !finished && waited < 120 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                waited += 1
+            }
+            let url: URL?
+            if finished {
+                url = await job.value
+            } else {
+                Diagnostics.log("schůzka", "stop se nedokončil do 120 s, uvolňuji nahrávání")
+                job.cancel()
+                url = worker.currentFile
+                notetaker = Notetaker(transcriber: transcriber)
+            }
+            isFinalizing = false
+            // The refine pass is marked running before the meeting is opened: opening it starts the automatic
+            // summary, which waits for the refine. Before 2026-11-25 the summary came from the rough live transcript.
+            if let url, let continues, continues != url, FileManager.default.fileExists(atPath: continues.path) {
+                joinResumed(url, into: continues)
+            } else if let url {
+                refineMeeting(at: url)
+            }
+            refreshMeetings()
+            if let url, let match = meetings.first(where: { $0.url == url }) {
+                selected = match
+            }
+        }
+    }
+
+    /// Meetings whose refine pass never finished: the app quit or was reinstalled while it ran (2026-11-25: a 69 min
+    /// meeting kept 33 rough live labels). A refined meeting has its voice samples (`.speakers.json`); one with the
+    /// recording but no samples, from the last 2 days, is refined again: older ones may have been edited by hand.
+    /// The live transcript is kept as `.md.pre-refine`. One at a time, a minute after launch, not while recording.
+    func resumeUnfinishedRefines() {
+        let env = ProcessInfo.processInfo.environment
+        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil }) else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(60))
+            let recent = Date().addingTimeInterval(-2 * 86_400)
+            let pending = meetings.filter { meeting in
+                guard let started = Self.startDate(of: meeting.url), started > recent else { return false }
+                let fm = FileManager.default
+                return fm.fileExists(atPath: Notetaker.audioURL(for: meeting.url).path)
+                    && !fm.fileExists(atPath: SpeakerSample.sidecarURL(for: meeting.url).path)
+                    && Self.hasTranscriptLines(meeting.url)
+            }
+            for meeting in pending {
+                while isMeetingRecording || isFinalizing || !refining.isEmpty {
+                    try? await Task.sleep(for: .seconds(30))
+                }
+                Diagnostics.log("přepis", "zpřesnění nedokončené, spouštím znovu: \(meeting.url.lastPathComponent)")
+                let backup = meeting.url.appendingPathExtension("pre-refine")
+                if !FileManager.default.fileExists(atPath: backup.path) {
+                    try? FileManager.default.copyItem(at: meeting.url, to: backup)
+                }
+                // A summary made from the live transcript is set aside, so the refined one gets a new summary.
+                let summary = Self.summaryURL(for: meeting.url)
+                if FileManager.default.fileExists(atPath: summary.path) {
+                    let old = summary.appendingPathExtension("pre-refine")
+                    try? FileManager.default.removeItem(at: old)
+                    try? FileManager.default.moveItem(at: summary, to: old)
+                    autoSummaryTried.remove(meeting.url)
+                }
+                refineMeeting(at: meeting.url)
+            }
+        }
+    }
+
+    // MARK: - Refine pass (accurate transcript after the meeting)
+
+    /// Meetings whose accurate second pass is running. Their files must not be edited or moved meanwhile.
+    @Published private(set) var refining: Set<URL> = []
+
+    /// Runs the second pass in a separate worker, so a new meeting can start right away.
+    /// Afterwards the meeting gets a name from its content.
+    private func refineMeeting(at url: URL) {
+        let audio = Notetaker.audioURL(for: url)
+        guard !refining.contains(url), FileManager.default.fileExists(atPath: audio.path) else { return }
+        refining.insert(url)
+        let worker = Notetaker(transcriber: transcriber)
+        let title = Self.headingTitle(of: url)
+        let startedAt = Self.startDate(of: url) ?? Date()
+        Task {
+            // A batch over all meetings (cleanup at launch) finishes with this file first.
+            while batchBusy.contains(url) { try? await Task.sleep(nanoseconds: 500_000_000) }
+            let refined = await worker.refine(audio: audio, transcript: url, title: title, startedAt: startedAt, profile: VoiceProfile.load(),
+                                              participants: TeamsParticipants.load(for: url))
+            // Remote lines get the name of the person who was speaking in the Teams call at that moment.
+            let named = SpeakerAttribution.apply(transcript: url, owner: NSFullUserName())
+            if named > 0 { Diagnostics.log("mluvčí", "podle Teams pojmenováno řádků: \(named)") }
+            // One voice, one label: generic labels whose voices clearly match are merged.
+            for merged in SpeakerUnify.mergeSameVoices(transcript: url) {
+                Diagnostics.log("mluvčí", String(format: "sloučeno %@ → %@ (shoda %.2f)", merged.from, merged.into, merged.score))
+            }
+            // The same cleanup saved meetings get (stock lines, short loudspeaker echoes); it logs what it changed.
+            TranscriptCleanup.improve(url)
+            // Named people heard clearly in this meeting refine their saved voices (gated, see SpeakerLearning).
+            if let learned = SpeakerLearning.learn(fromTranscript: url) { speakerProfiles = learned }
+            refining.remove(url)
+            voiceProfile = VoiceProfile.load()
+            refreshMeetings()
+            if selected?.url == url { loadSelected() }
+            // No speech found: say so instead of announcing a transcript that has no lines.
+            guard refined, Self.hasTranscriptLines(url) else {
+                lastError = L10n.t("V nahrávce nebyla rozpoznána řeč.")
+                Diagnostics.log("přepis", "bez řeči: \(url.lastPathComponent)")
+                return
+            }
+            await nameMeeting(at: url)
+            // The summary is made on its own after the meeting, like the transcript.
+            autoSummarizeIfNeeded(url)
+            Notifier.post(title: L10n.t("Přepis schůzky je hotový"),
+                          body: Self.headingTitle(of: url) ?? url.deletingPathExtension().lastPathComponent)
+        }
+    }
+
+    /// Start of a meeting from its file name ("schuzka-2026-11-10_13-32 …"). The modification date
+    /// is no good for this: it moves with every edit.
+    static func startDate(of url: URL) -> Date? {
+        let name = url.deletingPathExtension().lastPathComponent
+        guard name.hasPrefix("schuzka-"), name.count >= 24 else { return nil }
+        let stamp = String(name.dropFirst(8).prefix(16))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm"
+        return formatter.date(from: stamp)
+    }
+
+    /// True while this meeting's file is being recorded or finalized. Its name and file cannot change then.
+    /// No side effects, so views can use it to disable actions.
+    func isRecordingFile(_ url: URL) -> Bool {
+        (isMeetingRecording || isFinalizing) && url == notetaker.currentFile
+    }
+
+    /// True when the file of this meeting is busy: being recorded or refined.
+    /// Files a batch run (cleanup, learning, naming over all meetings) is working on; nothing else writes them meanwhile.
+    @Published private(set) var batchBusy: Set<URL> = []
+
+    /// True while something writes the meeting's files: recording, finalizing, refining, converting, a batch, a summary.
+    /// Unlike `isBusy` it shows nothing, for work Dictum starts on its own.
+    func isWorking(_ url: URL) -> Bool {
+        refining.contains(url) || converting.contains(url) || batchBusy.contains(url) || summarizing.contains(url)
+            || ((isMeetingRecording || isFinalizing) && url == notetaker.currentFile)
+    }
+
+    private func isBusy(_ url: URL) -> Bool {
+        if refining.contains(url) || converting.contains(url) || batchBusy.contains(url) {
+            lastError = L10n.t("Přepis se ještě zpřesňuje. Zkus to za chvíli.")
+            return true
+        }
+        if (isMeetingRecording || isFinalizing) && url == notetaker.currentFile {
+            lastError = L10n.t("Nahrávanou schůzku nejde upravit.")
+            return true
+        }
+        return false
+    }
+
+    /// Reloads the open transcript while a meeting is recording. The recording meeting is selected once
+    /// when it appears; after that the user's own selection is left alone.
+    /// Once a second during a recording. The folder scan (reads every transcript) runs every 10 s, the open transcript every 2 s.
+    private func refreshLive() {
+        liveTicks += 1
+        if liveTicks % 10 == 1 { refreshMeetings() }
+        guard let url = notetaker.currentFile,
+              let match = meetings.first(where: { $0.url == url }) else { return }
+        if selected?.url == url {
+            if liveTicks % 2 == 0 { loadSelected() }
+        } else if !liveShown {
+            liveShown = true
+            selected = match
+        }
+    }
+
+    /// The recording meeting has been selected for the current recording.
+    private var liveShown = false
+    private var liveTicks = 0
+    /// Speaker timeline of the Teams call for the current recording.
+    private let speakingWatch = SpeakingWatch()
+
+    // MARK: - Teams detection (window titles, local only)
+
+    func startTeamsWatch() {
+        teamsTimer?.invalidate()
+        teamsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkTeams() }
+        }
+    }
+
+    /// The call seen at the last check was Teams (`confirmed` is set only by the Teams detector).
+    private var lastCallWasTeamsAtCheck = false
+
+    /// A recording made while a call window is open follows that call (also when started by hand or from
+    /// the calendar). A Teams call ends the recording about a minute after the user leaves it: no call window
+    /// and Teams no longer capturing from the microphone, with a countdown toast offering "Keep recording".
+    /// Other apps, or Teams without microphone information, keep the slow rule (window gone 15 min and
+    /// nobody spoke for 10 min). A short gap (window hidden, title changed, Teams switching views) never splits a meeting.
+    private func followCall(_ call: MeetingDetector.Call?) {
+        let now = Date()
+        // Without Accessibility every call looks gone (e.g. after a re-sign): never stop on that.
+        guard AXIsProcessTrusted() else {
+            endSince = nil
+            endCount = 0
+            if endToastShown {
+                endToastShown = false
+                panels.hideToast()
+            }
+            return
+        }
+        // New Teams only: classic Teams has no microphone or window logic behind the fast rule.
+        let teams = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.microsoft.teams2" }
+        if let teams {
+            quitSince = nil
+            if teams.processIdentifier != teamsPid {
+                teamsPid = teams.processIdentifier
+                teamsFirstSeen = now
+            }
+        } else if quitSince == nil {
+            quitSince = now
+        }
+        if let call {
+            autoStarted = true
+            callGoneSince = nil
+            if endSince != nil {
+                Diagnostics.log("hovor", "konec zrušen po \(Int(now.timeIntervalSince(endSince ?? now))) s: okno hovoru je zpět")
+            }
+            endSince = nil
+            endCount = 0
+            lastCallWasTeams = call.confirmed && teams != nil
+            if lastCallWasTeams {
+                if !fastEligible, let started = meetingStartedAt, now.timeIntervalSince(started) <= Self.callJoinWindow {
+                    fastEligible = true
+                }
+                if TeamsAudio.isUsingMicrophone() == true {
+                    lastMicOnAt = now
+                }
+                callSeenFor += min(10, now.timeIntervalSince(lastTeamsTick ?? now))
+                lastTeamsTick = now
+            } else {
+                lastTeamsTick = nil
+            }
+            if endToastShown {
+                endToastShown = false
+                panels.hideToast()
+            }
+            // Who is in the call can change during the meeting: keep the list growing while the call lasts.
+            if now.timeIntervalSince(lastParticipantScan) >= 30, let url = notetaker.currentFile {
+                lastParticipantScan = now
+                let known = TeamsParticipants.load(for: url)
+                let merged = known + TeamsParticipants.names().filter { !known.contains($0) }
+                if merged.count != known.count {
+                    TeamsParticipants.save(merged, for: url)
+                    notetaker.participants = merged
+                }
+            }
+            return
+        }
+        lastTeamsTick = nil
+        guard autoStarted else { return }
+        if callGoneSince == nil {
+            callGoneSince = now
+            if lastCallWasTeams {
+                // Data for tuning: was Teams on the microphone just before the window went?
+                let micAgo = lastMicOnAt.map { "\(Int(now.timeIntervalSince($0))) s" } ?? "nikdy"
+                Diagnostics.log("hovor", "okno pryč: mikrofon naposledy před \(micAgo), náležitá=\(fastEligible)")
+            }
+        }
+        let absent = now.timeIntervalSince(callGoneSince ?? now)
+
+        // A just (re)started Teams is rejoining, not ending. launchDate can be nil: then the first sight of the pid.
+        let started = teams?.launchDate ?? teamsFirstSeen
+        let fresh = teams != nil && started.map { now.timeIntervalSince($0) < Self.relaunchGrace } ?? false
+        let mic = teams == nil ? nil : TeamsAudio.isUsingMicrophone()
+        let signal: EndSignal
+        let micBeforeGone = lastMicOnAt.map { (callGoneSince ?? now).timeIntervalSince($0) <= Self.micRecent } ?? false
+        if !lastCallWasTeams || !fastEligible || !micBeforeGone {
+            signal = .unknown
+        } else if teams == nil {
+            // Quitting Teams once the end was seen over a few checks continues the countdown. Teams gone
+            // without that (a crash or restart in the call looks the same as leave + quit) waits longer.
+            signal = endCount >= 2 ? .teamsEnded : .teamsQuit
+        } else if !fresh && mic == false {
+            signal = .teamsEnded
+        } else {
+            signal = .unknown
+        }
+        if signal == .teamsEnded {
+            if endSince == nil {
+                endSince = now
+                Diagnostics.log("hovor", "konec hovoru: okno pryč, Teams nepoužívá mikrofon, čekám \(Int(Self.endConfirm)) s")
+            }
+            endCount += 1
+        } else if let since = endSince {
+            Diagnostics.log("hovor", "konec zrušen po \(Int(now.timeIntervalSince(since))) s: \(signal), mikrofon=\(mic.map { $0 ? "ano" : "ne" } ?? "?")")
+            endSince = nil
+            endCount = 0
+            if endToastShown {
+                endToastShown = false
+                panels.hideToast()
+            }
+        }
+        // Silence counts for the slow rule: a meeting goes on while people are still talking.
+        let quiet = notetaker.lastSpeechAt.map { now.timeIntervalSince($0) } ?? now.timeIntervalSince(meetingStartedAt ?? now)
+        let verdict = Self.autoStopVerdict(
+            signal: signal,
+            endFor: endSince.map { now.timeIntervalSince($0) } ?? 0,
+            endChecks: endCount,
+            armed: callSeenFor >= Self.armAfter,
+            keepAfterCall: keepAfterCall,
+            absent: absent,
+            quiet: quiet,
+            quitFor: quitSince.map { now.timeIntervalSince($0) } ?? 0
+        )
+        switch verdict {
+        case .keep:
+            break
+        case .warn(let remaining):
+            let started = meetingStartedAt
+            endToastShown = true
+            panels.showToast(
+                title: L10n.t("Hovor skončil"),
+                message: L10n.f("Nahrávání zastavím za %d s.", remaining),
+                primary: (label: L10n.t("Nahrávat dál"), action: { [weak self] in
+                    guard let self, self.isMeetingRecording, self.meetingStartedAt == started else { return }
+                    self.keepAfterCall = true
+                    self.endSince = nil
+                    self.endCount = 0
+                    self.endToastShown = false
+                    self.panels.hideToast()
+                    Diagnostics.log("hovor", "uživatel: nahrávat dál po konci hovoru")
+                }),
+                secondary: (label: L10n.t("Zastavit"), action: { [weak self] in
+                    guard let self, self.isMeetingRecording, self.meetingStartedAt == started else { return }
+                    self.autoStarted = false
+                    self.stopMeeting(reason: "ručně z odpočtu po konci hovoru")
+                })
+            )
+        case .stop(let kind):
+            let reason: String
+            let message: String
+            switch kind {
+            case .teamsEnded:
+                reason = "hovor Teams skončil (\(Int(endSince.map { now.timeIntervalSince($0) } ?? 0)) s bez okna i mikrofonu)"
+                message = L10n.t("Hovor skončil.")
+            case .teamsQuit:
+                reason = "Teams ukončeny \(Int((quitSince.map { now.timeIntervalSince($0) } ?? 0) / 60)) min po hovoru"
+                message = L10n.t("Hovor skončil.")
+            case .fallback:
+                reason = "okno hovoru nenalezeno \(Int(absent / 60)) min, ticho \(Int(quiet / 60)) min"
+                message = L10n.t("Okno hovoru zmizelo na dlouho a nikdo nemluvil.")
+            }
+            autoStarted = false
+            // Rejoining the same call later is offered (or recorded) again.
+            dismissedTitle = nil
+            stopMeeting(reason: reason, detail: message, resumable: true)
+        }
+    }
+
+    /// The dictation key pressed while a recording waits for the end of its Teams call: the meeting is over
+    /// (the user wants to dictate), so the recording stops now. True when it stopped.
+    private func stopEndedCallForDictation() -> Bool {
+        // Only once the countdown is showing, so a key press never ends a meeting the user was not told about.
+        guard isMeetingRecording, endToastShown, endSince != nil, !keepAfterCall, !isDictating,
+              !DictationKeyRecorder.shared.isRecording else { return false }
+        autoStarted = false
+        dismissedTitle = nil
+        stopMeeting(reason: "hovor skončil, uživatel diktuje", detail: L10n.t("Hovor skončil. Diktuj znovu, až se schůzka uloží."), resumable: true)
+        return true
+    }
+
+    private func checkTeams() {
+        writeStatusFile()
+        let call = MeetingDetector.activeCall()
+        if call?.title != lastCallTitle {
+            lastCallTitle = call?.title
+            Diagnostics.log("hovor", call.map { "okno hovoru: \($0.title)" } ?? "okno hovoru zmizelo")
+        }
+
+        lastCallWasTeamsAtCheck = call?.confirmed ?? false
+        if isMeetingRecording {
+            followCall(call)
+            return
+        }
+
+        guard !isDictating else { return }
+        // Teams confirms a call itself (Leave button or compact call window at once, the meeting window with
+        // the microphone over two checks). Zoom, Webex and Meet titles must show up in two checks in a row (5 s apart).
+        callHits = call == nil ? 0 : callHits + 1
+        if let call, !call.confirmed, callHits < 2 { return }
+        if let call {
+            guard call.title != dismissedTitle else { return }
+            if autoRecordTeams {
+                dismissedTitle = call.title
+                startMeeting(title: call.title)
+                return
+            }
+            detectedMeeting = call.title
+            if promptedTitle != call.title {
+                promptedTitle = call.title
+                offerRecording(call.title)
+            }
+            return
+        }
+
+        // No call window: forget the prompt, then fall back to an online calendar meeting that is running now.
+        promptedTitle = nil
+        let calendarTitle = activeCalendarTeamsTitle()
+        if calendarTitle != dismissedTitle { detectedMeeting = calendarTitle }
+        if calendarTitle == nil { dismissedTitle = nil }
+    }
+
+    /// Pop-up with "Nahrávat" / "Ne". Shown once per call.
+    private func offerRecording(_ title: String) {
+        // Card at the prompt position: the main button starts the notetaker for this call.
+        panels.showMeetingPrompt(
+            name: title,
+            start: { [weak self] in
+                self?.detectedMeeting = title
+                self?.acceptDetectedMeeting()
+            },
+            dismiss: { [weak self] in
+                self?.dismissedTitle = title
+                self?.detectedMeeting = nil
+            }
+        )
+    }
+
+    /// Title of an online (Teams) calendar meeting that is running now.
+    func activeCalendarTeamsTitle() -> String? {
+        let now = Date()
+        return calendarEvents.first { $0.isOnline && $0.start <= now && now <= $0.end }?.title
+    }
+
+    /// Starts the notetaker for the detected Teams meeting, using its name.
+    func acceptDetectedMeeting() {
+        guard let title = detectedMeeting else { return }
+        detectedMeeting = nil
+        dismissedTitle = title
+        startMeeting(title: title)
+    }
+
+    func dismissDetectedMeeting() {
+        dismissedTitle = detectedMeeting
+        detectedMeeting = nil
+    }
+
+    // MARK: - Dictation (hold Option+Space)
+
+    private func handleModifier(_ event: NSEvent) {
+        let code = Int(event.keyCode)
+        guard let flag = DictationKey.modifierFlag(forKeyCode: code) else { return }
+        let pressed = event.modifierFlags.contains(flag)
+        for binding in ShortcutStore.load() where binding.key.isModifierOnly {
+            if binding.key.isChord {
+                // A chord (⌃⌥, fn⌃) is down while all its modifiers are down, in any order; it ends when one goes up.
+                let own = DictationKey.modifierFlag(forKeyCode: binding.key.keyCode) ?? []
+                guard own.union(NSEvent.ModifierFlags(rawValue: binding.key.modifiers)).contains(flag) else { continue }
+                let held = binding.key.modifiersHeld(in: event.modifierFlags)
+                guard held != (modifierDown[binding.id] ?? false) else { continue }
+                modifierDown[binding.id] = held
+                if held { shortcutPressed(binding) } else { shortcutReleased(binding) }
+                continue
+            }
+            guard binding.key.keyCode == code else { continue }
+            // A modifier event fires only when its state changes, so repeated flags events do nothing.
+            guard pressed != (modifierDown[binding.id] ?? false) else { continue }
+            modifierDown[binding.id] = pressed
+            if pressed { shortcutPressed(binding) } else { shortcutReleased(binding) }
+        }
+    }
+
+    /// Registers every shortcut that is a key combination; re-registers only when the list changed.
+    private func refreshShortcuts() {
+        let combos = ShortcutStore.load().filter { !$0.key.isModifierOnly }
+        let signature = combos.map { "\($0.id)|\($0.key.keyCode)|\($0.key.modifiers)|\($0.action.rawValue)|\($0.doubleTap)" }
+            .joined(separator: ";")
+        guard signature != shortcutSignature else { return }
+        shortcutSignature = signature
+        shortcutHotKeys.forEach { $0.unregister() }
+        shortcutHotKeys = []
+        for (index, binding) in combos.enumerated() {
+            let hotKey = HotKey(id: UInt32(10 + index))
+            hotKey.onPress = { [weak self] in Task { @MainActor in self?.shortcutPressed(binding) } }
+            hotKey.onRelease = { [weak self] in Task { @MainActor in self?.shortcutReleased(binding) } }
+            hotKey.register(keyCode: UInt32(binding.key.keyCode), modifiers: binding.key.carbonModifiers)
+            shortcutHotKeys.append(hotKey)
+        }
+    }
+
+    /// A shortcut was pressed. Double-tap bindings act only on the second quick press.
+    private func shortcutPressed(_ binding: ShortcutBinding) {
+        if binding.key.isModifierOnly, binding.doubleTap {
+            guard tapDetector.isDouble(binding.id, now: Date().timeIntervalSinceReferenceDate) else { return }
+        }
+        Diagnostics.log("zkratka", "\(binding.action.rawValue) \(binding.key.label) diktuje=\(isDictating)")
+        switch binding.action {
+        case .pushToTalk:
+            guard !handsFreeActive else { return }
+            startDictation()
+        case .handsFree:
+            toggleHandsFree()
+        case .pressEnter:
+            Paster.pressReturn()
+        }
+    }
+
+    /// A shortcut was released. Only hold-to-talk reacts: it ends dictation unless hands-free took over.
+    private func shortcutReleased(_ binding: ShortcutBinding) {
+        guard binding.action == .pushToTalk, !handsFreeActive else { return }
+        stopDictation()
+    }
+
+    /// Hands-free: starts dictation and keeps it running until the same shortcut stops it.
+    private func toggleHandsFree() {
+        if isDictating {
+            stopDictation()
+        } else {
+            handsFreeActive = true
+            startDictation()
+            if !isDictating { handsFreeActive = false }
+        }
+    }
+
+    private func startDictation() {
+        if stopEndedCallForDictation() { return }
+        // Keys pressed while the user records a new dictation key must not start dictation.
+        guard !isDictating, !isMeetingRecording, !DictationKeyRecorder.shared.isRecording else {
+            Diagnostics.log("diktát", "start přeskočen: diktuje=\(isDictating) schůzka=\(isMeetingRecording) záznam klávesy=\(DictationKeyRecorder.shared.isRecording)")
+            return
+        }
+        do {
+            try recorder.start()
+            isDictating = true
+            panels.showHUD(
+                onConfirm: { [weak self] in self?.stopDictation() },
+                onCancel: { [weak self] in self?.cancelDictation() }
+            )
+        } catch {
+            Diagnostics.log("diktát", "nahrávání selhalo: \(error.localizedDescription)")
+            lastError = L10n.f("Nahrávání selhalo: %@", error.localizedDescription)
+        }
+    }
+
+    /// Ends dictation and transcribes the audio into the active app.
+    private func stopDictation() {
+        guard isDictating else { return }
+        handsFreeActive = false
+        isDictating = false
+        panels.hideHUD()
+        recorder.stop()
+        transcribeAndPaste(recorder.drain(), app: ActiveContext.current())
+    }
+
+    /// Discards the current dictation, keeps the audio so the user can undo.
+    private func cancelDictation() {
+        guard isDictating else { return }
+        handsFreeActive = false
+        isDictating = false
+        panels.hideHUD()
+        recorder.stop()
+        cancelledSamples = recorder.drain()
+        panels.showToast(
+            title: L10n.t("Diktování zrušeno"),
+            message: L10n.t("Přepis jsme zahodili. Můžeš ho vrátit."),
+            primary: (L10n.t("Vrátit zpět"), { [weak self] in self?.undoCancelled() }),
+            secondary: (L10n.t("Otevřít historii"), { [weak self] in
+                self?.section = .dictation
+                NSApp.activate(ignoringOtherApps: true)
+            })
+        )
+    }
+
+    private func undoCancelled() {
+        guard let samples = cancelledSamples else { return }
+        cancelledSamples = nil
+        transcribeAndPaste(samples)
+    }
+
+    private func transcribeAndPaste(_ samples: [Float], app: String? = nil) {
+        Task {
+            do {
+                let scored = try await transcriber.transcribeScored(samples)
+                let raw = scored.text
+                // Corrections, then snippets (a cue becomes its text), then the style chosen for this app.
+                let snippetText = Snippets.apply(Corrections.apply(raw))
+                let usedSnippet = snippetText != Corrections.apply(raw)
+                let text = usedSnippet ? snippetText : WritingStyle.apply(snippetText, app: app)
+                // Nobody spoke (silence, keyboard tapping, music): the recognizer's stock phrase is not pasted.
+                if DictationNoise.isNoise(text, samples: samples) {
+                    Diagnostics.log("diktát", "zahozen tichý přepis, znaků \(text.count) rms=\(String(format: "%.4f", DictationNoise.rms(samples)))")
+                    panels.showToast(title: L10n.t("Nic jsem nevložil"),
+                                     message: L10n.t("Nezachytil jsem žádnou řeč."),
+                                     primary: nil, secondary: nil)
+                    return
+                }
+                // Recognizer noise (one word looping, known hallucinations) is never pasted into another app.
+                if RuleSummarizer.isLooping(text) {
+                    // Why it was dropped and how it started, so a wrongly dropped dictation can be diagnosed from the log.
+                    let words = text.lowercased().split(whereSeparator: { !$0.isLetter })
+                    let unique = words.isEmpty ? 1 : Double(Set(words).count) / Double(words.count)
+                    let start = String(text.prefix(160)).replacingOccurrences(of: "\n", with: " ")
+                    Diagnostics.log("diktát", "zahozen šum, znaků \(text.count) komprese=\(String(format: "%.2f", RuleSummarizer.compressionRatio(text))) unikátní=\(String(format: "%.2f", unique)) halucinace=\(Notetaker.isHallucination(text)) začátek=\"\(start)\"")
+                    panels.showToast(title: L10n.t("Nic jsem nevložil"),
+                                     message: L10n.t("Přepis vypadal jako šum (opakující se slova). Zkus to znovu."),
+                                     primary: nil, secondary: nil)
+                    return
+                }
+                LearnedVocabulary.learn(text)
+                if !text.isEmpty { learnVoice(from: samples) }
+                lastDictation = text
+                shownDictation = text
+                usage.addDictation(
+                    words: text.split(whereSeparator: \.isWhitespace).count,
+                    seconds: Double(samples.count) / 16_000,
+                    app: app,
+                    confidence: scored.confidence
+                )
+                history = DictationHistory.append(text: text, app: app)
+                if !Paster.paste(text) {
+                    lastError = L10n.t("Chybí oprávnění Usnadnění přístupu. Text je ve schránce, vlož ho přes Cmd+V.")
+                }
+            } catch {
+                lastError = L10n.f("Přepis selhal: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Editing a transcript
+
+    /// Replaces the text of one transcript line. With `learn`, word-for-word changes go into the
+    /// corrections dictionary and are offered for the rest of this transcript.
+    func editEntry(_ entry: TranscriptEntry, in meetingURL: URL?, text newText: String, learn: Bool) {
+        let clean = newText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = meetingURL, !clean.isEmpty, clean != entry.text, !isBusy(url) else { return }
+        guard Self.rewriteLine(of: entry, in: url, with: "**\(entry.speaker)** _\(entry.time)_: \(clean)") else {
+            lastError = L10n.t("Replika se mezitím změnila. Zkus to znovu.")
+            loadSelected()
+            return
+        }
+        loadSelected()
+        guard learn else { return }
+
+        LearnedVocabulary.learn(clean)
+        let pairs = Corrections.learn(original: entry.text, edited: clean)
+        guard !pairs.isEmpty else { return }
+        var dictionary = Corrections.all
+        for pair in pairs { dictionary[pair.from] = pair.to }
+        Corrections.all = dictionary
+        corrections = dictionary
+        panels.showToast(
+            title: L10n.t("Naučil jsem se opravy"),
+            message: pairs.map { "\($0.from) → \($0.to)" }.joined(separator: ", "),
+            primary: (label: L10n.t("Opravit v celém přepisu"), action: { [weak self] in
+                self?.applyCorrections(pairs, to: url)
+            }),
+            secondary: nil
+        )
+    }
+
+    func deleteEntry(_ entry: TranscriptEntry) {
+        guard let url = selected?.url, !isBusy(url) else { return }
+        if !Self.rewriteLine(of: entry, in: url, with: nil) {
+            lastError = L10n.t("Replika se mezitím změnila. Zkus to znovu.")
+        }
+        loadSelected()
+    }
+
+    /// Applies word pairs to the text of every line of one transcript (whole words; speaker names stay).
+    func applyCorrections(_ pairs: [(from: String, to: String)], to url: URL) {
+        guard !isBusy(url), let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        var changed = 0
+        let lines = text.components(separatedBy: "\n").map { line -> String in
+            guard let match = line.firstMatch(of: Self.linePattern) else { return line }
+            var body = String(match.3)
+            for pair in pairs { body = Corrections.replaceWholeWord(pair.from, with: pair.to, in: body) }
+            guard body != String(match.3) else { return line }
+            changed += 1
+            return "**\(match.1)** _\(match.2)_: \(body)"
+        }
+        guard changed > 0 else { return }
+        try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        if selected?.url == url { loadSelected() }
+    }
+
+    /// Rewrites the transcript line of `entry` (found by its position), or deletes it when `replacement` is nil.
+    /// Fails when the line at that position no longer matches the entry, so a stale view cannot damage the file.
+    static func rewriteLine(of entry: TranscriptEntry, in url: URL, with replacement: String?) -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        var lines = text.components(separatedBy: "\n")
+        var seen = -1
+        for (position, line) in lines.enumerated() where line.firstMatch(of: linePattern) != nil {
+            seen += 1
+            guard seen == entry.index else { continue }
+            guard line == "**\(entry.speaker)** _\(entry.time)_: \(entry.text)" else { return false }
+            if let replacement {
+                lines[position] = replacement
+            } else {
+                lines.remove(at: position)
+                // Drop the blank line that followed the removed entry.
+                if position < lines.count, lines[position].isEmpty { lines.remove(at: position) }
+            }
+            return (try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)) != nil
+        }
+        return false
+    }
+
+    // MARK: - Learning the user's voice
+
+    /// Dictation is always the user speaking, so every dictation of three seconds or more teaches
+    /// the voice profile. The first one creates it; later ones refine it when they sound like the same person.
+    private func learnVoice(from samples: [Float]) {
+        guard samples.count >= 3 * 16_000 else { return }
+        Task {
+            guard let result = try? await speakerDiarizer.diarize(samples),
+                  let dominant = result.seconds.max(by: { $0.value < $1.value }),
+                  let embedding = result.embeddings[dominant.key] else { return }
+            if var profile = VoiceProfile.load() {
+                // Skip a dictation that sounds like somebody else (a colleague at the keyboard, loud background).
+                guard cosine(profile.embedding, embedding) >= profile.learnThreshold() else { return }
+                profile.improve(with: embedding, seconds: dominant.value)
+                profile.save()
+                voiceProfile = profile
+            } else {
+                let profile = VoiceProfile(embedding: embedding, seconds: dominant.value)
+                profile.save()
+                voiceProfile = profile
+            }
+        }
+    }
+
+    // MARK: - Corrections (Slovník)
+
+    /// Learns word corrections from the user's edit of the last dictation.
+    func learnFromEdit() {
+        let pairs = Corrections.learn(original: shownDictation, edited: lastDictation)
+        guard !pairs.isEmpty else { return }
+        var dictionary = Corrections.all
+        for pair in pairs { dictionary[pair.from] = pair.to }
+        Corrections.all = dictionary
+        corrections = dictionary
+        shownDictation = lastDictation
+        panels.showToast(
+            title: L10n.t("Naučil jsem se opravy"),
+            message: pairs.map { "\($0.from) → \($0.to)" }.joined(separator: ", "),
+            primary: nil,
+            secondary: nil
+        )
+    }
+
+    func addCorrection(from: String, to: String) {
+        guard !from.isEmpty, !to.isEmpty else { return }
+        var dictionary = Corrections.all
+        dictionary[from] = to
+        Corrections.all = dictionary
+        corrections = dictionary
+    }
+
+    func removeCorrection(_ from: String) {
+        var dictionary = Corrections.all
+        dictionary.removeValue(forKey: from)
+        Corrections.all = dictionary
+        corrections = dictionary
+    }
+}

@@ -1,0 +1,787 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Theme
+
+/// Neutral graphite surfaces with a mint accent. No blue.
+enum Theme {
+    /// Fills and glows: soft mint on light, brighter mint on dark.
+    /// Accent green #78FAAE: fills and glows.
+    static let accent = dynamic(light: (0.471, 0.980, 0.682), dark: (0.471, 0.980, 0.682))
+    /// Dark green #0E3A2F: text, buttons, selection on light. Electric Green on dark, for readability.
+    static let accentDeep = dynamic(light: (0.055, 0.227, 0.184), dark: (0.471, 0.980, 0.682))
+
+    /// One base tone shared by the sidebar and the detail columns. Dark mode is a little darker than the
+    /// system window colour; light mode keeps the system colour.
+    static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark]) != nil
+        return isDark ? NSColor(red: 0.14, green: 0.14, blue: 0.15, alpha: 1) : NSColor.windowBackgroundColor
+    })
+
+    /// Colour that follows the system light / dark appearance.
+    static func dynamic(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark]) != nil
+            let c = isDark ? dark : light
+            return NSColor(red: c.0, green: c.1, blue: c.2, alpha: 1)
+        })
+    }
+
+    static let red = Color(red: 1.0, green: 0.33, blue: 0.40)
+
+    // Old names kept as aliases so every view picks up the new palette.
+    static let cyan = accent
+    static let indigo = accentDeep
+
+    static var gradient: LinearGradient {
+        LinearGradient(colors: [accent, accentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+extension Font {
+    /// App typeface: Geist for headings and numbers (20 pt and up), Inter for text. Both are bundled (OFL).
+    /// If a font fails to register, SwiftUI falls back to the system font.
+    static func fig(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        .custom(size >= 20 ? "Geist" : "Inter", size: size).weight(weight)
+    }
+}
+
+/// Translucent card with a hairline border, used across the app.
+struct GlassCard<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        content
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassCard(cornerRadius: 20)
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(.white.opacity(0.07), lineWidth: 1)
+            )
+    }
+}
+
+extension View {
+    /// Liquid Glass on macOS 26+, translucent material on older systems.
+    @ViewBuilder
+    func glassCard(cornerRadius: CGFloat) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+    }
+}
+
+// MARK: - Root
+
+struct ContentView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        NavigationSplitView {
+            Sidebar(model: model)
+        } detail: {
+            // Guard against the blank window: a page that asks for more height than the window
+            // (content taller than the window, or a view with infinite ideal height such as TextEditor)
+            // used to push the whole split view off screen. The page gets exactly the size it is shown in.
+            GeometryReader { geo in
+                page
+                    .frame(width: geo.size.width, height: geo.size.height)
+            }
+            .background(backdrop)
+            .safeAreaInset(edge: .top) { errorBanner }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .tint(Theme.accentDeep) // selection highlight and controls use the palette, not system blue
+    }
+
+    @ViewBuilder
+    private var page: some View {
+            Group {
+                switch model.section ?? .meetings {
+                case .dictation: DictationView(model: model)
+                case .meetings: MeetingsView(model: model)
+                case .insights: InsightsView(usage: model.usage, model: model)
+                case .story: StoryView(usage: model.usage)
+                case .settings: PreferencesView(model: model)
+                case .dictionary: FeaturePage(title: L10n.t("Slovník"), scrolls: false) {
+                    Form { DictionarySettings(model: model) }
+                        .formStyle(.grouped)
+                        .scrollContentBackground(.hidden)
+                }
+                case .snippets: SnippetsView()
+                case .style: StyleView()
+                case .transforms: TransformsView(model: model)
+                case .scratchpad: ScratchpadView()
+                case .help: HelpView(model: model)
+                }
+            }
+    }
+
+    /// Neutral graphite base with a faint mint glow, no blue.
+    private var backdrop: some View {
+        ZStack {
+            // Shared canvas tone, same as the sidebar: follows light / dark mode, so text stays readable in both.
+            Theme.canvas
+            Circle()
+                .fill(Theme.accent.opacity(0.08))
+                .frame(width: 520, height: 520)
+                .blur(radius: 140)
+                .offset(x: -260, y: 280)
+        }
+        .ignoresSafeArea()
+    }
+
+    @ViewBuilder
+    private var errorBanner: some View {
+        if let error = model.lastError {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(error)
+                    .font(.fig(13))
+                    .lineLimit(2)
+                Spacer()
+                Button(L10n.t("Zavřít")) { model.lastError = nil }
+                    .buttonStyle(.borderless)
+                    .font(.fig(13, .medium))
+            }
+            .padding(14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+        }
+    }
+}
+
+// MARK: - Sidebar
+
+struct Sidebar: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Theme.accentDeep)
+                Text("Dictum")
+                    .font(.fig(22, .bold))
+                Spacer(minLength: 0)
+                Button {
+                    AppTheme.toggle()
+                } label: {
+                    Image(systemName: "moon")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("Světlý / tmavý vzhled"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 16)
+            // The list scrolls: with the new pages it is taller than a small window, and a sidebar taller
+            // than the window would push the whole split view off screen (blank window).
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(AppSection.mainRows) { section in
+                        sidebarRow(section)
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Theme.canvas.ignoresSafeArea())
+        .navigationTitle("Dictum")
+        .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
+        // As in Flow: the setup checklist sits low in the sidebar (gone once everything is done),
+        // Settings is the last row.
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                SetupChecklistCard(model: model, compact: true)
+                    .padding(.bottom, 8)
+                sidebarRow(.settings)
+                sidebarRow(.help)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+    }
+
+    /// Custom row, so the selection uses the app palette instead of the system accent colour.
+    private func sidebarRow(_ section: AppSection) -> some View {
+        let selected = model.section == section
+        return Button {
+            model.section = section
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: section.icon)
+                    .font(.system(size: 16, weight: .regular))
+                    .frame(width: 22)
+                    .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                Text(L10n.t(section.title))
+                    .font(.fig(15, selected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                // Neutral warm pill for the selected row, like the Flow sidebar.
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? Color.primary.opacity(0.08) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct SetupCard: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let permissions = model.permissions
+        let calendarOK = model.systemCalendarAllowed || model.outlookConnected || model.account != nil
+        let done = permissions.filter(\.granted).count + (model.modelReady ? 1 : 0) + (calendarOK ? 1 : 0)
+        let total = permissions.count + 2
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(L10n.t("Stav"))
+                    .font(.fig(15, .semibold))
+                Spacer()
+                Text("\(done)/\(total)")
+                    .font(.fig(12))
+                    .foregroundStyle(.secondary)
+            }
+            ProgressView(value: Double(done), total: Double(total))
+                .tint(Theme.accent)
+
+            statusRow(model.modelReady ? L10n.t("Model připraven") : modelLabel, ok: model.modelReady)
+            statusRow(L10n.t("Kalendář (Outlook / Google)"), ok: calendarOK, action: L10n.t("Připojit")) {
+                UserDefaults.standard.set(PreferencesView.Category.connections.rawValue, forKey: "preferencesCategory")
+                model.section = .settings
+            }
+            ForEach(permissions) { permission in
+                statusRow(L10n.t(permission.title), ok: permission.granted, action: L10n.t("Povolit")) {
+                    model.grantPermission(id: permission.id)
+                }
+            }
+
+            if !model.modelReady && model.lastError != nil {
+                Button(L10n.t("Zkusit znovu")) { model.loadModel() }
+                    .buttonStyle(PaletteButtonStyle(prominent: true))
+                    .tint(Theme.accentDeep)
+                    .controlSize(.regular)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var modelLabel: String {
+        model.modelProgress > 0 && model.modelProgress < 1
+            ? L10n.f("Stahuji model %d %%", Int(model.modelProgress * 100))
+            : L10n.t("Model (offline)")
+    }
+
+    /// One status line. The narrow sidebar shows the short name ("Text insertion"), on up to two lines;
+    /// the full name ("Text insertion (Accessibility)") is the tooltip. A missing item is itself the button:
+    /// accent colour and a chevron, so no separate button has to squeeze into the card.
+    @ViewBuilder
+    private func statusRow(_ title: String, ok: Bool, action: String? = nil, perform: (() -> Void)? = nil) -> some View {
+        let short = title.components(separatedBy: " (").first ?? title
+        let actionable = !ok && perform != nil
+        let row = HStack(alignment: .top, spacing: 8) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(ok ? Color.green : (actionable ? Theme.accentDeep : Color.secondary))
+            Text(short)
+                .font(.fig(12, actionable ? .semibold : .regular))
+                .foregroundStyle(actionable ? Theme.accentDeep : Color.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 2)
+            if actionable {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.accentDeep)
+                    .padding(.top, 2)
+            }
+        }
+        .contentShape(Rectangle())
+        if actionable, let perform {
+            Button(action: perform) { row }
+                .buttonStyle(.plain)
+                .help(action.map { "\($0): \(title)" } ?? title)
+        } else {
+            row.help(title)
+        }
+    }
+}
+
+// MARK: - Dictation
+
+struct DictationView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(L10n.t("Diktování"))
+                .font(.fig(34, .bold))
+
+            HStack(alignment: .top, spacing: 16) {
+                heroCard
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 16) {
+                    statsCard
+                    voiceCard
+                }
+                .frame(width: 270)
+            }
+            .frame(maxHeight: .infinity)
+
+            historyCard
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    // MARK: - Hero
+
+    private var heroCard: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 0)
+            orb
+            Waveform(active: model.isDictating, height: 40)
+            Text(model.isDictating ? L10n.t("Poslouchám…") : L10n.t("Podrž klávesy a mluv"))
+                .font(.fig(20, .semibold))
+                .contentTransition(.opacity)
+            HStack(spacing: 8) {
+                KeyCap(label: "⌥")
+                KeyCap(label: "Space")
+            }
+            Text(L10n.t("Text se vloží do aktivní aplikace. Běží offline, jazyk se pozná sám (CZ, EN, DE)."))
+                .font(.fig(13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+            Spacer(minLength: 0)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glassCard(cornerRadius: 22)
+    }
+
+    private var orb: some View {
+        ZStack {
+            Circle()
+                .fill(Theme.gradient)
+                .frame(width: 120, height: 120)
+                .blur(radius: 28)
+                .opacity(model.isDictating ? 0.8 : 0.3)
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
+                .frame(width: 92, height: 92)
+            Image(systemName: model.isDictating ? "waveform" : "mic.fill")
+                .font(.system(size: 30, weight: .medium))
+                .foregroundStyle(Theme.gradient)
+        }
+        .scaleEffect(model.isDictating ? 1.06 : 1)
+        .animation(.spring(response: 0.4, dampingFraction: 0.7), value: model.isDictating)
+    }
+
+    // MARK: - Side column
+
+    /// Three headline numbers, each with its unit on the same baseline.
+    private var statsCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            statRow(value: "\(model.usage.totalWords)", unit: L10n.t("slov celkem"))
+            Divider().opacity(0.5)
+            statRow(value: model.usage.wordsPerMinute.map { "\($0)" } ?? "–", unit: "wpm")
+            Divider().opacity(0.5)
+            statRow(value: "\(model.usage.currentStreak)", unit: L10n.t("dní v řadě"))
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 18)
+    }
+
+    private func statRow(value: String, unit: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(value)
+                .font(.fig(30, .semibold))
+                .contentTransition(.numericText())
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            Text(unit)
+                .font(.fig(14))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Voice profile progress: seconds learned from your meetings, out of the profile maximum.
+    private var voiceCard: some View {
+        let seconds = model.voiceProfile?.seconds ?? 0
+        // Full once the averaging window is filled; the profile keeps learning after that.
+        let fraction = min(seconds / VoiceProfile.windowSeconds, 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.t("Profil hlasu"))
+                .font(.fig(17, .semibold))
+            Text(model.hasVoiceProfile
+                 ? L10n.t("Zlepšuje se po každé schůzce.")
+                 : L10n.t("Nahraj 30 s svého hlasu v Nastavení → Mluvčí."))
+                .font(.fig(13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.18))
+                    Capsule()
+                        .fill(Theme.accentDeep)
+                        .frame(width: max(6, geo.size.width * fraction))
+                }
+            }
+            .frame(height: 6)
+            Text(model.voiceProfileStatus)
+                .font(.fig(12, .semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 18)
+    }
+
+    // MARK: - History
+
+    /// Recent dictations as a list. Tap a row to edit it and save corrections; copy icon copies it.
+    private var historyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L10n.t("Poslední diktování"))
+                    .font(.fig(15, .semibold))
+                Spacer()
+                if model.lastDictation != model.shownDictation {
+                    Button(L10n.t("Uložit opravu")) { model.learnFromEdit() }
+                        .buttonStyle(PaletteButtonStyle(prominent: true))
+                }
+            }
+            if !model.lastDictation.isEmpty {
+                TextField("", text: $model.lastDictation)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.fig(14))
+            }
+            if model.history.isEmpty {
+                Text(L10n.t("Zatím nic."))
+                    .font(.fig(13))
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        // Recognizer noise ("ČNK, OK, ČNK…") from older versions is not shown.
+                        ForEach(model.history.filter { !RuleSummarizer.isLooping($0.text) }.prefix(80)) { entry in
+                            historyRow(entry)
+                        }
+                    }
+                }
+                .frame(maxHeight: 150)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 18)
+    }
+
+    private func historyRow(_ entry: DictationEntry) -> some View {
+        HStack(spacing: 12) {
+            Text(entry.date, format: .dateTime.hour().minute())
+                .font(.fig(12, .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .leading)
+            Text(entry.text)
+                .font(.fig(13))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { model.loadDictation(entry) }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(entry.text, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.secondary.opacity(0.06)))
+    }
+}
+
+/// Animated bars, idle when not dictating.
+struct Waveform: View {
+    let active: Bool
+    var height: CGFloat = 56
+    var bars: Int = 30
+    var color: Color = Theme.accent
+    /// Space between bars. nil = default for the bar count.
+    var spacing: CGFloat? = nil
+
+    var body: some View {
+        // Paused while idle: a 30 fps timeline that redraws a static bar row wastes energy.
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            Canvas { ctx, size in
+                let gap: CGFloat = spacing ?? (bars > 20 ? 4 : 3)
+                let barWidth = (size.width - gap * CGFloat(bars - 1)) / CGFloat(bars)
+                for i in 0..<bars {
+                    let phase = Double(i) * 0.45
+                    let level = active
+                        ? 0.3 + 0.7 * abs(sin(t * 4.0 + phase) * cos(t * 1.7 + phase * 0.5))
+                        : 0.08
+                    let barHeight = max(4, size.height * CGFloat(level))
+                    let rect = CGRect(
+                        x: CGFloat(i) * (barWidth + gap),
+                        y: (size.height - barHeight) / 2,
+                        width: barWidth,
+                        height: barHeight
+                    )
+                    ctx.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2), with: .color(color.opacity(active ? 0.95 : 0.35)))
+                }
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+struct KeyCap: View {
+    let label: String
+
+    var body: some View {
+        Text(label)
+            .font(.fig(20, .medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.white.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(.white.opacity(0.14)))
+            )
+    }
+}
+
+// MARK: - Record button (shared)
+
+struct RecordButton: View {
+    @ObservedObject var model: AppModel
+    var compact = false
+
+    private var title: String {
+        if model.isMeetingRecording { return L10n.t("Ukončit") }
+        if model.isFinalizing { return L10n.t("Zpracovávám…") }
+        return L10n.t("Spustit schůzku")
+    }
+
+    var body: some View {
+        Button {
+            model.toggleMeeting()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: model.isMeetingRecording ? "stop.fill" : "record.circle")
+                    .symbolEffect(.pulse, isActive: model.isMeetingRecording)
+                Text(title)
+            }
+            .font(compact ? .fig(13, .semibold) : .fig(14, .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, compact ? 18 : 28)
+            .padding(.vertical, compact ? 9 : 15)
+            .background(
+                Capsule().fill(model.isMeetingRecording ? AnyShapeStyle(Theme.red) : AnyShapeStyle(Theme.accentDeep))
+            )
+            .shadow(color: (model.isMeetingRecording ? Theme.red : Theme.accentDeep).opacity(0.35), radius: 12, y: 4)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isFinalizing)
+    }
+}
+
+// MARK: - Meetings (Notetaker)
+
+struct MeetingGroup {
+    let title: String
+    var items: [AppModel.MeetingFile]
+}
+
+struct TranscriptBubble: View {
+    let entry: AppModel.TranscriptEntry
+    /// First line of a run of the same speaker: shows the name and time. Later lines of the run only show the bubble.
+    var showHeader: Bool = true
+    /// Set by the meeting view; nil where a transcript is read-only.
+    var onEdit: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+
+    /// Set by the meeting view. Nil where a transcript is read-only: no pencil, no inline editor.
+    var onInlineSave: ((String) -> Void)? = nil
+    @ObservedObject private var inline = InlineLineEditState.shared
+    /// Set by the meeting view: a click on the speaker's name turns it into a text field, Enter renames the speaker.
+    var onRenameSpeaker: ((String) -> Void)? = nil
+    @ObservedObject private var nameDrafts = SpeakerNameDrafts.shared
+    private var nameKey: String { "line:\(entry.index)" }
+
+    private var isMe: Bool { entry.speaker == "Já" }
+
+    private func commitInlineEdit() {
+        onInlineSave?(inline.text)
+        inline.index = nil
+    }
+
+    /// Own colour per speaker, the same on every launch (a plain hash of the name). "Já" is always the accent.
+    static let palette: [Color] = [
+        Color(red: 0.20, green: 0.62, blue: 0.42),
+        Color(red: 0.25, green: 0.52, blue: 0.90),
+        Color(red: 0.90, green: 0.55, blue: 0.25),
+        Color(red: 0.58, green: 0.42, blue: 0.86),
+        Color(red: 0.86, green: 0.36, blue: 0.58),
+        Color(red: 0.18, green: 0.66, blue: 0.68),
+        Color(red: 0.78, green: 0.62, blue: 0.15),
+        Color(red: 0.85, green: 0.36, blue: 0.33)
+    ]
+
+    static func color(for speaker: String) -> Color {
+        if speaker == "Já" { return Theme.accentDeep }
+        let hash = speaker.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palette[abs(hash) % palette.count]
+    }
+
+    private var tint: Color { Self.color(for: entry.speaker) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if showHeader {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 8, height: 8)
+                    if onRenameSpeaker != nil, nameDrafts.editing == nameKey {
+                        // Rewriting the name in place. Enter renames the speaker everywhere, Esc leaves it.
+                        InlineTitleField(text: entry.speaker, font: .systemFont(ofSize: 13, weight: .semibold)) { result in
+                            if nameDrafts.editing == nameKey { nameDrafts.editing = nil }
+                            let name = (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty, name != entry.speaker else { return }
+                            onRenameSpeaker?(name)
+                        }
+                        .frame(width: 180, height: 17)
+                        .padding(.horizontal, 6)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.12)))
+                    } else {
+                    Text(entry.speaker)
+                        .font(.fig(13, .semibold))
+                        .foregroundStyle(tint)
+                        // The name above a line is the quickest way to rename that speaker (not "Já", the user).
+                        .onTapGesture {
+                            guard entry.speaker != "Já" else { return }
+                            if onRenameSpeaker != nil {
+                                nameDrafts.editing = nameKey
+                            } else {
+                                SpeakerDialogState.shared.ask(label: entry.speaker)
+                            }
+                        }
+                        .onHover { inside in
+                            guard entry.speaker != "Já" else { return }
+                            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                        }
+                        .help(entry.speaker == "Já" ? "" : L10n.f("Pojmenovat %@", entry.speaker))
+                    }
+                    Text(entry.time)
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 10)
+            }
+            if onInlineSave != nil, inline.index == entry.index {
+                // Editing this line in place. Enter saves, Esc cancels.
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("", text: $inline.text, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.fig(15))
+                        .lineSpacing(3)
+                        .lineLimit(1...10)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(tint.opacity(0.18))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(tint.opacity(0.55), lineWidth: 1)
+                        )
+                        .onSubmit { commitInlineEdit() }
+                        .onExitCommand { inline.index = nil }
+                    HStack(spacing: 8) {
+                        Button(L10n.t("Zrušit")) { inline.index = nil }
+                            .buttonStyle(PaletteButtonStyle())
+                        Button(L10n.t("Uložit")) { commitInlineEdit() }
+                            .buttonStyle(PaletteButtonStyle(prominent: true))
+                    }
+                }
+                .frame(maxWidth: 600, alignment: .leading)
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(entry.text)
+                        .font(.fig(15))
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: 600, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(tint.opacity(0.12))
+                        )
+                    if let onInlineSave {
+                        // Pencil starts the in-place edit. Plain button so it takes its own click.
+                        Button {
+                            inline.text = entry.text
+                            inline.index = entry.index
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 26)
+                                .background(Circle().fill(Color.primary.opacity(0.06)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("Upravit repliku"))
+                    }
+                }
+            }
+        }
+        .contextMenu {
+            if let onEdit {
+                Button(L10n.t("Upravit text…"), action: onEdit)
+            }
+            if !isMe {
+                Button(L10n.t("Pojmenovat mluvčího…")) { SpeakerDialogState.shared.ask(label: entry.speaker) }
+            }
+            if let onDelete {
+                Divider()
+                Button(L10n.t("Smazat repliku"), role: .destructive, action: onDelete)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

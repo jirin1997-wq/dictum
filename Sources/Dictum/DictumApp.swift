@@ -1,0 +1,248 @@
+import AppKit
+import CoreText
+import SwiftUI
+
+@main
+struct DictumApp: App {
+    @StateObject private var model = AppModel()
+    @AppStorage("appLanguage") private var appLanguage: String = "auto"
+
+    init() {
+        // Claude connector: Claude Desktop / Claude Code start "Dictum --mcp" and talk over stdin/stdout.
+        // Must run before anything else can print to stdout.
+        if CommandLine.arguments.contains("--mcp") {
+            MCPConnector.run()
+        }
+        Self.registerBundledFonts()
+        if ProcessInfo.processInfo.environment["DICTUM_SELFTEST"] == "1" {
+            exit(SelfTest.run())
+        }
+        // Accuracy measurement on a recording with known content (see Eval.swift). Never opens the UI.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_EVAL"] {
+            Task { @MainActor in
+                await EvalHarness.run(audioPath: path)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        // Re-runs the refine pass on one saved meeting (see ReprocessHarness in Eval.swift). Never opens the UI.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_REPROCESS"] {
+            Task { @MainActor in
+                await ReprocessHarness.run(transcriptPath: path)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        // Prints the summary and the name the language model writes for one meeting. Never opens the UI.
+        // Writes no file, unless DICTUM_SUMMARIZE_WRITE=1: then the summary replaces <meeting>.summary.txt and a
+        // meeting without a name of its own (generic heading, or one made by the rules) gets the model's name.
+        // DICTUM_CLEANUP_PREVIEW=<meeting.md> prints what the transcript cleanup would do and the speaker name
+        // suggestions, without writing anything.
+        // DICTUM_LEARN_PREVIEW=<meeting.md> prints what SpeakerLearning would decide for that meeting, saving nothing.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_LEARN_PREVIEW"] {
+            let url = URL(fileURLWithPath: path)
+            let samples = (try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)))
+                .flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+            var lines: [String: Int] = [:]
+            for line in ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n") {
+                if let match = String(line).firstMatch(of: MeetingMerge.linePattern) { lines[String(match.1), default: 0] += 1 }
+            }
+            let outcome = SpeakerLearning.learn(meeting: url.deletingPathExtension().lastPathComponent, samples: samples,
+                                                lines: lines, profiles: SpeakerProfile.load(), user: VoiceProfile.load())
+            for d in outcome.decisions {
+                print(String(format: "%@: shoda %.2f odstup %.2f %d s -> %@", d.label, d.similarity, d.margin, Int(d.seconds), d.reason))
+            }
+            exit(0)
+        }
+        if let path = ProcessInfo.processInfo.environment["DICTUM_CLEANUP_PREVIEW"] {
+            let url = URL(fileURLWithPath: path)
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            let cleaned = TranscriptCleanup.clean(text)
+            func counts(_ text: String) -> [String: Int] {
+                var result: [String: Int] = [:]
+                for line in text.components(separatedBy: "\n") {
+                    if let match = line.firstMatch(of: MeetingMerge.linePattern) { result[String(match.1), default: 0] += 1 }
+                }
+                return result
+            }
+            print("noise: \(cleaned.noise) echo: \(cleaned.echo)")
+            print("before: \(counts(text).sorted { $0.key < $1.key })")
+            print("after: \(counts(cleaned.text).sorted { $0.key < $1.key })")
+            let lines = cleaned.text.components(separatedBy: "\n").compactMap { line -> (speaker: String, text: String)? in
+                line.firstMatch(of: MeetingMerge.linePattern).map { (String($0.1), String($0.3)) }
+            }
+            print("suggestions: \(SpeakerNaming.suggestions(lines: lines, participants: TeamsParticipants.load(for: url), owner: NSFullUserName()))")
+            if ProcessInfo.processInfo.environment["DICTUM_CLEANUP_PREVIEW_TEXT"] == "1" { print(cleaned.text) }
+            exit(0)
+        }
+        // Read only: the name a meeting would get from its saved summary (MeetingTitles), next to its current name.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_TITLE_PREVIEW"] {
+            Task { @MainActor in
+                let url = URL(fileURLWithPath: path)
+                let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                let summary = (try? String(contentsOf: AppModel.summaryURL(for: url), encoding: .utf8)) ?? ""
+                let original = AppModel.headingTitle(of: url)
+                let known = AppModel.knownPeople(for: url)
+                print("current: \(original ?? "-")  needsModelTitle: \(AppModel.needsModelTitle(url))  people: \(original.map { MeetingTitles.people(in: $0, known: known) } ?? [])")
+                let topic = await MeetingSummarizer.title(summary: summary, transcript: transcript,
+                                                          participants: TeamsParticipants.load(for: url), people: known)
+                let teamsName = original.flatMap { MeetingTitles.isNoTopic($0, known: known) ? $0 : nil }
+                print("topic: \(topic ?? "-")")
+                print("name: \(topic.map { MeetingTitles.compose(topic: $0, original: teamsName, known: known) } ?? "-")")
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        if let path = ProcessInfo.processInfo.environment["DICTUM_SUMMARIZE"] {
+            Task { @MainActor in
+                let url = URL(fileURLWithPath: path)
+                let write = ProcessInfo.processInfo.environment["DICTUM_SUMMARIZE_WRITE"] == "1"
+                let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                let notes = (try? String(contentsOf: AppModel.notesURL(for: url), encoding: .utf8)) ?? ""
+                print("model: \(LanguageModel.provider.map { "\($0)" } ?? "none") \(OllamaConnector.model)")
+                let started = Date()
+                let name = await MeetingSummarizer.title(transcript: transcript)
+                print("name: \(name ?? "-")")
+                do {
+                    let summary = try await MeetingSummarizer.summarize(transcript: transcript, notes: notes,
+                                                                        participants: TeamsParticipants.load(for: url))
+                    print(summary)
+                    if write, !summary.isEmpty, !AppModel.isRuleSummary(summary) {
+                        try summary.write(to: AppModel.summaryURL(for: url), atomically: true, encoding: .utf8)
+                        print("written: summary")
+                        // Only a meeting without a name or with a rule name, never a name the user typed.
+                        if let name, AppModel.headingTitle(of: url).map(AppModel.isRuleTitle) ?? true,
+                           MeetingTitles.origin(of: url)?.source != .user,
+                           let current = try? String(contentsOf: url, encoding: .utf8) {
+                            let renamed = AppModel.renamedTranscript(current, to: name, start: AppModel.startDate(of: url) ?? Date())
+                            try renamed.write(to: url, atomically: true, encoding: .utf8)
+                            print("written: name")
+                        }
+                    }
+                } catch {
+                    print("error: \(error.localizedDescription)")
+                }
+                print("seconds: \(Int(Date().timeIntervalSince(started)))")
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        if let path = ProcessInfo.processInfo.environment["DICTUM_FONT_SAMPLE"] {
+            SelfTest.renderFontSample(to: path)
+            exit(0)
+        }
+        // Used by scripts/make-app.sh: writes the app icon as a 1024 px PNG, then exits.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_RENDER_ICON"] {
+            let image = AppIcon.image(style: AppIcon.selectedStyle, size: 1024)
+            if let tiff = image.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: path))
+            }
+            exit(0)
+        }
+        // Debug aid: renders the main window content off screen to a PNG, then exits (see UIRender.swift).
+        if let path = ProcessInfo.processInfo.environment["DICTUM_RENDER_UI"] {
+            Task { @MainActor in
+                await UIRender.run(to: path)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        // Normal run only: log file, heartbeat, stall watchdog, crash and unclean-exit markers.
+        Diagnostics.start()
+    }
+
+    /// Registers every bundled font (Geist, Inter, Figtree) so `.custom(...)` resolves.
+    private static func registerBundledFonts() {
+        if ProcessInfo.processInfo.environment["DICTUM_NO_FONTS"] == "1" { return }
+        let urls = Bundle.module.urls(forResourcesWithExtension: "ttf", subdirectory: "Fonts") ?? []
+        for url in urls {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup("Dictum") {
+            ContentView(model: model)
+                .id(appLanguage) // rebuild the tree when the UI language changes
+                .environment(\.font, .custom("Inter", size: 14))
+                .frame(minWidth: 860, minHeight: 540)
+                .task { model.start() }
+        }
+        .defaultSize(width: 960, height: 620)
+        .windowStyle(.hiddenTitleBar)
+
+        MenuBarExtra {
+            Button(L10n.t("Zobrazit nadcházející schůzky")) {
+                model.openUpcomingMeetings()
+            }
+            Menu(L10n.t("Minulé poznámky")) {
+                let recent = Array(model.meetings.prefix(8))
+                if recent.isEmpty {
+                    Text(L10n.t("Žádné nedávné poznámky"))
+                }
+                ForEach(recent) { meeting in
+                    Button(meeting.title) { model.openMeeting(meeting) }
+                }
+                Divider()
+                Button(L10n.t("Všechny poznámky")) { model.openPastNotes() }
+            }
+            Divider()
+            Button(model.isMeetingRecording ? L10n.t("Ukončit Notetaker") : L10n.t("Spustit Notetaker")) {
+                model.toggleMeeting()
+            }
+            Button(L10n.t("Otevřít Dictum")) {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            Divider()
+            Button(L10n.t("Vložit poslední přepis")) {
+                model.pasteLastDictation()
+            }
+            .disabled(model.lastDictation.isEmpty)
+            Menu(L10n.t("Transformovat výběr")) {
+                ForEach(Transforms.all) { transform in
+                    Button(L10n.t(transform.name)) { model.runTransform(transform) }
+                }
+                Divider()
+                Button(L10n.t("Upravit transformace…")) {
+                    model.section = .transforms
+                    model.openMainWindow()
+                }
+            }
+            Button(L10n.t("Zkratky")) {
+                model.openSettings()
+            }
+            Menu(L10n.t("Mikrofon")) {
+                let current = UserDefaults.standard.string(forKey: "micDeviceUID") ?? ""
+                Button((current.isEmpty ? "✓ " : "") + L10n.t("Výchozí systémový")) {
+                    UserDefaults.standard.set("", forKey: "micDeviceUID")
+                }
+                ForEach(AudioDevices.inputDevices()) { device in
+                    Button((current == device.uid ? "✓ " : "") + device.name) {
+                        UserDefaults.standard.set(device.uid, forKey: "micDeviceUID")
+                    }
+                }
+            }
+            Menu(L10n.t("Jazyky")) {
+                let current = UserDefaults.standard.string(forKey: "transcriptionLanguage") ?? "auto"
+                ForEach(PreferencesView.languageOptions, id: \.code) { option in
+                    Button((current == option.code ? "✓ " : "") + option.name) {
+                        UserDefaults.standard.set(option.code, forKey: "transcriptionLanguage")
+                    }
+                }
+            }
+            Divider()
+            Button(L10n.t("Nastavení…")) {
+                model.openSettings()
+            }
+            Divider()
+            Button(L10n.t("Ukončit Dictum")) {
+                NSApp.terminate(nil)
+            }
+            .keyboardShortcut("q")
+        } label: {
+            Image(systemName: model.isMeetingRecording || model.isDictating ? "record.circle.fill" : "waveform")
+        }
+    }
+}

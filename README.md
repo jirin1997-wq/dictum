@@ -1,0 +1,44 @@
+# Dictum
+
+Diktování do libovolné aplikace a zapisovatel schůzek pro macOS. Všechno běží na Macu: přepis řeči (Whisper),
+rozpoznání mluvčích, a volitelně souhrny přes lokální model v Ollamě. Nahrávky ani přepisy se nikam neodesílají.
+
+## Co umí
+
+- **Diktování:** podrž klávesu, mluv, text se vloží do aktivní aplikace. Česky i anglicky.
+- **Notetaker:** pozná hovor v Teams, nahraje obě strany, přepíše je s mluvčími a sám se zastaví, když hovor skončí
+  (s tlačítkem „Pokračovat“, kdyby ještě nekončil).
+- **Mluvčí:** učí se hlasy, pojmenuje lidi z dřívějších schůzek, odliší ozvěnu z reproduktoru.
+- **Souhrny a názvy:** přes Ollamu (gemma3:4b) na Macu, název schůzky z kalendáře Outlooku nebo ze souhrnu.
+- **Hledání** napříč schůzkami a konektor pro Claude (MCP).
+
+## Instalace
+
+1. Stáhni `Dictum-<verze>.dmg` z [Releases](../../releases/latest) a přetáhni Dictum do Aplikací.
+2. Při prvním spuštění: Nastavení systému → Soukromí a zabezpečení → „Přesto otevřít“ (aplikace není z App Storu).
+3. Povol mikrofon, Zpřístupnění a Nahrávání obrazovky a systémového zvuku.
+4. Volitelně: [Ollama](https://ollama.com/download), pak v Dictu Nastavení → Propojení → „Stáhnout model“.
+
+Podrobně v [docs/INSTALACE.txt](docs/INSTALACE.txt). Aktualizace nabídne Dictum samo (Nastavení → Obecné → Aktualizace).
+
+## Sestavení ze zdrojů
+
+Potřeba macOS 14+, Apple Silicon a Command Line Tools.
+
+```bash
+DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build
+DICTUM_SELFTEST=1 .build/debug/Dictum      # self-test
+scripts/make-cert.sh                        # jednou: podpisový certifikát, aby macOS držel oprávnění
+scripts/make-app.sh --install               # build/Dictum.app → ~/Applications
+scripts/make-dmg.sh                         # build/Dictum-<verze>.dmg
+scripts/release.sh 0.2 "Co je nového"       # nové vydání na GitHubu (gh auth login)
+```
+
+Vydání musí být vždy podepsaná stejným certifikátem: aktualizace v aplikaci jinak novou verzi odmítne.
+
+## Licence a třetí strany
+
+- Dictum: [MIT](LICENSE).
+- [WhisperKit](https://github.com/argmaxinc/WhisperKit) (MIT), [FluidAudio](https://github.com/FluidInference/FluidAudio)
+  v0.18.3 ve složce `Vendor/` (Apache 2.0).
+- Písma Inter, Geist a Figtree (SIL Open Font License).

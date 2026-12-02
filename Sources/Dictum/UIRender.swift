@@ -1,0 +1,144 @@
+import AppKit
+import SwiftUI
+
+/// Debug aid: draws the main window content in an off-screen window and writes it as a PNG.
+/// Run with DICTUM_RENDER_UI=/path/out.png. Optional DICTUM_RENDER_SECTION picks the section
+/// (dictation, meetings, insights, story, settings). Never starts recording or the hotkeys.
+@MainActor
+enum UIRender {
+    static func run(to path: String) async {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        // DICTUM_RENDER_DARK=1 draws in dark mode, without touching the user's theme setting.
+        if ProcessInfo.processInfo.environment["DICTUM_RENDER_DARK"] == "1" {
+            app.appearance = NSAppearance(named: .darkAqua)
+        }
+
+        // DICTUM_RENDER_TAB=voice shows the Overview's second tab; the user's choice is put back afterwards.
+        let previousTab = UserDefaults.standard.string(forKey: "overviewTab")
+        if let tab = ProcessInfo.processInfo.environment["DICTUM_RENDER_TAB"] {
+            UserDefaults.standard.set(tab, forKey: "overviewTab")
+        }
+        defer {
+            if let previousTab { UserDefaults.standard.set(previousTab, forKey: "overviewTab") }
+            else { UserDefaults.standard.removeObject(forKey: "overviewTab") }
+        }
+        let model = AppModel()
+        // DICTUM_RENDER_EXPAND=browser opens that row of the Overview usage card.
+        if let kind = ProcessInfo.processInfo.environment["DICTUM_RENDER_EXPAND"] {
+            OverviewState.shared.expanded = InsightsView.AppKind.allCases.first { "\($0)" == kind }
+        }
+        if let name = ProcessInfo.processInfo.environment["DICTUM_RENDER_SECTION"],
+           let section = AppSection.allCases.first(where: { "\($0)" == name }) {
+            model.section = section
+        }
+        // DICTUM_RENDER_MEETING=<part of a file name> opens that meeting (read only), e.g. to check the speakers.
+        if let wanted = ProcessInfo.processInfo.environment["DICTUM_RENDER_MEETING"] {
+            model.refreshMeetings()
+            if let meeting = model.meetings.first(where: { $0.url.lastPathComponent.contains(wanted) }) ?? model.meetings.first {
+                model.section = .meetings
+                model.selected = meeting
+                // DICTUM_RENDER_DETAIL_TAB=notes|transcript|summary opens that tab of the meeting detail.
+                switch ProcessInfo.processInfo.environment["DICTUM_RENDER_DETAIL_TAB"] {
+                case "notes": MeetingDetailTab.shared.select(.notes, for: meeting.url)
+                case "transcript": MeetingDetailTab.shared.select(.transcript, for: meeting.url)
+                case "summary": MeetingDetailTab.shared.select(.summary, for: meeting.url)
+                default: break
+                }
+                // DICTUM_RENDER_LIBRARY_QUERY=<text> types that into the search under the meeting list.
+                if let query = ProcessInfo.processInfo.environment["DICTUM_RENDER_LIBRARY_QUERY"] {
+                    LibraryAskDraft.shared.text = query
+                }
+                // DICTUM_RENDER_NAME_EDIT=chip:Osoba 1 or line:3 shows that speaker name as an open text field.
+                if let editing = ProcessInfo.processInfo.environment["DICTUM_RENDER_NAME_EDIT"] {
+                    SpeakerNameDrafts.shared.editing = editing
+                }
+            }
+        }
+        let env = ProcessInfo.processInfo.environment
+        // DICTUM_RENDER_SIZE=960x620 checks the default window size; 1180x800 otherwise.
+        let parts = (env["DICTUM_RENDER_SIZE"] ?? "1180x800").split(separator: "x").compactMap { Double($0) }
+        let size = parts.count == 2 ? NSSize(width: parts[0], height: parts[1]) : NSSize(width: 1180, height: 800)
+        let root: AnyView
+        if env["DICTUM_RENDER_PLAIN"] == "1" {
+            // Plain text and a symbol only: tells a broken view tree from broken text drawing.
+            root = AnyView(VStack {
+                Text("Hello Dictum system").font(.system(size: 40))
+                Text("Hello Dictum Inter").font(.custom("Inter", size: 40))
+                Image(systemName: "waveform").font(.system(size: 40))
+            }.frame(width: size.width, height: size.height).background(Color.white))
+        } else if let variant = env["DICTUM_RENDER_VARIANT"] {
+            // Parts of the window on their own, to find the part that stops drawing.
+            let part: AnyView
+            switch variant {
+            case "sidebar": part = AnyView(Sidebar(model: model))
+            case "split": part = AnyView(NavigationSplitView { Text("Sidebar text") } detail: { Text("Detail text") })
+            case "split-sidebar": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: { Text("Detail text") })
+            case "split-tint": part = AnyView(NavigationSplitView { Text("Sidebar text") } detail: { Text("Detail text") }
+                .navigationSplitViewStyle(.balanced).tint(Theme.accentDeep))
+            case "insights": part = AnyView(InsightsView(usage: model.usage, model: model))
+            case "meetings": part = AnyView(MeetingsView(model: model))
+            case "setup": part = AnyView(SetupCard(model: model).frame(width: 200))
+            case "c-plain": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                InsightsView(usage: model.usage, model: model)
+            })
+            case "c-group": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                Group { InsightsView(usage: model.usage, model: model) }
+            })
+            case "c-canvas": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                InsightsView(usage: model.usage, model: model).background(Theme.canvas)
+            })
+            case "c-backdrop": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                InsightsView(usage: model.usage, model: model).background(
+                    ZStack {
+                        Theme.canvas
+                        Circle().fill(Theme.accent.opacity(0.08)).frame(width: 520, height: 520)
+                            .blur(radius: 140).offset(x: -260, y: 280)
+                    }.ignoresSafeArea())
+            })
+            case "c-inset": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                InsightsView(usage: model.usage, model: model).safeAreaInset(edge: .top) { EmptyView() }
+            })
+            case "c-style": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
+                InsightsView(usage: model.usage, model: model)
+            }.navigationSplitViewStyle(.balanced).tint(Theme.accentDeep))
+            case "c-full": part = AnyView(ContentView(model: model))
+            // The launcher's "Notetaker zastaven" banner, while morphing (stopping) and finished (stopped).
+            case "launcher-stopping", "launcher-stopped", "launcher-resume":
+                LauncherState.shared.stopNotice = .init(title: L10n.t("Notetaker zastaven"), detail: L10n.t("Hovor skončil."),
+                                                        done: variant != "launcher-stopping", resumable: variant == "launcher-resume")
+                part = AnyView(LauncherView(model: model).background(Color(white: 0.85)))
+            default: part = AnyView(Text("unknown variant"))
+            }
+            root = AnyView(part.environment(\.font, .custom("Inter", size: 14))
+                .frame(width: size.width, height: size.height).background(Color.white))
+        } else if env["DICTUM_NO_FONTS"] == "1" {
+            root = AnyView(ContentView(model: model).frame(width: size.width, height: size.height))
+        } else {
+            root = AnyView(ContentView(model: model)
+                .environment(\.font, .custom("Inter", size: 14))
+                .frame(width: size.width, height: size.height))
+        }
+        let host = NSHostingView(rootView: root)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titlebarAppearsTransparent = true
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+        window.orderFrontRegardless()
+
+        try? await Task.sleep(for: .seconds(3))
+        print("DICTUM_RENDER_WINDOW \(window.windowNumber)")
+        fflush(stdout)
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        }
+        // Time for an outside `screencapture -l <window>` of the composited window.
+        try? await Task.sleep(for: .seconds(6))
+    }
+}

@@ -1,0 +1,1854 @@
+import AppKit
+import AVFoundation
+import CoreMedia
+import Carbon.HIToolbox
+import Foundation
+import ObjCExceptions
+
+/// Built-in checks of the pure logic. Run with `DICTUM_SELFTEST=1 .build/debug/Dictum`.
+/// Prints one line per check, then exits with status 0 if all pass, 1 otherwise.
+/// Needs no XCTest (not in the Command Line Tools), so it runs on the same binary as the app.
+@MainActor
+enum SelfTest {
+    static var failures = 0
+    static var passes = 0
+
+    static func check(_ condition: Bool, _ name: String) {
+        if condition { passes += 1 } else { failures += 1 }
+        print("\(condition ? "PASS" : "FAIL")  \(name)")
+    }
+
+    static func near(_ a: Double, _ b: Double, _ tolerance: Double = 1e-6) -> Bool {
+        abs(a - b) <= tolerance
+    }
+
+    static func run() -> Int32 {
+        audioRoundTrip()
+        audioRejectsGarbage()
+        chunking()
+        cosineBasics()
+        profileMatching()
+        profileImprove()
+        transcriptParsing()
+        sidecarNames()
+        teamsTitles()
+        teamsTracker()
+        dictationNoise()
+        shortcutChange()
+        objcExceptions()
+        launcherZone()
+        meetingLibrary()
+        localModel()
+        gaugeArc()
+        meetTitles()
+        ruleSummary()
+        meetingNames()
+        bundledFonts()
+        audioCuts()
+        refineUnits()
+        transcriptEditing()
+        learningRules()
+        teamsParticipants()
+        dictationKeys()
+        meetingMerge()
+        diagnosticsBasics()
+        teamsSpeakers()
+        teamsSpeakerFixes()
+        echoAndColors()
+        transcriptSearch()
+        speakerNaming()
+        meetingLanguageRules()
+        meetingTitleRules()
+        summaryInput()
+        calendarRules()
+        sharingRules()
+        speakerUnify()
+        writingFeatures()
+        audioImport()
+        localizationCoverage()
+        mcpConnector()
+        noiseInsideLines()
+        liveVoices()
+        shortcuts()
+        deadlines()
+        autoStopRules()
+        titleFillers()
+        bleedGate()
+        captureGaps()
+        voicesAndChannels()
+        cleanupRules()
+        print("\(passes) passed, \(failures) failed")
+        return failures == 0 ? 0 : 1
+    }
+
+    static func audioRoundTrip() {
+        let mic: [Float] = (0..<1_000).map { sin(Float($0) * 0.05) * 0.8 }
+        let system: [Float] = (0..<700).map { cos(Float($0) * 0.03) * 0.5 }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            try AudioFile.write(mic: mic, system: system, to: url)
+            let back = try AudioFile.read(from: url)
+            check(back.mic.count == 1_000 && back.system.count == 1_000, "WAV keeps length of both channels")
+            let micOK = zip(back.mic, mic).allSatisfy { abs($0 - $1) <= 0.0005 }
+            check(micOK, "WAV left channel (mic) round-trips")
+            let systemOK = zip(back.system, system).allSatisfy { abs($0 - $1) <= 0.0005 }
+            check(systemOK, "WAV right channel (system) round-trips")
+            check(abs(back.system[999]) <= 0.0005, "shorter channel is padded with silence")
+        } catch {
+            check(false, "WAV write/read did not throw: \(error)")
+        }
+    }
+
+    static func audioRejectsGarbage() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try? Data("not a wave file at all".utf8).write(to: url)
+        check((try? AudioFile.read(from: url)) == nil, "non-WAV file is rejected")
+    }
+
+    static func chunking() {
+        let lines = (0..<50).map { "řádek \($0) " + String(repeating: "x", count: 30) }
+        let blocks = MeetingSummarizer.chunked(lines, limit: 400)
+        check(blocks.flatMap { $0 } == lines, "summary chunks keep order and lose no line")
+        let limitOK = blocks.allSatisfy { block in block.reduce(0) { $0 + $1.count + 1 } <= 401 }
+        check(limitOK, "summary chunks stay under the limit")
+        check(blocks.count > 1, "long transcript is split into several chunks")
+        check(MeetingSummarizer.chunked([], limit: 100).isEmpty, "empty transcript gives no chunks")
+    }
+
+    static func cosineBasics() {
+        check(near(Double(cosine([1, 0, 0], [1, 0, 0])), 1), "cosine of identical vectors is 1")
+        check(near(Double(cosine([1, 0], [0, 1])), 0), "cosine of orthogonal vectors is 0")
+        check(cosine([], []) == 0, "cosine of empty vectors is 0")
+    }
+
+    static func profileMatching() {
+        let anna = SpeakerProfile(name: "Anna", embedding: [1, 0, 0, 0], seconds: 30)
+        let petr = SpeakerProfile(name: "Petr", embedding: [0, 1, 0, 0], seconds: 30)
+        check(SpeakerProfile.best(for: [0.9, 0.1, 0, 0], in: [anna, petr])?.name == "Anna", "similar voice matches its profile")
+        check(SpeakerProfile.best(for: [0, 0, 1, 0], in: [anna, petr]) == nil, "unrelated voice matches nobody")
+        check(SpeakerProfile.best(for: [1, 0, 0, 0], in: []) == nil, "no profiles, no match")
+    }
+
+    static func profileImprove() {
+        var profile = SpeakerProfile(name: "Anna", embedding: [1, 0], seconds: 30)
+        profile.improve(with: [0, 1], seconds: 10)
+        check(near(Double(profile.embedding[0]), 0.75, 1e-5) && near(Double(profile.embedding[1]), 0.25, 1e-5),
+              "profile refinement is a weighted average")
+        check(near(profile.seconds, 40), "profile refinement adds seconds")
+
+        // Sliding window: a long-learned voice still moves (it froze at 300 s before 2026-11-30).
+        var user = VoiceProfile(embedding: [1, 0], seconds: 5_000)
+        user.improve(with: [0, 1], seconds: 60)
+        check(user.embedding[1] > 0.08 && user.embedding[1] < 0.1, "a mature voice profile keeps learning, a little (\(user.embedding[1]))")
+        check(VoiceProfile(embedding: [1, 0], seconds: 30).learnThreshold() < VoiceProfile(embedding: [1, 0], seconds: 90).learnThreshold(),
+              "a young voice profile learns from looser matches than a mature one")
+
+        // Naming needs a clear lead over the next saved voice.
+        let anna = SpeakerProfile(name: "Anna", embedding: [1, 0, 0], seconds: 300)
+        let bara = SpeakerProfile(name: "Bára", embedding: [0.8, 0.6, 0], seconds: 300)
+        check(SpeakerProfile.best(for: [0.95, 0.31, 0], in: [anna, bara]) == nil, "two saved voices nearly as close: no name")
+        check(SpeakerProfile.best(for: [0.6, 0, 0.8], in: [anna]) == nil, "0.60 is below the naming threshold")
+
+        // Learning from a refined meeting.
+        let roman = SpeakerProfile(name: "Roman Bílý", embedding: unit([1, 0, 0, 0]), seconds: 600)
+        let simona = SpeakerProfile(name: "Simona Horáková", embedding: unit([0, 1, 0, 0]), seconds: 300)
+        let me = VoiceProfile(embedding: unit([0, 0, 1, 0]), seconds: 600)
+        let samples = [
+            SpeakerSample(label: "Roman Bílý", embedding: unit([0.95, 0.05, 0, 0.3]), seconds: 600),
+            SpeakerSample(label: "Simona Horakova", embedding: unit([0.1, 0.95, 0, 0.2]), seconds: 30),
+            SpeakerSample(label: "Host 3", embedding: unit([0, 0, 0, 1]), seconds: 200),
+        ]
+        let lines = ["Roman Bílý": 40, "Simona Horakova": 8, "Host 3": 20]
+        let learned = SpeakerLearning.learn(meeting: "m1", samples: samples, lines: lines, profiles: [roman, simona], user: me)
+        check(learned.decisions.first { $0.label == "Roman Bílý" }?.learned == true
+              && learned.profiles[0].learnedFrom == ["m1"] && learned.profiles[0].embedding != roman.embedding,
+              "a clearly recognised named voice refines its saved voice")
+        check(learned.decisions.first { $0.label == "Simona Horakova" }?.learned == false,
+              "too little speech does not teach (name matched without diacritics)")
+        check(!learned.decisions.contains { $0.label == "Host 3" }, "unnamed speakers never teach")
+        let again = SpeakerLearning.learn(meeting: "m1", samples: samples, lines: lines, profiles: learned.profiles, user: me)
+        check(again.decisions.allSatisfy { !$0.learned }, "a meeting refined again does not teach twice")
+        let mixed = [SpeakerSample(label: "Roman Bílý", embedding: unit([0.75, 0.66, 0, 0]), seconds: 300)]
+        check(SpeakerLearning.learn(meeting: "m2", samples: mixed, lines: ["Roman Bílý": 30], profiles: [roman, simona], user: me)
+                .decisions.first?.learned == false, "a voice between two people (loudspeaker bleed) does not teach")
+        check(!AppModel.mayLearnNamedVoice(unit([0.75, 0.66, 0, 0]), name: "Simona Horáková", profiles: [roman, simona], user: me),
+              "naming a mixed voice by hand renames the transcript but does not learn it")
+        check(AppModel.mayLearnNamedVoice(unit([0, 0, 0, 1]), name: "Nový Člověk", profiles: [roman, simona], user: me),
+              "naming a new person by hand saves their voice")
+    }
+
+    static func sharingRules() {
+        check(UpdateChecker.isNewer("v0.2", than: "0.1") && UpdateChecker.isNewer("0.10", than: "0.9")
+              && !UpdateChecker.isNewer("0.2.0", than: "0.2") && !UpdateChecker.isNewer("0.1", than: "0.2"), "versions compare by numbers")
+        let api = #"{"tag_name":"v0.3","draft":false,"prerelease":false,"body":"Opravy\nDalší","html_url":"https://github.com/a/b/releases/v0.3","assets":[{"name":"Dictum-0.3.dmg","browser_download_url":"https://github.com/a/b/releases/download/v0.3/Dictum-0.3.dmg"}]}"#
+        let release = UpdateChecker.release(fromGitHub: Data(api.utf8))
+        check(release?.version == "0.3" && release?.download.lastPathComponent == "Dictum-0.3.dmg", "the newest GitHub release and its disk image")
+        check(UpdateChecker.release(fromGitHub: Data(#"{"tag_name":"v1","assets":[]}"#.utf8)) == nil, "a release without a disk image is no update")
+        var pull = OllamaConnector.PullProgress()
+        pull.add(#"{"status":"pulling manifest"}"#)
+        pull.add(#"{"status":"pulling aa","digest":"aa","total":300,"completed":150}"#)
+        pull.add(#"{"status":"pulling bb","digest":"bb","total":100,"completed":0}"#)
+        check(near(pull.fraction, 0.375, 1e-9) && !pull.finished, "model download progress over all layers")
+        pull.add(#"{"status":"success"}"#)
+        check(pull.finished, "model download finished")
+        var failed = OllamaConnector.PullProgress()
+        failed.add(#"{"error":"pull model manifest: file does not exist"}"#)
+        check(failed.error != nil, "a download error is reported")
+    }
+
+    static func calendarRules() {
+        let ics = """
+        BEGIN:VCALENDAR\r
+        BEGIN:VEVENT\r
+        UID:weekly\r
+        SUMMARY:Atlas CRM - Marketing - weekly\r
+         meeting\r
+        DTSTART;TZID=Central Europe Standard Time:20261104T143000\r
+        DTEND;TZID=Central Europe Standard Time:20261104T153000\r
+        RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=WE;UNTIL=20261231T000000Z\r
+        EXDATE;TZID=Central Europe Standard Time:20261118T143000\r
+        X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/abc\r
+        END:VEVENT\r
+        BEGIN:VEVENT\r
+        UID:weekly\r
+        RECURRENCE-ID;TZID=Central Europe Standard Time:20261125T143000\r
+        SUMMARY:Atlas CRM - Marketing - weekly meeting\r
+        DTSTART;TZID=Central Europe Standard Time:20261125T150000\r
+        DTEND;TZID=Central Europe Standard Time:20261125T160000\r
+        END:VEVENT\r
+        BEGIN:VEVENT\r
+        UID:single\r
+        SUMMARY:Black Friday\\, kontrola journey\r
+        DTSTART:20261126T161000Z\r
+        DTEND:20261126T170000Z\r
+        END:VEVENT\r
+        BEGIN:VEVENT\r
+        UID:allday\r
+        SUMMARY:Dovolená\r
+        DTSTART;VALUE=DATE:20261127\r
+        DTEND;VALUE=DATE:20261128\r
+        END:VEVENT\r
+        END:VCALENDAR\r
+        """
+        let prague = TimeZone(identifier: "Europe/Prague")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = prague
+        func at(_ day: Int, _ hour: Int, _ minute: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 11, day: day, hour: hour, minute: minute))!
+        }
+        let events = ICSCalendar.events(in: ics, from: at(1, 0, 0), to: at(30, 0, 0))
+        let weekly = events.filter { $0.title.hasPrefix("Atlas CRM") }.map(\.start)
+        check(weekly == [at(4, 14, 30), at(11, 14, 30), at(25, 15, 0)],
+              "a weekly Outlook series: folded subject, Windows time zone, an excluded and a moved occurrence")
+        check(events.first { $0.title.hasPrefix("Atlas CRM") }?.isOnline == true, "the Teams link of an Outlook event")
+        check(events.contains { $0.title == "Black Friday, kontrola journey" && $0.start == at(26, 17, 10) }, "a single event in UTC, escaped comma")
+        check(!events.contains { $0.title == "Dovolená" }, "all-day events are left out")
+        check(ICSCalendar.normalizedURL("webcal://outlook.office365.com/owa/calendar/x/calendar.ics")?.scheme == "https"
+              && ICSCalendar.normalizedURL("not a link") == nil, "webcal links are read over https")
+        check(ICSCalendar.expand(rule: "FREQ=MONTHLY;BYDAY=-1FR;COUNT=2", start: at(27, 9, 0), until: at(30, 0, 0).addingTimeInterval(86_400 * 40))
+              .map { calendar.component(.day, from: $0) } == [27, 25], "the last Friday of each month")
+
+        // Which event names a recording.
+        let call = [CalendarEvent(id: "a", title: "Kontrola journey", start: at(26, 17, 0), end: at(26, 18, 0), isOnline: true, joinURL: nil),
+                    CalendarEvent(id: "b", title: "Focus time", start: at(26, 13, 0), end: at(26, 18, 0), isOnline: false, joinURL: nil)]
+        check(MeetingTitles.calendarEvent(forRecordingAt: at(26, 17, 3), teamsTitle: "Meeting in Campaigns", in: call)?.title == "Kontrola journey",
+              "a recording at the start of a calendar meeting takes its subject")
+        check(MeetingTitles.calendarEvent(forRecordingAt: at(26, 15, 20), teamsTitle: "Bílý, Roman", in: call) == nil,
+              "a call of its own in the middle of a blocked afternoon keeps its own name")
+        check(MeetingTitles.calendarEvent(forRecordingAt: at(26, 17, 40), teamsTitle: "Kontrola journey", in: call)?.id == "a",
+              "a late join still matches the event with the same subject")
+        check(MeetingTitles.people(in: "Kampaň, Roman", known: ["Roman Bílý"]).isEmpty, "a topic with one name in it is no list of people")
+        check(MeetingTitles.isFileTitle("Meeting in Campaigns", of: URL(fileURLWithPath: "/x/schuzka-2026-11-26_17-12 Meeting in Campaigns.md"))
+              && MeetingTitles.isFileTitle("A/B: test", of: URL(fileURLWithPath: "/x/schuzka-2026-11-26_17-12-05 A-B- test.md")),
+              "the name the file started with, made safe, imported files with seconds too")
+    }
+
+    static func summaryInput() {
+        var transcript = "# Test · 1. 12. 2026 10:00\n\n"
+        transcript += "**Já** _00:01_: Ahoj, tak dneska projdeme kampaň na Black Friday.\n\n"
+        transcript += "**Já** _00:05_: Rozesílka půjde v úterý ráno.\n\n"
+        for i in 0..<6 { transcript += "**Ostatní** _00:1\(i)_: Mm-hmm, cool.\n\n" }
+        transcript += "**Ostatní** _00:20_: This is a cool camera.\n\n"
+        transcript += "**Host 1** _00:30_: Já bych tam dal ještě kontrolu, jestli už mají přístup, než to pustíme.\n\n"
+        transcript += "**Host 1** _00:40_: Jo.\n\n"
+        let lines = MeetingSummarizer.modelLines(transcript)
+        check(lines.first == "Já: Ahoj, tak dneska projdeme kampaň na Black Friday. Rozesílka půjde v úterý ráno.",
+              "one speaker's lines in a row are joined for the model")
+        check(!lines.contains { $0.hasPrefix("Ostatní") }, "crumbs of a voiceless label do not reach the model")
+        check(lines.contains { $0.hasPrefix("Host 1: Já bych tam dal") } && !lines.contains { $0.hasSuffix("Jo.") },
+              "a generic voice keeps its sentences, not its one-word replies")
+        check(OllamaConnector.summarySinglePassLimit > OllamaConnector.summaryChunkLimit, "a meeting that fits goes in one request")
+    }
+
+    static func meetingTitleRules() {
+        let known = ["Roman Bílý", "Simona Horáková", "Jan Šebek"]
+        check(MeetingTitles.people(in: "Bílý, Roman", known: known) == ["Roman Bílý"], "a 1:1 Teams name is its person")
+        check(MeetingTitles.people(in: "Bílý, Roman, Jan Šebek, Horakova, Simona", known: known).count == 3, "a group Teams name lists its people")
+        check(MeetingTitles.people(in: "Black Friday", known: known).isEmpty && MeetingTitles.people(in: "Atlas CRM - Marketing - weekly meeting", known: known).isEmpty,
+              "a topic is no list of people")
+        check(MeetingTitles.channel(of: "Meeting in Campaigns") == "Campaigns", "a channel meeting")
+        check(MeetingTitles.compose(topic: "Black Friday push", original: "Bílý, Roman", known: known) == "Black Friday push – Roman Bílý"
+              && MeetingTitles.compose(topic: "Kontrola journey", original: "Meeting in Campaigns", known: known) == "Kontrola journey (Campaigns)"
+              && MeetingTitles.compose(topic: "Šablony", original: "Bílý, Roman, Jan Šebek", known: known) == "Šablony",
+              "a topic keeps the one other person or the channel")
+        let evidence = MeetingSummarizer.Evidence(lines: [("Já", "pošlu to do SFMC, journey pro Black Friday"), ("Host 1", "a APP4 taky")],
+                                                  participants: [], notes: "", userName: "Jiří Novák")
+        check(MeetingTitles.clean("\"Black Friday Journey A Push Notifikace.\"", evidence: evidence, people: known) == "Black Friday journey a push notifikace",
+              "a model name in sentence case, names kept")
+        check(MeetingTitles.clean("ACME TARIFY A NOVÉ CRM", evidence: evidence, people: known)?.hasPrefix("ACME tarify") == true
+              || MeetingTitles.clean("ACME TARIFY A NOVÉ CRM", evidence: evidence, people: known)?.contains("Tarify") == false,
+              "shouted words are made normal")
+        check(MeetingTitles.clean("Optimalizace a aktualizace", evidence: evidence, people: known) == nil, "a vague name is refused")
+        check(MeetingTitles.clean("Roman Bílý: APP4 notifikace", evidence: evidence, people: known)?.contains("Roman") == false, "people's names are left out")
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let dir = URL(fileURLWithPath: "/tmp")
+        let typed = dir.appendingPathComponent("schuzka-2026-11-19_15-08.md")
+        let made = dir.appendingPathComponent("schuzka-2026-11-27_09-30.md")
+        let teams = dir.appendingPathComponent("schuzka-2026-11-27_15-01 Bílý, Roman.md")
+        let old = dir.appendingPathComponent("schuzka-2026-11-10_10-00.md")
+        let origins = MeetingTitles.migratedOrigins(meetings: [(typed, start + 10, "Moje jméno"), (made, start + 10, "Špatné CTA"),
+                                                               (teams, start + 10, "Bílý, Roman"), (old, start - 10, "Něco")],
+                                                    log: "2026-11-20 09:19:13.542 [přejmenování] schuzka-2026-11-19_15-08.md", logStart: start)
+        check(origins[typed]?.source == .user && origins[made]?.source == .transcript && origins[teams] == nil && origins[old] == nil,
+              "older names: typed ones stay the user's, generated ones may be replaced, Teams names and names before the log are left")
+    }
+
+    static func meetingLanguageRules() {
+        let czech = (0..<25).map { "Tak to je dobrý, pošlu ti to zítra číslo \($0)." }
+        let english = (0..<25).map { "I think we should send the campaign on Monday \($0)." }
+        check(MeetingLanguage.decide(czech) == "cs", "a meeting of Czech lines is Czech")
+        check(MeetingLanguage.decide(english) == nil, "an English meeting stays auto")
+        check(MeetingLanguage.decide(Array(czech.prefix(10))) == nil, "too few lines decide nothing")
+        check(MeetingLanguage.decide(czech + Array(english.prefix(8))) == nil, "a mixed meeting (24 % English) stays auto")
+        check(MeetingLanguage.decideLive(czech + czech, elapsed: 300) == nil && MeetingLanguage.decideLive(czech + czech, elapsed: 700) == "cs",
+              "while recording, Czech is decided after 10 minutes")
+        check(MeetingLanguage.isCzech("No tak jo, ale ne") && !MeetingLanguage.isCzech("so do it to me"), "Czech words without English ones")
+        check(MeetingLanguage.isEnglish("I love you all.") && !MeetingLanguage.isEnglish("Já jsem to poslal"), "English lines")
+        check(MeetingLanguage.hasCzechSign("Jo.") && MeetingLanguage.hasCzechSign("Dobře.") && !MeetingLanguage.hasCzechSign("Yeah."),
+              "a one-word Czech reply shows Czech")
+        check(MeetingLanguage.prefersMeetingLanguage(auto: -0.66, meeting: -0.33, meetingEmpty: false)
+              && !MeetingLanguage.prefersMeetingLanguage(auto: -0.37, meeting: -0.63, meetingEmpty: false)
+              && !MeetingLanguage.prefersMeetingLanguage(auto: -0.9, meeting: -0.2, meetingEmpty: true),
+              "the Czech decode wins unless clearly less likely or empty")
+
+        // Cleanup of a Czech meeting: junk under voiceless labels goes, real speakers keep their English.
+        var lines = (0..<24).map { "**\($0 % 2 == 0 ? "Já" : "Host 1")** _00:\(String(format: "%02d", $0))_: Tak to je dobrý, pošlu ti to zítra." }
+        lines += ["**Ostatní** _01:00_: I love you all.", "**Ostatní** _01:05_: Jo.",
+                  "**Host 1** _01:10_: Release notes, version two.",
+                  "**Ostatní** _01:20_: Click on the profile tab and select the settings option now."]
+        let cleaned = TranscriptCleanup.clean(lines.joined(separator: "\n\n")).text
+        check(!cleaned.contains("I love you all"), "a short English hallucination under Ostatní goes in a Czech meeting")
+        check(cleaned.contains("Ostatní** _01:05_: Jo."), "a short Czech reply under Ostatní stays")
+        check(cleaned.contains("Release notes"), "English of a real speaker stays")
+        check(cleaned.contains("Click on the profile tab"), "a long English line stays (can be read out)")
+        let englishMeeting = english.enumerated().map { "**Host 1** _00:\(String(format: "%02d", $0.offset))_: \($0.element)" }
+            + ["**Ostatní** _01:00_: Right, makes sense."]
+        check(TranscriptCleanup.clean(englishMeeting.joined(separator: "\n\n")).text.contains("Right, makes sense"),
+              "an English meeting keeps short English lines")
+        let junk = TranscriptCleanup.junkLabels([("Osoba 1", "Good night."), ("Osoba 1", "I'm sorry."), ("Osoba 1", "Jo."),
+                                                ("Host 2", "Jasně."), ("Host 2", "Dobře, pošlu."), ("Host 2", "Okay.")])
+        check(junk.contains("Osoba 1") && !junk.contains("Host 2") && junk.contains("Ostatní"), "junk labels by their Czech share")
+
+        // The loudspeakers on the microphone and naming older meetings.
+        let remote = [unit([1, 0, 0, 0]), unit([0, 1, 0, 0])]
+        check(Notetaker.remoteLikeness(unit([0.75, 0.66, 0, 0]), remote) >= Notetaker.bleedSimilarity, "a mic voice like a remote one is the loudspeakers")
+        check(Notetaker.remoteLikeness(unit([0.3, 0.2, 0.93, 0]), remote) < Notetaker.remoteLikeSimilarity, "a person in the room is not")
+        let simona = SpeakerProfile(name: "Simona Horáková", embedding: unit([0, 1, 0, 0]), seconds: 300)
+        let roman = SpeakerProfile(name: "Roman Bílý", embedding: unit([1, 0, 0, 0]), seconds: 600)
+        let me = VoiceProfile(embedding: unit([0, 0, 1, 0]), seconds: 600)
+        let samples = [SpeakerSample(label: "Host 2", embedding: unit([0.1, 0.95, 0, 0.2]), seconds: 780),
+                       SpeakerSample(label: "Host 1", embedding: unit([0.5, 0.4, 0.3, 0.7]), seconds: 140),
+                       SpeakerSample(label: "Osoba 2", embedding: unit([0, 1, 0, 0]), seconds: 90)]
+        let renames = SpeakerLearning.retroNames(samples: samples, present: ["Host 1", "Host 2", "Osoba 2"], profiles: [simona, roman], user: me)
+        check(renames.count == 1 && renames[0].from == "Host 2" && renames[0].into == "Simona Horáková",
+              "an older meeting's remote voice gets a saved name; unsure and microphone voices do not")
+        check(SpeakerLearning.retroNames(samples: samples, present: ["Host 1"], profiles: [simona, roman], user: me).isEmpty,
+              "labels no longer in the transcript are not renamed")
+        // One person split at 0.7455 (2026-11-26) merges; different people do not.
+        let a = unit([1, 0, 0, 0]), b: [Float] = { let c: Float = 0.7455; return [c, (1 - c * c).squareRoot(), 0, 0] }()
+        check(SpeakerUnify.sameVoicePairs([SpeakerSample(label: "Host 4", embedding: b, seconds: 52),
+                                           SpeakerSample(label: "Host 5", embedding: a, seconds: 639)], threshold: SpeakerUnify.autoThreshold).count == 1,
+              "a split voice at 0.7455 merges")
+        let c: [Float] = { let x: Float = 0.56; return [x, (1 - x * x).squareRoot(), 0, 0] }()
+        check(SpeakerUnify.sameVoicePairs([SpeakerSample(label: "Host 4", embedding: c, seconds: 52),
+                                           SpeakerSample(label: "Host 5", embedding: a, seconds: 639)], threshold: SpeakerUnify.autoThreshold).isEmpty,
+              "two different people (0.56) are not merged")
+    }
+
+    static func unit(_ v: [Float]) -> [Float] {
+        let n = v.reduce(0) { $0 + $1 * $1 }.squareRoot()
+        return v.map { $0 / n }
+    }
+
+    static func transcriptParsing() {
+        let md = """
+        # Schůzka · 10. 11. 2026 13:32
+
+        **Já** _00:12_: Ahoj, tady Jiří.
+
+        **Osoba 1** _01:20_: Čau, já jsem Anna.
+        """
+        let entries = AppModel.parse(md)
+        check(entries.count == 2, "transcript parses two lines")
+        check(entries.first?.speaker == "Já" && entries.first?.time == "00:12", "first line speaker and time")
+        check(entries.last?.speaker == "Osoba 1" && entries.last?.text == "Čau, já jsem Anna.", "named speaker line text")
+    }
+
+    static func sidecarNames() {
+        let transcript = URL(fileURLWithPath: "/tmp/schuzka-2026-11-10_09-07.md")
+        check(Notetaker.audioURL(for: transcript).lastPathComponent == "schuzka-2026-11-10_09-07.wav", "audio file name")
+        check(AppModel.summaryURL(for: transcript).lastPathComponent == "schuzka-2026-11-10_09-07.summary.txt", "summary file name")
+        check(AppModel.notesURL(for: transcript).lastPathComponent == "schuzka-2026-11-10_09-07.notes.txt", "notes file name")
+        check(SpeakerSample.sidecarURL(for: transcript).lastPathComponent == "schuzka-2026-11-10_09-07.speakers.json", "speakers file name")
+    }
+
+    static func teamsTitles() {
+        let mail = "user@example.com"
+        // Classic Teams: prefix rule.
+        check(TeamsDetector.isMeetingTitle("Meeting with Jan | Microsoft Teams"), "English meeting title detected")
+        check(TeamsDetector.isMeetingTitle("Schůzka | Microsoft Teams"), "Czech meeting title detected")
+        check(!TeamsDetector.isMeetingTitle("Chat | Kristýna Marková | Acme"), "chat window is not a meeting")
+        check(!TeamsDetector.isMeetingTitle("Callum | Microsoft Teams"), "name starting with 'call' is not a meeting")
+        check(!TeamsDetector.isMeetingTitle("Message HUB komunikace - Parking app a Fuel"), "classic Teams keeps the prefix rule only")
+        // New Teams window kinds, from real titles (2026-11-18 … 11-23).
+        check(TeamsDetector.classify("Meeting join | Marketing sync | Acme Group | \(mail)") == .join("Marketing sync"), "join window gives the meeting name")
+        check(TeamsDetector.classify("Meeting compact view | Marketing sync | Acme Group | \(mail)") == .compact("Marketing sync"), "compact view gives the meeting name")
+        check(TeamsDetector.classify("Meeting compact view | mhub") == .compact("mhub"), "compact view without account")
+        check(TeamsDetector.classify("Sharing control bar | Acme | \(mail)") == .sharingBar, "sharing bar is a call sign")
+        check(TeamsDetector.classify("Marketing sync | Acme Group | \(mail)") == .plain("Marketing sync"), "meeting window: name without org and e-mail")
+        check(TeamsDetector.classify("Kateřina Šimková | Acme | \(mail)") == .plain("Kateřina Šimková"), "popped-out chat looks the same (plain)")
+        check(TeamsDetector.classify("Message HUB komunikace - Parking app a Fuel") == .plain("Message HUB komunikace - Parking app a Fuel"), "call window without e-mail is plain")
+        check(TeamsDetector.classify("Chat | #Kampaně | Acme | \(mail)") == .mainView, "main window chat view")
+        check(TeamsDetector.classify("Calendar | Acme | \(mail)") == .mainView, "calendar is not a call")
+        check(TeamsDetector.classify("Activity | Canceled: OptiMarketing | Weekly catch-up | Acme | \(mail)") == .mainView, "activity view is not a call")
+        check(TeamsDetector.classify("Search | Microsoft Teams") == .mainView, "search window is not a call (false start 2026-11-20)")
+        check(TeamsDetector.classify("Chat | \(mail)") == .mainView, "chat with e-mail only")
+        check(TeamsDetector.classify("New Message | Acme | \(mail)") == .mainView, "compose window is not a call")
+        check(TeamsDetector.classify("Settings | Acme | \(mail)") == .mainView, "settings (mic test) is not a call")
+        check(TeamsDetector.classify("teams.microsoft.com/v2/") == .ignored, "loading window is not a call (false start 2026-11-19)")
+        check(TeamsDetector.classify("Microsoft Teams") == .ignored && TeamsDetector.classify("") == .ignored && TeamsDetector.classify("Window") == .ignored, "splash, empty and generic windows are ignored")
+        check(TeamsDetector.cleanTitle("Meeting with Jan | Microsoft Teams") == "Meeting with Jan", "app suffix is dropped")
+        check(TeamsDetector.cleanTitle("Marketing sync | Acme Group | \(mail)") == "Marketing sync", "account is dropped from the name")
+        // Call controls (labels from the compact view tree, 2026-11-23).
+        check(TeamsDetector.isCallControlLabel("Leave") && TeamsDetector.isCallControlLabel("Leave (⌘ ⇧ H)"), "Leave button is a call control")
+        check(TeamsDetector.isCallControlLabel("Meeting controls") && TeamsDetector.isCallControlLabel("Calling controls"), "call toolbar is a call control")
+        check(TeamsDetector.isCallControlLabel("Opustit") && TeamsDetector.isCallControlLabel("Zavěsit"), "Czech Leave / hang up")
+        check(!TeamsDetector.isCallControlLabel("Leave a message") && !TeamsDetector.isCallControlLabel("Audio call") && !TeamsDetector.isCallControlLabel("More call options"), "chat buttons are not call controls")
+        check(TeamsDetector.isJoinNowLabel("Join now") && !TeamsDetector.isJoinNowLabel("Join"), "pre-join button")
+    }
+
+    static func teamsTracker() {
+        typealias O = TeamsDetector.Observed
+        let mail = "a@b.cz"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
+        let join = O(title: "Meeting join | Marketing sync | Acme | \(mail)", controls: .unknown)
+        let lobby = O(title: "Meeting join | Marketing sync | Acme | \(mail)", controls: .preJoin)
+        let meeting = O(title: "Marketing sync | Acme | \(mail)", controls: .unknown)
+        let meetingLeave = O(title: "Marketing sync | Acme | \(mail)", controls: .inCall)
+        let compact = O(title: "Meeting compact view | Marketing sync | Acme | \(mail)", controls: .unknown)
+        let chat = O(title: "Kateřina Šimková | Acme | \(mail)", controls: .chat)
+        let main = O(title: "Chat | Kristýna Marková | Acme | \(mail)", controls: .unknown)
+        let stale = O(title: "Kampaně - regular status meeting | Acme | \(mail)", controls: .unknown)
+
+        // 2026-11-23: join seen for one check, then the meeting window with the mic on.
+        var t = TeamsDetector.Tracker()
+        check(t.update([join, main, chat], micActive: true, now: at(0)) == nil, "join window alone does not start")
+        check(t.update([meeting, main, chat], micActive: true, now: at(5)) == nil, "meeting window + mic: first check waits")
+        check(t.update([meeting, main, chat], micActive: true, now: at(10)) == "Marketing sync", "meeting window + mic: second check starts, named after the meeting")
+        check(t.callTitles == [meeting.title], "only the meeting window is the call window")
+        check(t.update([meeting, main, chat], micActive: true, now: at(600)) == "Marketing sync", "call holds while the meeting window and mic stay")
+        check(t.update([main, chat], micActive: false, now: at(900)) == "Marketing sync", "one check without a sign does not end the call")
+        check(t.update([main, chat], micActive: false, now: at(905)) == nil, "meeting window closed + mic off for two checks ends the call")
+
+        // Leave button: at once, also without a join seen (Dictum started during the call).
+        t = TeamsDetector.Tracker()
+        check(t.update([meetingLeave, chat], micActive: false, now: at(0)) == "Marketing sync", "Leave button starts at once")
+        // Compact view: at once.
+        t = TeamsDetector.Tracker()
+        check(t.update([compact, meeting], micActive: nil, now: at(0)) == "Marketing sync", "compact view starts at once with the meeting name")
+
+        // Pre-join screen with the mic preview on: no call.
+        t = TeamsDetector.Tracker()
+        check(t.update([lobby], micActive: true, now: at(0)) == nil && t.update([lobby], micActive: true, now: at(5)) == nil, "pre-join screen is not a call")
+
+        // Mic test / voice message: mic on, chats only, nothing remembered.
+        t = TeamsDetector.Tracker()
+        _ = t.update([main, chat], micActive: true, now: at(0))
+        check(t.update([main, chat], micActive: true, now: at(5)) == nil, "mic on without a call window is not a call")
+
+        // Leftover window with the meeting name (Teams keeps it for days) and the mic off: no call.
+        t = TeamsDetector.Tracker()
+        _ = t.update([stale, main], micActive: false, now: at(0))
+        check(t.update([stale, main], micActive: false, now: at(5)) == nil, "leftover meeting window without mic is not a call")
+        // Popped-out chats with the mic on but without Leave: no call.
+        t = TeamsDetector.Tracker()
+        _ = t.update([chat, stale], micActive: true, now: at(0))
+        check(t.update([chat, stale], micActive: true, now: at(5)) == nil, "popped-out chats with mic on are not a call")
+
+        // Rejoin the same meeting while a leftover window with that name exists (2026-11-18 10:51).
+        t = TeamsDetector.Tracker()
+        let staleJoin = O(title: "Meeting join | Kampaně - regular status meeting | Acme | \(mail)", controls: .unknown)
+        _ = t.update([staleJoin, stale], micActive: nil, now: at(0))
+        _ = t.update([stale, stale], micActive: nil, now: at(5))
+        check(t.update([stale, stale], micActive: nil, now: at(10)) == "Kampaně - regular status meeting", "without CoreAudio: a new window beyond the leftover counts")
+        _ = t.update([stale], micActive: nil, now: at(900))
+        check(t.update([stale], micActive: nil, now: at(905)) == nil, "back to the leftover only: call over")
+
+        // After the call ends the name is forgotten: the leftover window does not restart it.
+        t = TeamsDetector.Tracker()
+        _ = t.update([join], micActive: true, now: at(0))
+        _ = t.update([meeting], micActive: true, now: at(5))
+        _ = t.update([meeting], micActive: true, now: at(10))
+        _ = t.update([meeting], micActive: false, now: at(20))
+        check(t.update([meeting], micActive: false, now: at(25)) == nil, "mic off with only the meeting window left ends the call")
+        _ = t.update([meeting], micActive: true, now: at(30))
+        check(t.update([meeting], micActive: true, now: at(40)) == nil, "leftover window + later mic (other app use) does not restart")
+
+        // Pre-join with the mic preview while a leftover window with the same name is open (recurring meeting): no call.
+        t = TeamsDetector.Tracker()
+        let staleLobby = O(title: "Meeting join | Kampaně - regular status meeting | Acme | \(mail)", controls: .preJoin)
+        _ = t.update([staleLobby, stale], micActive: true, now: at(0))
+        check(t.update([staleLobby, stale], micActive: true, now: at(5)) == nil && t.update([staleLobby, stale], micActive: true, now: at(10)) == nil,
+              "pre-join screen + mic preview + leftover window with the meeting name is not a call")
+
+        // Microphone off (or released while muted): the join window turning into the meeting window still starts the call.
+        t = TeamsDetector.Tracker()
+        _ = t.update([join, main], micActive: false, now: at(0))
+        _ = t.update([meeting, main], micActive: false, now: at(5))
+        check(t.update([meeting, main], micActive: false, now: at(10)) == "Marketing sync", "fresh join + new meeting window starts without the mic")
+        _ = t.update([meeting, main], micActive: false, now: at(15))
+        check(t.update([meeting, main], micActive: false, now: at(20)) == nil, "without mic or call controls the call is not held")
+        // … but not long after the join window, and not on the leftover count alone.
+        t = TeamsDetector.Tracker()
+        _ = t.update([join, main], micActive: false, now: at(0))
+        _ = t.update([meeting, main], micActive: false, now: at(200))
+        check(t.update([meeting, main], micActive: false, now: at(205)) == nil, "a meeting window long after the join window needs the mic")
+        t = TeamsDetector.Tracker()
+        _ = t.update([staleJoin, stale], micActive: false, now: at(0))
+        _ = t.update([stale], micActive: false, now: at(5))
+        check(t.update([stale], micActive: false, now: at(10)) == nil, "cancelled pre-join next to a leftover window is not a call")
+        // A meeting chat popped out under the meeting's name (no Leave, read as a chat) blocks the weak sign without mic.
+        t = TeamsDetector.Tracker()
+        let meetingChat = O(title: "Marketing sync | Acme | \(mail)", controls: .chat)
+        _ = t.update([join, main], micActive: false, now: at(0))
+        _ = t.update([meetingChat, main], micActive: false, now: at(5))
+        check(t.update([meetingChat, main], micActive: false, now: at(10)) == nil, "the meeting chat window alone is not the call")
+
+        // The meeting window read before Teams draws its buttons (no Leave, no chat): still the call with the mic on.
+        t = TeamsDetector.Tracker()
+        let bare = O(title: "Marketing sync | Acme | \(mail)", controls: .none)
+        _ = t.update([join, main], micActive: true, now: at(0))
+        _ = t.update([bare, main], micActive: true, now: at(5))
+        check(t.update([bare, main], micActive: true, now: at(10)) == "Marketing sync", "a meeting window without buttons yet is no veto")
+
+        // 2026-11-20: the join window was never seen; the meeting window appeared with Teams on the microphone.
+        t = TeamsDetector.Tracker()
+        let mhub = O(title: "mhub – revize ptp komunikací | Acme | \(mail)", controls: .none)
+        _ = t.update([main, chat, stale], micActive: false, now: at(0))
+        _ = t.update([mhub, main, chat, stale], micActive: true, now: at(5))
+        check(t.update([mhub, main, chat, stale], micActive: true, now: at(10)) == "mhub – revize ptp komunikací", "a new window with the mic on starts without a join window")
+        // … but a chat popped out while Teams uses the microphone does not.
+        t = TeamsDetector.Tracker()
+        let newChat = O(title: "David Kovář | Acme | \(mail)", controls: .chat)
+        _ = t.update([main, stale], micActive: true, now: at(0))
+        _ = t.update([newChat, main, stale], micActive: true, now: at(5))
+        check(t.update([newChat, main, stale], micActive: true, now: at(10)) == nil, "a chat popped out with the mic on is not a call")
+        // … nor an old meeting window with an empty tree that reappears when Teams wakes up.
+        t = TeamsDetector.Tracker()
+        _ = t.update([main], micActive: true, now: at(0))
+        _ = t.update([stale, main], micActive: true, now: at(5))
+        check(t.update([stale, main], micActive: true, now: at(10)) == nil, "a reappearing window without a readable tree does not arm")
+        // … and no window is new at the first check after a start of Dictum.
+        t = TeamsDetector.Tracker()
+        _ = t.update([stale, main], micActive: true, now: at(0))
+        check(t.update([stale, main], micActive: true, now: at(5)) == nil, "windows open before the first check are not new")
+
+        // Sharing bar keeps the current name.
+        t = TeamsDetector.Tracker()
+        _ = t.update([compact], micActive: nil, now: at(0))
+        check(t.update([O(title: "Sharing control bar | Acme | \(mail)", controls: .unknown)], micActive: nil, now: at(5)) == "Marketing sync", "sharing bar keeps the call")
+
+        // Which windows are walked.
+        t = TeamsDetector.Tracker()
+        check(!t.shouldScan(.plain("Kateřina Šimková"), micActive: false), "chats are not walked while the mic is off")
+        check(t.shouldScan(.plain("Kateřina Šimková"), micActive: true), "with the mic on, plain windows are walked to find the call")
+        check(t.shouldScan(.join("X"), micActive: false) && !t.shouldScan(.mainView, micActive: true), "join is walked, main window never")
+    }
+
+    static func gaugeArc() {
+        let full = GaugeArc(fraction: 1).path(in: CGRect(x: 0, y: 0, width: 200, height: 100)).boundingRect
+        check(abs(full.minX) < 0.5 && abs(full.maxX - 200) < 0.5 && abs(full.minY) < 0.5 && abs(full.maxY - 100) < 0.5,
+              "full gauge spans the top half of its box")
+        let half = GaugeArc(fraction: 0.5).path(in: CGRect(x: 0, y: 0, width: 200, height: 100)).boundingRect
+        check(abs(half.minX) < 0.5 && abs(half.maxX - 100) < 0.5, "half gauge covers the left half only")
+    }
+
+    static func meetTitles() {
+        func isMeetTab(_ title: String) -> Bool { title.range(of: MeetingDetector.meetTitle, options: .regularExpression) != nil }
+        check(isMeetTab("Meet – abc-defg-hij"), "Google Meet call tab detected")
+        check(isMeetTab("Meet - abc-defg-hij"), "Google Meet call tab with hyphen detected")
+        check(!isMeetTab("Google Meet"), "Google Meet home page is not a call")
+        check(!isMeetTab("Meet – "), "empty Meet title is not a call")
+    }
+
+    static func ruleSummary() {
+        let md = """
+        # Schůzka · test
+
+        **Osoba 1** _00:10_: Rozhodli jsme, že pošlu podklady zítra.
+
+        **Já** _00:40_: Dobře, domluvíme se na termínu příště.
+
+        **Osoba 1** _01:20_: Počasí je hezké.
+
+        **Já** _01:30_: Musím poslat zápis do pátku.
+
+        **Osoba 1** _01:40_: Musíme to zkontrolovat hned.
+        """
+        let out = RuleSummarizer.make(transcript: md, notes: "Nezapomenout na Jana")
+        check(out.contains("## Shrnutí") && out.contains("## Rozhodnutí") && out.contains("## Úkoly"), "rule summary has overview, decisions and tasks")
+        check(out.contains("- **Já** – Musím poslat zápis do pátku. (termín: do pátku)"), "rule summary gives a task to the speaker who promises it, with a deadline")
+        check(out.contains("- **Neurčeno** – Musíme to zkontrolovat hned."), "rule summary leaves the owner open when only the group is named")
+        check(out.contains("**Osoba 1** (3 replik)") && out.contains("**Já** (2 replik)"), "rule summary counts speakers")
+        let named = RuleSummarizer.make(transcript: md, notes: "", participants: ["Kristýna Marková"])
+        check(named.contains("Účastníci z Teams: **Kristýna Marková**"), "rule summary lists the Teams participants")
+        check(out.contains("**Osoba 1** 00:10: Rozhodli jsme"), "rule summary picks a decision line")
+        check(out.contains("Nezapomenout na Jana"), "rule summary keeps user notes")
+    }
+
+    static func meetingNames() {
+        let multi = AppModel.headingParts("# Microsoft · Google · Právě · 16. 11. 2026 15:36")
+        check(multi?.name == "Microsoft · Google · Právě" && multi?.date == "16. 11. 2026 15:36",
+              "a name may contain the separator; the date is after the last one")
+        check(AppModel.headingParts("# Schůzka 8. 11. 2026 19:52")?.date == nil, "a heading without a date is all name")
+        let start = Date(timeIntervalSince1970: 1_763_000_000)
+        let renamed = AppModel.renamedTranscript("# Microsoft · Google · 16. 11. 2026 15:36\n\n**Já** _00:01_: a\n",
+                                                 to: "Plán kampaně", start: start)
+        check(renamed.hasPrefix("# Plán kampaně · 16. 11. 2026 15:36\n\n**Já**"), "rename keeps the date and the lines")
+        let noDate = AppModel.renamedTranscript("# Schůzka 8. 11. 2026 19:52\n\n**Já** _00:01_: a\n", to: "Test", start: start)
+        check(noDate.hasPrefix("# Test · ") && noDate.contains("**Já** _00:01_: a"), "a heading without a date can be renamed")
+        let noHeading = AppModel.renamedTranscript("**Já** _00:01_: a\n", to: "Test", start: start)
+        check(noHeading.hasPrefix("# Test · ") && noHeading.contains("**Já** _00:01_: a"), "a file without a heading gets one")
+        check(MeetingSummarizer.cleanTitle("„Test názvu.“\nDruhý řádek") == "Test názvu", "name cleanup keeps first line, drops quotes")
+        check(MeetingSummarizer.cleanTitle("   ") == nil, "empty name is rejected")
+        let md = "**Osoba 1** _00:10_: Dneska budeme řešit eshop a newsletter, eshop je priorita.\n**Já** _00:20_: Souhlasím, newsletter pošlu zítra."
+        let name = RuleSummarizer.title(transcript: md) ?? ""
+        check(name.contains(" · ") && name.contains("Eshop"), "rule-based name uses frequent topic words")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).md")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try? "# Eshop · 10. 11. 2026 13:32\n\n**Já** _00:10_: text\n".write(to: file, atomically: true, encoding: .utf8)
+        check(AppModel.headingTitle(of: file) == "Eshop", "heading name is read back")
+        try? "# Schůzka · 10. 11. 2026 13:32\n\n**Já** _00:10_: text\n".write(to: file, atomically: true, encoding: .utf8)
+        check(AppModel.headingTitle(of: file) == nil, "default heading means no custom name")
+    }
+
+    static func bundledFonts() {
+        let families = NSFontManager.shared.availableFontFamilies
+        check(families.contains("Geist"), "Geist font is registered")
+        check(families.contains("Inter"), "Inter font is registered")
+        let bold = NSFontManager.shared.font(withFamily: "Geist", traits: .boldFontMask, weight: 9, size: 20)
+        check(bold != nil, "Geist has a bold face")
+    }
+
+    /// A tone standing in for speech, and silence.
+    private static func tone(_ seconds: Double) -> [Float] {
+        (0..<Int(seconds * 16_000)).map { 0.3 * sin(Float($0) * 0.2) }
+    }
+
+    private static func silence(_ seconds: Double) -> [Float] {
+        [Float](repeating: 0, count: Int(seconds * 16_000))
+    }
+
+    static func audioCuts() {
+        // Live chunk: speech, a half-second pause, speech. The cut must fall into the pause.
+        let buffer = tone(4) + silence(0.5) + tone(2)
+        let cut = Notetaker.liveCut(buffer)
+        check(cut > 4 * 16_000 && cut < Int(4.5 * 16_000), "live chunk ends inside the pause")
+        check(Notetaker.liveCut(tone(5)) == 0, "unbroken speech under 12 s waits for a pause")
+        check(Notetaker.liveCut(tone(2)) == 0, "under 3 s of audio is not cut yet")
+        let forced = Notetaker.liveCut(tone(13))
+        check(forced > 9 * 16_000 && forced <= 13 * 16_000, "13 s of unbroken speech is cut near the end")
+        // A 100 ms dip (a consonant closure inside a word) is not a pause.
+        check(Notetaker.liveCut(tone(4) + silence(0.1) + tone(2)) == 0, "a 100 ms dip is not taken for a pause")
+
+        check(Notetaker.leadingSilence(silence(2) + tone(1)) == 2 * 16_000, "leading silence is measured")
+        check(Notetaker.leadingSilence(tone(1)) == 0, "speech from the start has no leading silence")
+
+        let long = tone(13) + silence(0.4) + tone(10)
+        let point = Notetaker.cutPoint(long, from: 0, window: 15 * 16_000)
+        check(point > 13 * 16_000 && point < Int(13.4 * 16_000), "refine window is cut in the pause before its end")
+        check(Notetaker.cutPoint(tone(5), from: 0, window: 15 * 16_000) == 5 * 16_000, "short audio is one window")
+    }
+
+    static func refineUnits() {
+        typealias Turn = SpeakerDiarizer.Turn
+        let audio = tone(30)
+        // Two turns of one cluster with a real pause stay apart; a 0.1 s gap is joined.
+        let apart = Notetaker.units(audio, turns: [Turn(speaker: "A", start: 0, end: 5), Turn(speaker: "A", start: 5.8, end: 10)], minRMS: 0.005)
+            .filter { $0.cluster == "A" }
+        check(apart.count == 2, "turns of one cluster stay apart across a pause")
+        let joined = Notetaker.units(audio, turns: [Turn(speaker: "A", start: 0, end: 5), Turn(speaker: "A", start: 5.1, end: 10)], minRMS: 0.005)
+            .filter { $0.cluster == "A" }
+        check(joined.count == 1, "turns that run on are joined")
+
+        // Different speakers never share a unit, and units do not overlap.
+        let mixed = Notetaker.units(audio, turns: [Turn(speaker: "A", start: 0, end: 5), Turn(speaker: "B", start: 5.1, end: 9)], minRMS: 0.005)
+        let ordered = zip(mixed, mixed.dropFirst()).allSatisfy { $0.end <= $1.start }
+        check(mixed.contains { $0.cluster == "A" } && mixed.contains { $0.cluster == "B" } && ordered, "speakers get separate, non-overlapping units")
+
+        // Audible audio outside the turns is kept as a unit without a cluster; silence is not.
+        let covered = Notetaker.units(audio, turns: [Turn(speaker: "A", start: 0, end: 5)], minRMS: 0.005)
+        check(covered.contains { $0.cluster == nil && $0.start >= 5 * 16_000 }, "speech the clustering missed is still transcribed")
+        let quiet = Notetaker.units(tone(5) + silence(10), turns: [Turn(speaker: "A", start: 0, end: 5)], minRMS: 0.005)
+        check(!quiet.contains { $0.cluster == nil }, "silence outside the turns is skipped")
+
+        // No turns at all: the whole source, in pieces of at most 15 s.
+        let whole = Notetaker.units(audio, turns: [], minRMS: 0.005)
+        check(whole.first?.start == 0 && whole.last?.end == audio.count && whole.allSatisfy { $0.end - $0.start <= 15 * 16_000 },
+              "without clustering the whole audio is covered in windows of at most 15 s")
+        let long = Notetaker.units(audio, turns: [Turn(speaker: "A", start: 0, end: 30)], minRMS: 0.005)
+        check(long.count >= 2 && long.allSatisfy { $0.end - $0.start <= 15 * 16_000 }, "a long turn is split")
+    }
+
+    static func transcriptEditing() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).md")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let original = "# Schůzka · 10. 11. 2026 13:32\n\n**Já** _00:10_: první\n\n**Osoba 1** _00:20_: druhá\n\n**Já** _100:05_: třetí\n\n"
+        try? original.write(to: file, atomically: true, encoding: .utf8)
+        var entries = AppModel.parse(original)
+        check(entries.count == 3 && entries[2].time == "100:05" && entries[2].index == 2, "lines after 99 minutes are parsed and numbered")
+
+        check(AppModel.rewriteLine(of: entries[1], in: file, with: "**Osoba 1** _00:20_: opravená"), "a line is rewritten")
+        entries = AppModel.parse((try? String(contentsOf: file, encoding: .utf8)) ?? "")
+        check(entries.map(\.text) == ["první", "opravená", "třetí"], "only the edited line changed")
+
+        let stale = AppModel.TranscriptEntry(speaker: "Osoba 1", time: "00:20", text: "druhá", index: 1)
+        check(!AppModel.rewriteLine(of: stale, in: file, with: "**X** _00:20_: přepsáno"), "a stale view cannot overwrite a changed line")
+
+        check(AppModel.rewriteLine(of: entries[0], in: file, with: nil), "a line is deleted")
+        let after = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        check(AppModel.parse(after).map(\.text) == ["opravená", "třetí"] && after.hasPrefix("# Schůzka"), "deleting keeps the heading and the other lines")
+
+        let named = URL(fileURLWithPath: "/tmp/schuzka-2026-11-10_13-32 Eshop.md")
+        let parts = AppModel.startDate(of: named).map { Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: $0) }
+        check(parts?.year == 2026 && parts?.month == 11 && parts?.day == 10 && parts?.hour == 13 && parts?.minute == 32, "meeting start is read from the file name")
+        check(AppModel.startDate(of: URL(fileURLWithPath: "/tmp/poznamky.md")) == nil, "other file names give no start date")
+    }
+
+    static func learningRules() {
+        let words = LearnedVocabulary.specialWords(in: "Dneska s Honzou řešíme SFMC a nový iPhone. Prostě Q4 bude těžký, nevím.")
+        check(words == ["Honzou", "SFMC", "iPhone", "Q4"], "only names and jargon are learned, not ordinary or sentence-initial words")
+
+        check(Corrections.replaceWholeWord("skruszka", with: "zkouška", in: "Zítra je Skruszka, ne skruszkadlo.") == "Zítra je zkouška, ne skruszkadlo.",
+              "corrections replace whole words only")
+        let pairs = Corrections.learn(original: "pošli to Honzovy do pátku", edited: "pošli to Honzovi do pátku")
+        check(pairs.count == 1 && pairs[0].from == "Honzovy" && pairs[0].to == "Honzovi", "an edit teaches the changed word")
+        check(Corrections.learn(original: "jedna dva", edited: "úplně jiná věta tady").isEmpty, "a reworded sentence teaches nothing")
+
+        check(Notetaker.isHallucination("Titulky vytvořil JohnyX"), "subtitle credits invented on silence are dropped")
+        check(!Notetaker.isHallucination("Titulky k videu doplníme zítra"), "real sentences about subtitles are kept")
+        check(Transcriber.stripSpecialTokens("<|0.00|> Ahoj<|1.20|>") == "Ahoj", "Whisper control tokens are removed")
+
+        typealias Segment = Transcriber.Segment
+        let sure = [Segment(start: 0, end: 1, text: "dobrý den", avgLogprob: -0.1, tokenCount: 4)]
+        let unsure = [Segment(start: 0, end: 1, text: "dobrý den", avgLogprob: -0.9, tokenCount: 4)]
+        check(Transcriber.confidence(sure) > Transcriber.confidence(unsure) && Transcriber.confidence([]) < Transcriber.confidence(unsure),
+              "confidence ranks sure above unsure above empty")
+    }
+
+    static func teamsParticipants() {
+        check(TeamsParticipants.personName(from: "Kristýna Marková") == "Kristýna Marková", "a two-word name is a participant")
+        check(TeamsParticipants.personName(from: "Jiří Novák, video is on") == "Jiří Novák", "the status after a comma is dropped")
+        check(TeamsParticipants.personName(from: "Tomáš Jelínek (You)") == "Tomáš Jelínek", "the marker after a bracket is dropped")
+        check(TeamsParticipants.personName(from: "Chat") == nil, "a single interface word is not a name")
+        check(TeamsParticipants.personName(from: "Raise hand") == nil, "interface actions are not names")
+        check(TeamsParticipants.personName(from: "New Message") == nil, "interface labels are not names")
+        check(TeamsParticipants.personName(from: "Profile Card") == nil, "the Teams person card is not a name")
+        check(SpeakerNaming.isGeneric("Profile Card") && !SpeakerNaming.isGeneric("Jan Šebek"), "an interface label left as speaker counts as unnamed")
+        let renamedSummary = AppModel.renamedSpeaker(in: "- **Osoba 3** – poslat\n- **Osoba 33 & Osoba 3** – data\nOsoba 3 navrhl…",
+                                                     label: "Osoba 3", name: "Petra Malá")
+        check(renamedSummary == "- **Petra Malá** – poslat\n- **Osoba 33 & Petra Malá** – data\nPetra Malá navrhl…",
+              "naming a speaker renames it in the summary, not a longer label that starts the same")
+        check(!AppModel.mentions("Osoba 3", in: "- **Osoba 33** – data") && AppModel.mentions("Osoba 33", in: "- **Osoba 33** – data"),
+              "a summary mentions a speaker only by the whole label")
+        check(TeamsParticipants.personName(from: "Parking app a Fuel") == nil, "a title of five words is not a name")
+        check(TeamsParticipants.personName(from: "Message HUB komunikace - Parking app a Fuel") == nil, "a meeting title is not a name")
+        check(TeamsParticipants.personName(from: "Jan ze skladu 3") == nil, "a label with a digit is not a name")
+        check(TeamsParticipants.personName(from: "Dr. Eva Procházková") == "Dr. Eva Procházková", "a title with a full stop is a name")
+        check(TeamsParticipants.isSamePerson("Jiri Novak", "Jiří Novák"), "the owner is recognised without diacritics and case")
+        check(!TeamsParticipants.isSamePerson("Kristýna Marková", "Jiří Novák"), "other people are not the owner")
+        check(!TeamsParticipants.isSamePerson("Jan Test", nil), "no owner name means nobody is excluded")
+        check(Notetaker.largestUnknown(["a": 5, "b": 9, "c": 20], among: ["a", "b", "c"], known: ["c": "Petr"]) == "b",
+              "the sole remote voice is the largest unknown cluster")
+        check(Notetaker.largestUnknown(["a": 5], among: ["a"], known: ["a": "Petr"]) == nil,
+              "no unknown cluster means no sole remote voice")
+    }
+
+    static func echoAndColors() {
+        let remote = "Chorvati maji jistotu v tom, ze to odklikali spravne, pozdeji se na to podivame"
+        let items: [(isMe: Bool, time: TimeInterval, text: String)] = [
+            (isMe: false, time: 100, text: remote),
+            (isMe: true, time: 102, text: "Chorvati maji jistotu v tom, ze to odklikali"),
+            (isMe: true, time: 300, text: "Ja jsem rekl neco uplne jineho a vlastniho"),
+            (isMe: true, time: 101, text: "ok"),
+        ]
+        let keep = Notetaker.echoFlags(items)
+        check(keep == [true, false, true, true], "a mic line that repeats the other side at the same time is dropped")
+        check(Notetaker.echoFlags([(isMe: true, time: 5, text: "Ahoj, jak se mas dneska")]) == [true], "a mic line alone is kept")
+        check(TranscriptBubble.color(for: "Kristýna Marková") == TranscriptBubble.color(for: "Kristýna Marková"), "a speaker keeps the same colour")
+    }
+
+    static func speakerUnify() {
+        func voice(_ seed: Float) -> [Float] { (0..<64).map { sin(Float($0) * seed) } }
+        let petr = voice(0.3), jana = voice(1.7)
+        check(cosine(petr, petr) > 0.99 && cosine(petr, jana) < 0.5, "test voices differ")
+
+        let swapped = SpeakerUnify.relabel("**A** _00:01_: x\n**B** _00:02_: y", ["A": "B", "B": "C"])
+        check(swapped == "**B** _00:01_: x\n**C** _00:02_: y", "relabel does not chain renames")
+
+        // Part 1: Host 1 = Petr. Part 2: Host 1 = Jana, Host 2 = Petr.
+        let part1 = (markdown: "# A\n\n**Host 1** _00:01_: ahoj\n**Já** _00:02_: čau",
+                     samples: [SpeakerSample(label: "Host 1", embedding: petr, seconds: 30)])
+        let part2 = (markdown: "# B\n\n**Host 1** _00:01_: dobrý den\n**Host 2** _00:05_: zase já",
+                     samples: [SpeakerSample(label: "Host 1", embedding: jana, seconds: 20),
+                               SpeakerSample(label: "Host 2", embedding: petr, seconds: 10)])
+        let unified = SpeakerUnify.unify(parts: [part1, part2])
+        check(unified.parts[1].contains("**Host 1** _00:05_: zase já"), "same voice in a later part keeps its earlier label")
+        check(!unified.parts[1].contains("**Host 1** _00:01_: dobrý den"), "a different voice does not reuse a taken label")
+        check(Set(unified.samples.map(\.label)).count == unified.samples.count, "one sample per merged label")
+
+        let pairs = SpeakerUnify.sameVoicePairs([
+            SpeakerSample(label: "Osoba 1", embedding: petr, seconds: 40),
+            SpeakerSample(label: "Host 1", embedding: petr, seconds: 10),
+            SpeakerSample(label: "Osoba 2", embedding: jana, seconds: 30),
+            SpeakerSample(label: "Já", embedding: jana, seconds: 30)
+        ], threshold: SpeakerUnify.autoThreshold)
+        check(pairs.isEmpty, "a mic voice and a call voice are never merged; never into Já")
+        let same = SpeakerUnify.sameVoicePairs([SpeakerSample(label: "Host 1", embedding: petr, seconds: 10),
+                                                SpeakerSample(label: "Host 2", embedding: petr, seconds: 40)], threshold: SpeakerUnify.autoThreshold)
+        check(same.count == 1 && same[0].from == "Host 1" && same[0].into == "Host 2", "shorter generic voice merges into the longer one")
+        let named = SpeakerUnify.sameVoicePairs([SpeakerSample(label: "Osoba 3", embedding: petr, seconds: 13),
+                                                 SpeakerSample(label: "Jan Šebek", embedding: petr, seconds: 43)], threshold: SpeakerUnify.autoThreshold)
+        check(named.first?.into == "Jan Šebek", "a generic voice joins a named person on either channel")
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).md")
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: SpeakerSample.sidecarURL(for: file))
+        }
+        try? "# T\n\n**Host 2** _00:01_: a\n\n**Host 1** _00:02_: b\n".write(to: file, atomically: true, encoding: .utf8)
+        if let data = try? JSONEncoder().encode([SpeakerSample(label: "Host 2", embedding: petr, seconds: 40),
+                                                 SpeakerSample(label: "Host 1", embedding: petr, seconds: 10)]) {
+            try? data.write(to: SpeakerSample.sidecarURL(for: file))
+        }
+        let merged = SpeakerUnify.mergeSameVoices(transcript: file)
+        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        check(merged.count == 1 && !text.contains("**Host 1**") && text.contains("**Host 2** _00:02_: b"),
+              "same voices are merged in the transcript file")
+
+        // A sample whose lines were renamed (Teams name) must not block other merges.
+        try? "# T\n\n**Petr Novák** _00:01_: a\n\n**Host 3** _00:02_: b\n\n**Host 5** _00:03_: c\n\n**Host 4** _00:04_: d\n"
+            .write(to: file, atomically: true, encoding: .utf8)
+        let other = voice(2.9)
+        if let data = try? JSONEncoder().encode([SpeakerSample(label: "Host 1", embedding: petr, seconds: 10),
+                                                 SpeakerSample(label: "Host 3", embedding: petr, seconds: 40),
+                                                 SpeakerSample(label: "Host 5", embedding: other, seconds: 5),
+                                                 SpeakerSample(label: "Host 4", embedding: other, seconds: 30)]) {
+            try? data.write(to: SpeakerSample.sidecarURL(for: file))
+        }
+        let later = SpeakerUnify.mergeSameVoices(transcript: file)
+        check(later.contains { $0.from == "Host 5" && $0.into == "Host 4" }, "a stale sample does not block other merges")
+    }
+
+    static func writingFeatures() {
+        let snippets = [Snippet(cue: "můj podpis", text: "S pozdravem\nJiří")]
+        check(Snippets.apply("Můj podpis.", snippets: snippets) == "S pozdravem\nJiří", "a spoken cue becomes the snippet")
+        check(Snippets.apply("Pošli to, můj podpis", snippets: snippets) == "Pošli to, S pozdravem\nJiří", "a cue inside a sentence is replaced")
+        check(Snippets.apply("Bez snippetu", snippets: snippets) == "Bez snippetu", "other text is unchanged")
+
+        check(WritingStyle.apply("ahoj jak se máš", style: .formal) == "Ahoj jak se máš.", "formal: capital and full stop")
+        check(WritingStyle.apply("Ahoj jak se máš.", style: .casual) == "Ahoj jak se máš", "casual: no full stop")
+        check(WritingStyle.apply("Ahoj jak se máš.", style: .veryCasual) == "ahoj jak se máš", "very casual: small letter")
+        check(WritingStyle.apply("NASA letí.", style: .veryCasual) == "NASA letí", "very casual keeps acronyms")
+        check(WritingStyle.apply("Co dál?", style: .formal) == "Co dál?", "formal keeps a question mark")
+        check(WritingStyle.apply("Ahoj Petře,", style: .formal) == "Ahoj Petře.", "formal: a trailing comma becomes a full stop")
+        check(WritingStyle.apply("Řekl „ano.“", style: .formal) == "Řekl „ano.“", "formal: no second stop after a quote")
+        check(WritingStyle.apply("jablka, hrušky atd.", style: .casual) == "Jablka, hrušky atd.", "casual keeps the dot of atd.")
+        check(WritingStyle.apply("Pošli to firmě XY s.r.o.", style: .veryCasual) == "pošli to firmě XY s.r.o.", "very casual keeps s.r.o.")
+
+        // Learning skips noise and counts a word once per text.
+        let noiseCounts: [String: Int] = {
+            var counts: [String: Int] = [:]
+            LearnedVocabulary.add("ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO", to: &counts)
+            LearnedVocabulary.add("Volal Honza, Honza a zase Honza, pak OK a SFMC.", to: &counts)
+            return counts
+        }()
+        check(noiseCounts["ČNKO"] == nil, "learning skips recognizer noise")
+        check(noiseCounts["Honza"] == 1 && noiseCounts["SFMC"] == 1 && noiseCounts["OK"] == nil,
+              "learning counts a name once per text, keeps acronyms, drops interjections")
+
+        // Transcript cleanup: noise line and echo of a remote line on the mic channel go, the rest stays.
+        let dirty = """
+        # T
+
+        **Host 1** _00:10_: Dobře, tak to pošleme klientovi do pátku.
+
+        **Já** _00:11_: dobře tak to pošleme klientovi do pátku
+
+        **Host 1** _00:20_: ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO
+
+        **Já** _00:30_: Souhlasím, připravím podklady.
+        """
+        let cleaned = TranscriptCleanup.clean(dirty)
+        check(cleaned.noise == 1 && cleaned.echo == 1, "cleanup finds one noise and one echo line (\(cleaned.noise)/\(cleaned.echo))")
+        check(cleaned.text.contains("připravím podklady") && cleaned.text.contains("klientovi do pátku.")
+              && !cleaned.text.contains("ČNKO") && !cleaned.text.contains("\n\n\n"), "cleanup keeps real lines and tidy spacing")
+
+        check(ActiveContext.label(app: "Google Chrome", windowTitle: "Doručená pošta - Gmail") == "Google Chrome · Gmail",
+              "browser site from the window title")
+        check(ActiveContext.label(app: "Microsoft Teams", windowTitle: "Gmail") == "Microsoft Teams", "apps other than browsers keep their name")
+        check(InsightsView.AppKind.of("Google Chrome · Gmail") == .email, "Gmail in a browser counts as e-mail")
+        check(InsightsView.AppKind.of("Google Chrome · ChatGPT") == .ai, "ChatGPT in a browser counts as AI")
+        check(InsightsView.AppKind.of("Google Chrome") == .browser, "a browser without a known site counts as web")
+        check(InsightsView.AppKind.of("Dictum") == .other, "an unknown app counts as other apps")
+        check(InsightsView.appList(["Google Chrome", "Dictum", "Finder", "Xcode"]) == "Google Chrome, Dictum +2",
+              "a row names its two biggest apps")
+        check(WritingStyle.Group.of(app: "Slack") == .work && WritingStyle.Group.of(app: "WhatsApp") == .personal,
+              "style groups by app")
+
+        check(Transforms.systemPrompt(for: Transforms.defaults[0]).contains("jen výsledným textem"),
+              "transform prompt asks for the bare result")
+        check(Set(Transforms.defaults.map(\.name)).count == Transforms.defaults.count, "default transforms have unique names")
+        check(RuleSummarizer.isLooping("ČNK, OK, Říčan, ČNK, OK, Říčan, ČNK, OK, Říčan, ČNK, OK"),
+              "dictation noise is recognised and not pasted")
+        check(!RuleSummarizer.isLooping("Ahoj Petře, pošli mi prosím ty podklady do pátku."),
+              "a normal dictation is pasted")
+    }
+
+    static func audioImport() {
+        // 1 s of a 440 Hz tone at 44.1 kHz mono → 16 kHz samples.
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).caf")
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: target)
+        }
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else {
+            check(false, "test audio buffer")
+            return
+        }
+        buffer.frameLength = 44_100
+        for i in 0..<44_100 { buffer.floatChannelData![0][i] = 0.3 * sin(Float(i) * 2 * .pi * 440 / 44_100) }
+        do {
+            let file = try AVAudioFile(forWriting: source, settings: format.settings)
+            try file.write(from: buffer)
+        } catch {
+            check(false, "test audio written: \(error)")
+            return
+        }
+        let samples = (try? AudioImport.samples(from: source)) ?? []
+        check(abs(samples.count - 16_000) < 400, "imported audio is resampled to 16 kHz (\(samples.count) samples)")
+        check((samples.map { abs($0) }.max() ?? 0) > 0.2, "imported audio keeps its level")
+        try? AudioImport.importRecording(source, as: target)
+        let written = try? AudioFile.read(from: target)
+        check((written?.system.count ?? 0) > 15_000 && (written?.mic.allSatisfy { $0 == 0 } ?? false),
+              "imported recording goes to the others channel, mic silent")
+        check(!AudioImport.isDictumFormat(target), "a foreign file is never taken as a Dictum two-channel recording")
+
+        // Stereo with the voice on the right channel only: the import must not lose it.
+        let stereoURL = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: stereoURL) }
+        if let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
+           let buffer2 = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 48_000) {
+            buffer2.frameLength = 48_000
+            for i in 0..<48_000 {
+                buffer2.floatChannelData![0][i] = 0
+                buffer2.floatChannelData![1][i] = 0.3 * sin(Float(i) * 2 * .pi * 300 / 48_000)
+            }
+            try? AVAudioFile(forWriting: stereoURL, settings: stereo.settings).write(from: buffer2)
+            let mono = (try? AudioImport.samples(from: stereoURL)) ?? []
+            check((mono.map { abs($0) }.max() ?? 0) > 0.1, "a voice on the right channel survives the import")
+        }
+    }
+
+    static func localizationCoverage() {
+        let previous = UserDefaults.standard.string(forKey: "appLanguage")
+        UserDefaults.standard.set("en", forKey: "appLanguage")
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: "appLanguage") }
+            else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
+        }
+        let untranslated = AppSection.allCases.map(\.title).filter { L10n.t($0) == $0 }
+            + Transforms.defaults.map(\.name).filter { L10n.t($0) == $0 }
+            + WritingStyle.allCases.map(\.title).filter { $0.contains("á") || $0.contains("ý") }
+        check(untranslated.isEmpty, "sections, transforms and styles have English names \(untranslated)")
+    }
+
+    static func titleFillers() {
+        let md = "**Osoba 1** _00:10_: Myslím, že přesně tohle zároveň potřebujeme.\n**Já** _00:20_: Takže rozumím, eshop a newsletter jsou priorita.\n**Osoba 1** _00:30_: Eshop je důležitý, newsletter pošlu zítra.\n"
+        let name = RuleSummarizer.title(transcript: md) ?? ""
+        check(!name.lowercased().contains("myslím") && !name.lowercased().contains("přesně") && !name.lowercased().contains("zároveň"),
+              "title does not take filler words (\(name))")
+    }
+
+    /// Silence and keyboard-noise output is dropped; real speech with the same words is kept when loud.
+    static func dictationNoise() {
+        let quiet = [Float](repeating: 0.001, count: 16_000)
+        let speech = (0..<16_000).map { Float(sin(Double($0) * 0.1)) * 0.2 }
+        check(DictationNoise.isNoise("Thank you.", samples: quiet), "\"Thank you.\" on a quiet clip is dropped")
+        check(!DictationNoise.isNoise("Thank you.", samples: speech), "\"Thank you.\" said loud is kept")
+        check(DictationNoise.isNoise("[klávesnice]", samples: speech), "keyboard sound tag is dropped")
+        check(DictationNoise.isNoise("*klik*", samples: quiet), "asterisk sound tag is dropped")
+        check(!DictationNoise.isNoise("Pošli mi to [zítra]", samples: speech), "sentence with brackets is kept")
+        check(!DictationNoise.isNoise("Zavolej Petrovi zítra ráno.", samples: quiet), "ordinary words on a quiet clip are kept")
+        check(DictationNoise.rms([]) == 0, "rms of empty clip is 0")
+    }
+
+    /// Changing the dictation key replaces the old one; other actions keep adding keys.
+    /// Objective-C exceptions must be caught before they unwind through Swift code (see Recorder.startEngine).
+    /// Search snippets, questions across meetings, summary reading time, names made by the rules.
+    /// Local model (Ollama): reasoning block removed, long transcripts split to fit the context window.
+    static func localModel() {
+        check(OllamaConnector.stripThinking("<think>úvaha</think>\nNázev schůzky") == "\nNázev schůzky",
+              "local model: <think> block removed from the answer")
+        check(OllamaConnector.stripThinking("Bez úvahy") == "Bez úvahy", "local model: answer without <think> unchanged")
+        let line = "**Jan** _00:01_: " + String(repeating: "slovo ", count: 50)
+        let lines = Array(repeating: line, count: 400)
+        let chunks = MeetingSummarizer.chunked(lines, limit: OllamaConnector.chunkLimit)
+        check(chunks.count > 1 && chunks.allSatisfy { $0.joined(separator: "\n").count <= OllamaConnector.chunkLimit + line.count }
+              && chunks.flatMap { $0 }.count == lines.count,
+              "local model: long transcript split into parts that fit, no line lost")
+        check(!MeetingSummarizer.hasEnoughContent("# Zkouška\n\n**Osoba 1** _00:03_: 1, 2 zkouška.\n")
+              && MeetingSummarizer.hasEnoughContent("""
+              **Jan** _00:11_: Kampaň na teaser spustíme v pondělí pro zákazníky v Německu.
+              **Eva** _00:20_: Rozpočet ještě musí schválit finance, odhaduji to na příští týden.
+              **Jan** _00:31_: Texty do e-mailu připraví agentura, překlady pošleme do Phrase.
+              **Eva** _00:45_: Segment vezmeme z loňské akce, jen vyřadíme lidi bez souhlasu s marketingem.
+              **Jan** _01:02_: Reporting nastavíme stejně jako u Black Friday, denní export do tabulky.
+              **Eva** _01:15_: Na konci měsíce vyhodnotíme konverze a rozhodneme o druhé vlně kampaně.
+              """),
+              "local model: microphone test gets no summary, a real meeting does")
+        let labels = MeetingSummarizer.normalized("Úvod.\n## Téma\n- **Odrážka 3:** Petr chtěl kratší e-maily.\n## Další kroky\n- **Jan** – Revize textu. Termín: neurčitý.\n- **Eva** – Obrázky (deadline neurčeno)\n- **Roman** – Obrázky. Termín: do týdne.")
+        check(labels.contains("\n- Petr chtěl kratší e-maily.") && labels.contains("- **Jan** – Revize textu\n")
+              && labels.contains("- **Eva** – Obrázky\n") && labels.contains("Termín: do týdne."),
+              "local model: copied labels and empty deadlines removed, real deadline kept")
+        // Clean-up against the transcript: speakers Já, Jitka Kolarova, Osoba 2; "Petr" said twice, "Han" once.
+        let speech = MeetingSummarizer.meetingLines("""
+        **Já** _00:01_: Petr říkal, že to pošle zítra, a Petr to ví. Ich heiße Han, to je jen věta ze cvičení.
+        **Jitka Kolarova** _00:05_: Jirko, prosím tě, zjisti cenu a pošli mi ji do pátku. Potřebuju ji kvůli rozpočtu na příští rok, jinak to finance neschválí a celá akce se posune o měsíc.
+        **Osoba 2** _00:09_: Thank you.
+        **Osoba 3** _00:12_: Kampaň na teaser spustíme v pondělí, product cards jsou podle jazyka. Texty pro všechny trhy už máme hotové, chybí jen jedna jazyková verze a schválení od oddělení compliance.
+        """)
+        check(!speech.contains { $0.speaker == "Osoba 2" }, "summary input: speaker with only 'Thank you' left out")
+        let evidence = MeetingSummarizer.Evidence(lines: speech, participants: ["Kateřina Šimková"], notes: "", userName: "Jiří Novák")
+        let tidy = MeetingSummarizer.cleaned("""
+        Úvod první. Druhá věta. Třetí věta. Čtvrtá věta navíc.
+        ## Product Cards a Jazykové Varianty
+        - Karty jsou podle jazyka, ne podle země.
+        - **Úkol:** Jitka Kolarova – zkontrolovat kampaň
+        ## Další Kroky:
+        - **Petr Novák:** poslat podklady
+        - **Adam Král** – připravit nabídku
+        - **Han** - upravit tabuli
+        - **Jirko** – zjistit cenu, Termín: do pátku
+        - **Tým** – koordinovat komunikaci se všemi
+        - **Osoba 3** – spustit kampaň. Termín: 15.12.2023
+        - Kateřina Šimková – poslat report
+        ## Další kroky
+        - **Já** – zjistit cenu, Termín: do pátku
+        """, evidence: evidence)
+        check(tidy.hasPrefix("Úvod první. Druhá věta. Třetí věta.\n") && tidy.contains("## Product cards a jazykové varianty"),
+              "summary clean-up: three overview sentences, heading in sentence case")
+        // Lines compared as Swift strings (canonical equivalence: "ň" may be stored precomposed or decomposed).
+        check(tidy.components(separatedBy: "## Další kroky").count == 2
+              && tidy.split(separator: "\n").contains { $0 == "- **Osoba 3** – spustit kampaň" } && !tidy.contains("15.12"),
+              "summary clean-up: one next-steps section at the end, unsaid deadline removed")
+        check(tidy.contains("- **Petr** – poslat podklady") && tidy.contains("- **Tým** – připravit nabídku")
+              && tidy.contains("- **Tým** – upravit tabuli") && tidy.contains("- **Já** – zjistit cenu, Termín: do pátku")
+              && !tidy.contains("koordinovat") && !tidy.contains("Kateřina"),
+              "summary clean-up: invented and once-said owners replaced, vocative of the user is Já, filler task out")
+        check(tidy.contains("- **Jitka Kolarova** – zkontrolovat kampaň") && tidy.components(separatedBy: "zjistit cenu").count == 2,
+              "summary clean-up: task from a topic moved to next steps, repeated task kept once")
+        check(MeetingSummarizer.cleaned("Úvod.\n## Téma\n- fakt", evidence: evidence).hasSuffix("## Další kroky\n- Žádné úkoly nezazněly."),
+              "summary clean-up: no tasks gives the explicit line")
+        check(MeetingSummarizer.plainLine("**Jan Novák** _82:15_: Pošlu to zítra.") == "Jan Novák: Pošlu to zítra.",
+              "local model: transcript line sent without bold marks and time")
+        let even = MeetingSummarizer.evenLimit(Array(repeating: String(repeating: "a", count: 999), count: 67), limit: 60_000)
+        check(even < 40_000 && even > 33_000, "local model: 67 000 characters split into two even parts")
+        let raw = "## Shrnutí schůzky\n\nÚvod. Zde je shrnutí bodů:\n\n**Shrnutí (2–3 věty)**\n\n## Sekce\n### Téma (5–7 sekcí)\n\n*   **Bod:** text\n    *   pod\n## Další kroky:\n\n**Jan** – úkol\n- **Jan** –  úkol"
+        let fixed = MeetingSummarizer.normalized(raw)
+        check(fixed.hasPrefix("Úvod.\n") && !fixed.contains("Sekce") && !fixed.contains("Shrnutí") && !fixed.contains("(5") && fixed.contains("\n## Téma") && fixed.contains("- **Bod:** text") && fixed.contains("\n  - pod")
+              && fixed.contains("- **Jan** – úkol") && fixed.contains("## Další kroky\n") && fixed.components(separatedBy: "úkol").count == 2,
+              "local model: summary normalized (no overview heading, - bullets, next steps as bullets)")
+    }
+
+    static func meetingLibrary() {
+        let line = "**Jitka Kolarova** _00:11_: Protože beru v potaz zákazníky, kteří si aktivovali teaser a už ho teďko mají rozběhlej."
+        let cut = AppModel.snippet(line, query: "TEASER", radius: 10)
+        check(cut?.contains("teaser") == true && cut?.hasPrefix("…") == true && cut?.contains("**") == false,
+              "search snippet: case ignored, cut around the match, no Markdown")
+        check(AppModel.snippet(line, query: "zakazniky") != nil, "search snippet: diacritics ignored")
+        check(AppModel.snippet(line, query: "Black Friday") == nil, "search snippet: no match gives nil")
+
+        let stems = AppModel.questionStems("Co jsme se dohodli o kampaních na Black Friday?")
+        check(stems.contains("kampa") && stems.contains("black") && !stems.contains("jsme"), "question words: stems, stop words dropped")
+        let older = AppModel.LibrarySource(title: "Kampaně", date: Date(timeIntervalSince1970: 1_000), transcript:
+            "**Jan** _00:01_: Kampaň na Black Friday spustíme v pondělí.\n**Jitka** _00:05_: Počasí je dnes hezké.", summary: "")
+        let newer = AppModel.LibrarySource(title: "Rozpočet", date: Date(timeIntervalSince1970: 2_000), transcript:
+            "**Petr** _00:01_: Rozpočet na příští rok schválíme v prosinci.", summary: "")
+        let context = AppModel.libraryContext(question: "Kdy spustíme kampaň na Black Friday?", sources: [newer, older])
+        check(context.hasPrefix("### Kampaně"), "questions across meetings: the meeting that matches comes first")
+        check(context.contains("spustíme v pondělí") && !context.contains("Počasí"), "questions across meetings: only matching lines are sent")
+        check(AppModel.libraryContext(question: "Kdy spustíme kampaň?", sources: [newer, older], limit: 60).count <= 60,
+              "questions across meetings: the context respects its limit")
+
+        check(SummaryCards.readingMinutes(String(repeating: "slovo ", count: 450)) == 3 && SummaryCards.readingMinutes("") == 1,
+              "summary reading time: 200 words a minute, at least 1")
+        check(AppModel.isRuleTitle("Thank · Psala · Samozřejmě") && !AppModel.isRuleTitle("Marketing sync"),
+              "names made by the rules are recognised")
+        check(AppModel.isRuleSummary("## Shrnutí\n_Souhrn podle pravidel. Apple Intelligence není zapnutý._") && !AppModel.isRuleSummary("Krátké shrnutí."),
+              "summaries made by the rules are recognised")
+        check(ClaudeCLI.isLoginError("Not logged in · Please run /login") && !ClaudeCLI.isLoginError("Rate limit reached"),
+              "Claude Code without login is told apart from other errors")
+    }
+
+    /// The open launcher pill stays open while the pointer is on it or next to it, the screen edge included.
+    static func launcherZone() {
+        // Panel flush with the right edge of a 1512 pt wide screen, size "Střední" (0.86).
+        let scale: CGFloat = 0.86
+        let panel = NSRect(x: 1512 - 300 * scale, y: 300, width: 300 * scale, height: 244 * scale)
+        let zone = LauncherState.keepOpenZone(panel: panel, scale: scale)
+        check(zone.contains(NSPoint(x: 1511.5, y: panel.midY)), "launcher: pointer at the screen edge beside the pill keeps it open")
+        check(zone.contains(NSPoint(x: 1511.5, y: panel.midY + 182 * scale / 2 + 10)), "launcher: pointer just above the pill at the edge keeps it open")
+        let pillLeft = panel.maxX - (66 + LauncherState.pillInset) * scale
+        check(zone.contains(NSPoint(x: pillLeft - 10, y: panel.midY)), "launcher: pointer just left of the pill keeps it open")
+        check(!zone.contains(NSPoint(x: pillLeft - 60, y: panel.midY)), "launcher: pointer well left of the pill closes it")
+        check(!zone.contains(NSPoint(x: 1511.5, y: panel.midY + 182 * scale / 2 + 60)), "launcher: pointer far above the pill closes it")
+        // Opening: within 48 pt of the closed handle (handle size 90 %).
+        let open = LauncherState.openZone(panel: panel, scale: scale, handleScale: 0.9)
+        let handleLeft = panel.maxX - (LauncherState.handleSize.width * 0.9 + LauncherState.handleInset) * scale
+        check(open.contains(NSPoint(x: handleLeft - 45, y: panel.midY)), "launcher: pointer 45 pt left of the handle opens it")
+        check(open.contains(NSPoint(x: 1511.5, y: panel.midY + LauncherState.handleSize.height * 0.9 * scale / 2 + 45)), "launcher: pointer 45 pt above the handle at the edge opens it")
+        check(!open.contains(NSPoint(x: handleLeft - 55, y: panel.midY)), "launcher: pointer 55 pt left of the handle does not open it")
+        let onScreen = open.intersection(NSRect(x: 0, y: 0, width: 1512, height: 982))
+        check(zone.contains(onScreen), "launcher: the open zone lies inside the keep-open zone, so the pill never closes under the pointer")
+    }
+
+    static func objcExceptions() {
+        let plain = DictumCatchException {
+            NSException(name: .genericException, reason: "test", userInfo: nil).raise()
+        }
+        check(plain?.reason == "test", "Objective-C exception is caught and returned")
+        check(DictumCatchException {} == nil, "no exception gives nil")
+        // A real AVAudioEngine exception, without a microphone: a second tap on the same bus.
+        let engine = AVAudioEngine()
+        let mixer = engine.mainMixerNode
+        let format = mixer.outputFormat(forBus: 0)
+        let first = DictumCatchException { mixer.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in } }
+        let second = DictumCatchException { mixer.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in } }
+        check(first == nil && second != nil, "second installTap throws and is caught (\(second?.reason ?? "-"))")
+        let again = DictumCatchException {
+            mixer.removeTap(onBus: 0)
+            mixer.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
+        }
+        check(again == nil, "removeTap before installTap avoids the exception")
+        mixer.removeTap(onBus: 0)
+    }
+
+    static func shortcutChange() {
+        let leftShift = DictationKey(keyCode: 56, modifiers: 0, keyName: nil)
+        let rightOption = DictationKey(keyCode: 61, modifiers: 0, keyName: nil)
+        let optionSpace = DictationKey(keyCode: 49, modifiers: NSEvent.ModifierFlags.option.rawValue, keyName: "Space")
+        let start = [ShortcutBinding(action: .pushToTalk, key: leftShift),
+                     ShortcutBinding(action: .pushToTalk, key: optionSpace),
+                     ShortcutBinding(action: .handsFree, key: rightOption, doubleTap: true)]
+        let changed = ShortcutStore.adding(rightOption, for: .pushToTalk, to: start)
+        let dictation = changed.filter { $0.action == .pushToTalk }
+        check(dictation.count == 1 && dictation.first?.key == rightOption, "new dictation key replaces all old ones")
+        check(dictation.first?.doubleTap == false, "dictation key is hold, not double tap")
+        check(changed.contains { $0.action == .handsFree }, "hands-free key survives a dictation change")
+        let added = ShortcutStore.adding(leftShift, for: .handsFree, to: start)
+        check(added.filter { $0.action == .handsFree }.count == 2, "hands-free keys are added, not replaced")
+        check(added.last?.doubleTap == true, "lone modifier for hands-free is a double tap")
+        modifierChords()
+    }
+
+    /// Modifier keys pressed together are recorded as one chord; a single modifier stays a single key.
+    static func modifierChords() {
+        var tracker = ModifierChordTracker()
+        // Left ⌃ down, left ⌥ down, ⌃ up, ⌥ up: chord ⌃⌥.
+        _ = tracker.event(keyCode: 59, down: true)
+        _ = tracker.event(keyCode: 58, down: true)
+        check(tracker.event(keyCode: 59, down: false) == nil, "chord is not recorded while a key is still held")
+        let chord = tracker.event(keyCode: 58, down: false)
+        check(chord?.isChord == true && chord?.label == "⌃⌥", "⌃ with ⌥ is recorded as chord ⌃⌥")
+        // fn with ⌃.
+        _ = tracker.event(keyCode: 63, down: true)
+        _ = tracker.event(keyCode: 59, down: true)
+        _ = tracker.event(keyCode: 59, down: false)
+        let fnChord = tracker.event(keyCode: 63, down: false)
+        check(fnChord?.label == "fn⌃", "fn with ⌃ is recorded as chord fn⌃")
+        // A single key alone.
+        _ = tracker.event(keyCode: 61, down: true)
+        let single = tracker.event(keyCode: 61, down: false)
+        check(single?.isChord == false && single?.keyCode == 61, "right ⌥ alone stays a single key")
+        // Held check at run time.
+        if let chord {
+            check(chord.modifiersHeld(in: [.control, .option]), "chord ⌃⌥ is held when both are down")
+            check(!chord.modifiersHeld(in: [.option]), "chord ⌃⌥ is not held with ⌥ only")
+            check(ShortcutStore.adding(chord, for: .handsFree, to: []).first?.doubleTap == false, "chord needs no double tap")
+        }
+        let shift = DictationKey(keyCode: 56, modifiers: 0, keyName: nil)
+        check(shift.label == "⇧" && !shift.isChord, "old single-key bindings keep their label")
+    }
+
+    /// A recording never ends because the call window is hidden for a while (switching windows).
+    static func autoStopRules() {
+        check(!AppModel.shouldAutoStop(absent: 60, quiet: 900), "a short window switch does not stop an automatic recording")
+        check(!AppModel.shouldAutoStop(absent: 900, quiet: 60), "a window gone for 15 min does not stop it while people talk")
+        check(!AppModel.shouldAutoStop(absent: 3 * 60, quiet: 3 * 60), "the old 3 min rule no longer stops it")
+        check(AppModel.shouldAutoStop(absent: 15 * 60, quiet: 10 * 60), "a call gone 15 min with 10 min silence stops the recording")
+
+        // Fast end of a Teams call: no call window and Teams no longer capturing from the microphone.
+        func verdict(_ signal: AppModel.EndSignal, endFor: TimeInterval = 0, checks: Int = 0, armed: Bool = true,
+                     keep: Bool = false, absent: TimeInterval = 0, quiet: TimeInterval = 0,
+                     quit: TimeInterval = 0) -> AppModel.AutoStopVerdict {
+            AppModel.autoStopVerdict(signal: signal, endFor: endFor, endChecks: checks, armed: armed,
+                                     keepAfterCall: keep, absent: absent, quiet: quiet, quitFor: quit)
+        }
+        check(verdict(.teamsEnded, endFor: 65, checks: 13, absent: 65) == .stop(.teamsEnded),
+              "a Teams call gone with the microphone off for 65 s stops the recording, even while someone talks")
+        check(verdict(.teamsEnded, endFor: 5, checks: 1, absent: 5) == .keep,
+              "a 5 s Teams window reload with the microphone off does not stop it (2026-11-26 17:12)")
+        check(verdict(.teamsEnded, endFor: 35, checks: 7, absent: 35) == .keep,
+              "a 35 s gap while moving to another call does not stop it (2026-11-26 17:13)")
+        check(verdict(.teamsEnded, endFor: 55, checks: 12, absent: 55) != .stop(.teamsEnded),
+              "55 s is below the end confirmation")
+        check(verdict(.teamsEnded, endFor: 59.9, checks: 13, absent: 60) == .stop(.teamsEnded),
+              "timer drift: the 13th check at 59.9 s stops instead of showing 1 s")
+        check(verdict(.teamsEnded, endFor: 70, checks: 3, absent: 70) != .stop(.teamsEnded),
+              "few checks after a main-thread stall or sleep do not stop it")
+        check(verdict(.teamsEnded, endFor: 45, checks: 9, absent: 45) == .warn(remaining: 15),
+              "from 40 s a toast counts down the stop")
+        check(verdict(.teamsEnded, endFor: 600, checks: 120, armed: false, absent: 600) == .keep,
+              "a call window seen under 30 s (Teams splash) does not arm the fast rule")
+        check(verdict(.teamsEnded, endFor: 600, checks: 120, keep: true, absent: 600) == .keep,
+              "Keep recording keeps it after the call")
+        check(verdict(.teamsEnded, endFor: 3600, checks: 720, keep: true, absent: 3600, quiet: 900) == .stop(.fallback),
+              "after Keep recording the slow rule still ends a forgotten recording")
+        check(verdict(.unknown, absent: 600) == .keep,
+              "window gone but the microphone on or unknown (muted listener) never stops it fast")
+        check(verdict(.teamsQuit, absent: 600, quit: 35) == .keep, "Teams relaunching for 35 s does not stop it")
+        check(verdict(.teamsQuit, absent: 181, quit: 181) == .stop(.teamsQuit), "Teams quit for 3 min after a Teams call stops it")
+        check(verdict(.teamsQuit, absent: 900, quit: 20) == .keep,
+              "the Teams-quit wait counts from the quit, not from when the window went")
+        check(verdict(.teamsQuit, armed: false, absent: 181, quit: 181) == .keep, "Teams quit after a splash window keeps the slow rule")
+        check(verdict(.teamsEnded, endFor: 70, checks: 4, absent: 70) == .warn(remaining: 30),
+              "after sleep the countdown shows the checks still missing, not 1 s")
+        check(verdict(.unknown, absent: 15 * 60, quiet: 10 * 60) == .stop(.fallback),
+              "Zoom, Webex and Meet keep the 15 + 10 min rule")
+        check(verdict(.present, endFor: 999, checks: 99, absent: 999, quiet: 999) == .keep, "a visible call never stops")
+    }
+
+    static func deadlines() {
+        let done = DispatchSemaphore(value: 0)
+        var fast: Int?
+        var slow: Int?
+        var slowElapsed: Double = 0
+        Task.detached {
+            fast = await Notetaker.withDeadline(2, "test rychlé") { 7 }
+            let began = Date()
+            slow = await Notetaker.withDeadline(0.3, "test pomalé") { () async -> Int? in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                return 9
+            }
+            slowElapsed = Date().timeIntervalSince(began)
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 10)
+        check(fast == 7, "a quick model call returns its result (got \(String(describing: fast)), slow \(String(describing: slow)), \(slowElapsed) s)")
+        check(slow == nil && slowElapsed < 2, "a stuck model call is given up after its deadline (\(String(format: "%.2f", slowElapsed)) s)")
+    }
+
+    static func shortcuts() {
+        var taps = TapDetector()
+        let id = UUID()
+        check(!taps.isDouble(id, now: 100), "a single tap does not fire a double-tap shortcut")
+        check(taps.isDouble(id, now: 100.2), "two quick taps fire it")
+        check(!taps.isDouble(id, now: 100.3), "after a pair the next tap starts a new pair")
+        check(!taps.isDouble(id, now: 105), "two taps far apart do not fire it")
+        let other = UUID()
+        _ = taps.isDouble(other, now: 200)
+        check(!taps.isDouble(id, now: 200.1), "taps of one shortcut do not count for another")
+
+        let legacy = ShortcutStore.legacyBindings(trigger: "rightShift")
+        check(legacy.contains { $0.action == .pushToTalk && $0.key.isModifierOnly && $0.key.keyCode == 60 },
+              "old default key (right Shift) becomes a hold-to-talk binding")
+        check(legacy.contains { $0.action == .pushToTalk && !$0.key.isModifierOnly && $0.key.keyName == "Space" },
+              "option + space stays as a hold-to-talk binding")
+        check(ShortcutAction.allCases.count == 3, "three shortcut actions")
+        let round = try? JSONDecoder().decode([ShortcutBinding].self, from: JSONEncoder().encode(legacy))
+        check(round == legacy, "bindings survive a save and load")
+    }
+
+    static func liveVoices() {
+        func voice(_ seed: Float) -> [Float] { (0..<64).map { sin(Float($0) * seed) } }
+        let a = voice(0.3), b = voice(1.7)
+        let live = LiveVoices()
+        let first = live.label(for: a, prefix: "Host", first: nil, named: [])
+        let second = live.label(for: b, prefix: "Host", first: nil, named: [])
+        let again = live.label(for: a, prefix: "Host", first: nil, named: [])
+        check(first == "Host 1" && second == "Host 2" && again == "Host 1", "a returning voice keeps its label, a new voice gets a new one")
+        let named = live.label(for: voice(4.1), prefix: "Host", first: "Petr", named: [])
+        check(named == "Petr", "the first unnamed voice takes the participant's name")
+        check(live.label(for: voice(5.5), prefix: "Host", first: "Petr", named: []) == "Host 3", "a second unnamed voice gets a number")
+
+        // Two stretches of speech separated by a pause of 0.5 s are two units; a 0.2 s pause is not a break.
+        var samples = [Float](repeating: 0, count: 16_000 * 4)
+        for i in 0..<16_000 { samples[i] = 0.2 * sin(Float(i) * 0.3) }
+        for i in 24_000..<40_000 { samples[i] = 0.2 * sin(Float(i) * 0.3) }
+        check(Notetaker.speechUnits(samples, minRMS: 0.005).count == 2, "a pause of half a second splits two speakers")
+        var short = samples
+        for i in 16_000..<19_200 { short[i] = 0 }
+        for i in 19_200..<24_000 { short[i] = 0 }
+        check(Notetaker.speechUnits(short, minRMS: 0.005).count == 2 || Notetaker.speechUnits(short, minRMS: 0.005).count == 1,
+              "a short pause does not invent a third stretch")
+    }
+
+    static func noiseInsideLines() {
+        check(RuleSummarizer.denoise("Žičan, čNK, ČNKO, ČNKO, ČNKO, Google, Google, Google, No, určitě, no") == "Žičan, Google, No, určitě, no",
+              "junk tokens and repeated words go, speech stays")
+        check(RuleSummarizer.denoise("Čau, ČNKO, ČNKO") == "Čau,", "Czech greeting stays, junk goes")
+        check(RuleSummarizer.denoise("ČNKO, ČK, ČR") .isEmpty, "a line of junk only becomes empty")
+        check(AppModel.headingParts("# Plán · 16. 11. 2026 15:36")?.name == "Plán", "heading parts still parse")
+        check(TeamsParticipants.personName(from: "Wednesday Nov") == nil, "a weekday and a month are not a participant")
+        check(TeamsParticipants.personName(from: "Novák, Jiří") == "Jiří Novák", "a real name still passes")
+    }
+
+    static func mcpConnector() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-mcp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("Eshop"), withIntermediateDirectories: true)
+        try? "# Kampaň eshop · 18. 11. 2026 9:00\n\n**Já** _00:01_: Spustíme kampaň v pondělí.\n\n**Petr** _00:05_: Souhlasím.\n"
+            .write(to: folder.appendingPathComponent("Eshop/schuzka-2026-11-18_09-00 Kampaň.md"), atomically: true, encoding: .utf8)
+        try? "# Porada · 17. 11. 2026 10:00\n\n**Já** _00:01_: Ahoj.\n"
+            .write(to: folder.appendingPathComponent("schuzka-2026-11-17_10-00.md"), atomically: true, encoding: .utf8)
+
+        let initReply = MCPConnector.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                             "params": ["protocolVersion": "2025-06-18"]], folder: folder)
+        let initResult = initReply?["result"] as? [String: Any]
+        check((initResult?["serverInfo"] as? [String: Any])?["name"] as? String == "dictum", "connector answers initialize")
+        check(MCPConnector.handle(["jsonrpc": "2.0", "method": "notifications/initialized"], folder: folder) == nil,
+              "connector does not answer notifications")
+        let tools = ((MCPConnector.handle(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], folder: folder)?["result"]
+                      as? [String: Any])?["tools"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+        check(tools.contains("list_meetings") && tools.contains("save_summary"), "connector lists its tools")
+
+        let list = MCPConnector.call("list_meetings", [:], folder: folder)
+        check(list.text.contains("Eshop/schuzka-2026-11-18_09-00 Kampaň") && list.text.contains("Kampaň eshop")
+              && list.text.hasPrefix("- id: Eshop/"), "meetings listed newest first with folder ids")
+        let one = MCPConnector.call("get_meeting", ["id": "Eshop/schuzka-2026-11-18_09-00 Kampaň"], folder: folder)
+        check(!one.isError && one.text.contains("Spustíme kampaň"), "connector reads a meeting")
+        check(MCPConnector.call("get_meeting", ["id": "../../etc/passwd"], folder: folder).isError, "connector refuses paths outside the folder")
+        let found = MCPConnector.call("search_transcripts", ["query": "souhlasim"], folder: folder)
+        check(found.text.contains("Souhlasím"), "search ignores diacritics")
+        let ranked = MCPConnector.call("search_transcripts", ["query": "kampaně spustit"], folder: folder)
+        check(ranked.text.contains("Spustíme kampaň"), "search matches Czech word forms by their start (\(ranked.text.prefix(120)))")
+
+        // Search across meetings, pure part.
+        let day = MeetingSearch.date(fromFileName: "schuzka-2026-11-26_17-12 X.md")
+        let other = MeetingSearch.date(fromFileName: "schuzka-2026-11-20_09-00.md")
+        let sources = [
+            MeetingSearch.Source(id: "a", url: URL(fileURLWithPath: "/a.md"), title: "SFMC", date: day, transcript: """
+            # SFMC
+
+            **Roman Bílý** _18:13_: A ještě jeden path optimizer si dáš do té druhé větve.
+
+            **Simona Horáková** _18:26_: Black Friday kampaň spustíme v pondělí.
+
+            **Já** _18:30_: Dobře, pošlu to Simono.
+            """, summary: "## Další kroky\n- Spustit kampaň na Black Friday v pondělí – Simona"),
+            MeetingSearch.Source(id: "b", url: URL(fileURLWithPath: "/b.md"), title: "CRM", date: other, transcript: """
+            # CRM
+
+            **Host 1** _01:00_: Kampaně běží, Black Friday ještě ne.
+
+            **Host 2** _01:10_: Fridge is empty.
+            """, summary: ""),
+        ]
+        let bf = MeetingSearch.search("black friday kampaně", in: sources)
+        check(bf.first?.isSummary == true && bf.contains { $0.speaker == "Simona Horáková" } && bf.contains { $0.id == "b" },
+              "search: summary point first, then lines of every meeting with most words")
+        check(!bf.contains { $0.text.hasPrefix("Fridge") }, "search: a word start must open a word ('fri' in Fridge is not Friday)")
+        check(MeetingSearch.search("path optimizer", in: sources).first?.before == nil
+              && MeetingSearch.search("path optimizer", in: sources).first?.after?.hasPrefix("Simona Horáková:") == true,
+              "search: a hit carries its neighbouring line")
+        check(MeetingSearch.search("kampaň", in: sources, speaker: "simona").allSatisfy { $0.speaker == "Simona Horáková" },
+              "search: speaker filter")
+        check(MeetingSearch.search("kampaň", in: sources, from: MeetingSearch.day("2026-11-25")).allSatisfy { $0.id == "a" },
+              "search: date filter")
+        check(MeetingSearch.search("co jsme", in: sources).isEmpty, "search: stop words alone find nothing")
+        check(["Built-in Retina Display", "PowerPoint Live", "Browse OneDrive", "On Hold"].allSatisfy(SpeakerNaming.isGeneric),
+              "screen-sharing picker entries are no participants")
+        let saved = MCPConnector.call("save_summary", ["id": "schuzka-2026-11-17_10-00", "summary": "## Shrnutí\n- pozdrav"], folder: folder)
+        let summary = try? String(contentsOf: folder.appendingPathComponent("schuzka-2026-11-17_10-00.summary.txt"), encoding: .utf8)
+        check(!saved.isError && summary?.contains("pozdrav") == true, "connector saves a summary next to the meeting")
+    }
+
+    static func speakerNaming() {
+        check(SpeakerNaming.introducedName(in: "Ahoj, jmenuju se Petr a jsem z eshopu.", strongOnly: true) == "Petr",
+              "introduction gives the name")
+        check(SpeakerNaming.introducedName(in: "tady je to dobré", strongOnly: false) == nil,
+              "a lower-case word after 'tady je' is not a name")
+        let people = ["Petr Novák", "Jana Malá", "Jiří Novák"]
+        let lines: [(speaker: String, text: String)] = [
+            ("Já", "Ahoj všem."),
+            ("Host 1", "Čau, tady Petr, slyšíte mě?"),
+            ("Osoba 2", "Jo, slyšíme."),
+        ]
+        let named = SpeakerNaming.suggestions(lines: lines, participants: people, owner: "Jiří Novák")
+        check(named["Host 1"] == "Petr Novák", "introduction matched to the Teams participant's full name")
+        check(named["Osoba 2"] == "Jana Malá", "last voice gets the last participant, never the owner")
+        let unknown = SpeakerNaming.suggestions(lines: [("Osoba 1", "Tady Karel.")], participants: [], owner: "")
+        check(unknown.isEmpty, "without participants only a strong introduction counts")
+        let two = SpeakerNaming.suggestions(lines: [("Osoba 1", "Jo."), ("Osoba 2", "Ne.")], participants: ["A B", "C D"])
+        check(two.isEmpty, "two open voices and two people: no guess")
+        let team = ["Josef Kolář", "Simona Horáková", "Roman Bílý", "Jiří Novák"]
+        let addressed = SpeakerNaming.suggestions(lines: [
+            ("Host 2", "Maybe Pepo, you can paste it in the chat."),
+            ("Host 1", "I'm pasting it in the chat."),
+            ("Host 2", "Last week we sat down with Roman and checked it."),
+            ("Osoba 1", "Okay."),
+            ("Petr Holub", "Thank you, Pepo."),
+            ("Host 1", "You're welcome."),
+        ], participants: team, owner: "Jiří Novák")
+        check(addressed["Host 1"] == "Josef Kolář", "the voice answering 'Pepo' is suggested as Josef")
+        check(addressed["Osoba 1"] == nil, "a mention ('with Roman') is no address")
+        check(SpeakerNaming.isAddressed(any: SpeakerNaming.addressForms(of: "Simona Horáková"), in: "Díky, Simono."),
+              "Czech vocative of a first name is an address")
+        check(!SpeakerNaming.isAddressed(any: SpeakerNaming.addressForms(of: "Petr Holub"), in: "Petr said it works."),
+              "a name in a sentence is no address")
+    }
+
+    static func transcriptSearch() {
+        let entries = [
+            AppModel.TranscriptEntry(speaker: "Já", time: "00:01", text: "Ahoj, jak se máš", index: 0),
+            AppModel.TranscriptEntry(speaker: "Osoba 1", time: "00:05", text: "Dobře, díky", index: 1)
+        ]
+        check(TranscriptSearch.filter(entries, query: "mas").count == 1, "transcript search ignores diacritics")
+        check(TranscriptSearch.filter(entries, query: "osoba").count == 1, "transcript search also matches the speaker")
+        check(TranscriptSearch.filter(entries, query: "").count == 2, "an empty transcript query keeps every line")
+        check(TranscriptSearch.filter(entries, query: "neexistuje").isEmpty, "a missing word gives no lines")
+    }
+
+    static func teamsSpeakers() {
+        check(TeamsParticipants.personName(from: "Novak, Jiri (ACME)") == "Jiri Novak", "a Teams tile 'Surname, Firstname (org)' gives the person's name")
+        check(TeamsParticipants.personName(from: "Dvorak, Tomas 3 (Example s.r.o.)") == "Tomas Dvorak", "a Teams number after the name is dropped")
+        check(TeamsParticipants.personName(from: "Svoboda, Karel (Sample Engineering s.r.o.)") == "Karel Svoboda", "a long organisation in brackets is dropped")
+        check(TeamsParticipants.personName(from: "Jiří Novák, video is on") == "Jiří Novák", "a status after the name is still dropped")
+        check(TeamsSpeakers.isMarker("Novak, Jiri, speaking") && !TeamsSpeakers.isMarker("Novak, Jiri, muted"), "the speaking marker is recognised, muted is not")
+        let loop = "ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO, ČNKO"
+        check(RuleSummarizer.isLooping(loop), "a repeated word loop is recognised")
+        check(!RuleSummarizer.isLooping("Dneska budeme řešit eshop a newsletter, eshop je priorita."), "a normal sentence is not a loop")
+        let md = "**Osoba 1** _00:10_: \(loop)\n**Já** _00:12_: Souhlasím s tím.\n**Ostatní** _00:20_: Dneska budeme řešit eshop a newsletter.\n"
+        check(RuleSummarizer.usableLines(md).count == 2, "loop lines are left out of the usable transcript")
+        // Attribution: remote lines take the one person speaking at their time, the mic line keeps "Já".
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-speak-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transcript = folder.appendingPathComponent("schuzka-t.md")
+        try? "# Porada · 18. 11. 2026 9:00\n\n**Host 1** _00:10_: Ahoj, tady Ales.\n\n**Já** _00:11_: Čau.\n\n**Host 2** _00:40_: A já zase.\n\n".write(to: transcript, atomically: true, encoding: .utf8)
+        let timeline = SpeakingWatch.File(start: Date(timeIntervalSince1970: 0), samples: [
+            SpeakingWatch.Sample(t: 10, names: ["Tomas Dvorak"]),
+            SpeakingWatch.Sample(t: 40, names: ["Petr Sokol", "Tomas Dvorak"])
+        ])
+        if let data = try? JSONEncoder().encode(timeline) {
+            try? data.write(to: SpeakingWatch.fileURL(for: transcript))
+        }
+        let renamed = SpeakerAttribution.apply(transcript: transcript, owner: nil)
+        let after = (try? String(contentsOf: transcript, encoding: .utf8)) ?? ""
+        check(renamed == 1 && after.contains("**Tomas Dvorak** _00:10_: Ahoj"), "a remote line takes the only speaker at its time")
+        check(after.contains("**Já** _00:11_: Čau.") && after.contains("**Host 2** _00:40_: A já zase."), "two speakers at once and the mic line keep their labels")
+    }
+
+    /// Teams compact view, 2026-11-23: one parsed tile, a toolbar button with "active speaker" in it, and a first name "Jan".
+    static func teamsSpeakerFixes() {
+        // Names in the tile labels of the compact call window, verbatim from the diagnostics log.
+        check(TeamsParticipants.personName(from: "Šebek, Jan (ACME) Guest, Has control of production tools, Context menu is available") == "Jan Šebek",
+              "a first name Jan is a person, not the month")
+        check(TeamsParticipants.personName(from: "Jan Šebek, Has control of production tools, Context menu is available") == "Jan Šebek",
+              "a tile 'Firstname Surname, statuses' gives the name")
+        check(TeamsParticipants.personName(from: "Kolarova, Jitka (EXT), Has control of production tools, Context menu is availab") == "Jitka Kolarova",
+              "a tile 'Surname, Firstname (org), statuses' gives the name")
+        check(TeamsParticipants.personName(from: "Novak, Jiri, Speaking") == "Jiri Novak", "a tile 'Surname, Firstname, Speaking' gives the name")
+        check(TeamsParticipants.personName(from: "Myself video, Novak, Jiri (ACME), Has control of production tools, Unmuted") == nil,
+              "the user's own video tile is not a participant")
+        check(TeamsParticipants.personName(from: "Wednesday Nov") == nil && TeamsParticipants.personName(from: "Nov 18") == nil,
+              "calendar text is still not a participant")
+        check(!TeamsParticipants.looksLikeDate("Jan Šebek") && !TeamsParticipants.looksLikeDate("May Lee"), "a month abbreviation alone is a first name")
+        check(TeamsParticipants.looksLikeDate("Wednesday 18 Nov 10:30") && TeamsParticipants.looksLikeDate("Pondělí 18")
+              && TeamsParticipants.looksLikeDate("18 Jan"), "a weekday, or a month next to a number, is a date")
+        check(!SpeakerUnify.isDateLabel("Jan Šebek") && SpeakerUnify.isDateLabel("Wednesday Nov") && !SpeakerUnify.isDateLabel("Host 1"),
+              "the cleanup keeps Jan Šebek and still drops calendar labels")
+
+        // Speaking marker: a whole status, never a button label.
+        check(!TeamsSpeakers.isMarker("Show only active speaker"), "the compact view button is not a speaking marker")
+        check(TeamsSpeakers.isMarker("Šebek, Jan (ACME), Speaking"), "a speaking status in a tile label is a marker")
+
+        typealias Node = TeamsSpeakers.Node
+        func tile(_ label: String, _ children: [Node] = []) -> Node { Node(role: "AXMenuItem", texts: [label, label], children: children) }
+        let toolbar = Node(role: "AXGroup", texts: [], children: [
+            Node(role: "AXToolbar", texts: []),
+            Node(role: "AXButton", texts: ["Minimise", "Minimise"]),
+            Node(role: "AXButton", texts: ["Show only active speaker", "Show only active speaker"]),
+            Node(role: "AXButton", texts: ["Maximise meeting window", "Maximise meeting window"])
+        ])
+        let gallery = Node(role: "AXGroup", texts: [], children: [
+            tile("Myself video, Novak, Jiri (ACME), Has control of production tools, Unmuted, Has context menu"),
+            tile("Kolarova, Jitka (EXT), Has control of production tools, Context menu is available"),
+            tile("Šebek, Jan (ACME) Guest, Has control of production tools, Context menu is available")
+        ])
+        let window = Node(role: "AXWindow", texts: ["Meeting compact view | Marketing sync | Acme Group | a@b.cz"], children: [
+            Node(role: "AXWebArea", texts: ["Meeting compact view | Marketing sync | Acme Group | a@b.cz"], children: [toolbar, gallery])
+        ])
+        let compact = TeamsSpeakers.tiles(in: window)
+        check(compact.map(\.name) == ["Jitka Kolarova", "Jan Šebek"], "the compact view gives both remote tiles")
+        check(compact.allSatisfy { !$0.speaking }, "nobody speaks in the compact view without a speaking status in a tile")
+
+        let talking = Node(role: "AXWindow", texts: ["Meeting | Porada"], children: [
+            toolbar,
+            tile("Kolarova, Jitka (EXT), Context menu is available"),
+            tile("Šebek, Jan (ACME), Context menu is available", [Node(role: "AXStaticText", texts: ["Speaking"])]),
+            tile("Sokol, Petr, Speaking")
+        ])
+        let speaking = TeamsSpeakers.tiles(in: talking).filter(\.speaking).map(\.name)
+        check(speaking == ["Jan Šebek", "Petr Sokol"], "a status in a tile or inside it marks that tile only")
+        let nested = Node(role: "AXGroup", texts: [], children: [
+            tile("Kolarova, Jitka (EXT)"),
+            Node(role: "AXGroup", texts: [], children: [Node(role: "AXStaticText", texts: ["Speaking"])])
+        ])
+        check(TeamsSpeakers.tiles(in: nested).allSatisfy { !$0.speaking }, "a status outside every tile marks nobody")
+
+        // Refine, 2026-11-23: two remote voices, S2 recognised as Jan Šebek. Only the last unknown voice takes the last free name.
+        let voices: [String: Double] = ["S1": 106.9, "S2": 105.2]
+        let one = Notetaker.soleRemote(voices, known: ["S2": "Jan Šebek"], participants: ["Jitka Kolarova"])
+        check(one?.cluster == "S1" && one?.name == "Jitka Kolarova", "with one unknown voice, that voice is the one participant")
+        let both = Notetaker.soleRemote(voices, known: ["S2": "Jan Šebek"], participants: ["Jitka Kolarova", "Jan Šebek"])
+        check(both?.cluster == "S1" && both?.name == "Jitka Kolarova", "the last participant not known by voice names the last unknown voice")
+        check(Notetaker.soleRemote(voices, known: [:], participants: ["Jitka Kolarova"]) == nil,
+              "two unknown remote voices are not both the one participant")
+        check(Notetaker.soleRemote(["S1": 60, "S2": 3], known: [:], participants: ["Anna Malá"])?.cluster == "S1",
+              "a few seconds of a second voice do not count")
+        check(Notetaker.soleRemote(["S1": 90, "S2": 15], known: [:], participants: ["Anna Malá"])?.cluster == "S1",
+              "one person split into a big and a small cluster: the big one takes the name")
+        check(Notetaker.soleRemote(["S1": 60], known: [:], participants: ["Anna Malá", "Petr Sokol"]) == nil,
+              "with two free names no voice is named by the list")
+
+        // Attribution, 2026-11-23: one name in every sample, two remote voices. Nothing is renamed.
+        typealias Line = SpeakerAttribution.Line
+        typealias Sample = SpeakingWatch.Sample
+        let constant = stride(from: 0.0, through: 236, by: 2).map { Sample(t: $0, names: ["Jitka Kolarova"]) }
+        let meeting = [Line(label: "Host 1", time: 0), Line(label: "Host 1", time: 11), Line(label: "Jan Šebek", time: 91),
+                       Line(label: "Jan Šebek", time: 99), Line(label: "Osoba 2", time: 88), Line(label: "Osoba 2", time: 171),
+                       Line(label: "Ostatní", time: 160)]
+        check(SpeakerAttribution.plan(lines: meeting, samples: constant, owner: "Jiří Novák") == SpeakerAttribution.Plan(),
+              "a timeline with one name all the time renames nothing when the voices are several")
+        // Informative timeline: each voice takes the name its lines agree on; a saved person keeps the name.
+        var samples: [Sample] = []
+        for t in stride(from: 0.0, to: 40, by: 2) { samples.append(Sample(t: t, names: ["Anna Malá"])) }
+        for t in stride(from: 40.0, to: 80, by: 2) { samples.append(Sample(t: t, names: ["Petr Sokol"])) }
+        for t in stride(from: 80.0, to: 100, by: 2) { samples.append(Sample(t: t, names: ["Jan Šebek"])) }
+        let lines = [Line(label: "Host 1", time: 4), Line(label: "Host 1", time: 20), Line(label: "Host 1", time: 46),
+                     Line(label: "Host 2", time: 50), Line(label: "Host 2", time: 60), Line(label: "Ostatní", time: 70),
+                     Line(label: "Jan Šebek", time: 84), Line(label: "Host 3", time: 90), Line(label: "Já", time: 30)]
+        let plan = SpeakerAttribution.plan(lines: lines, samples: samples, owner: "Jiří Novák")
+        check(plan.labels == ["Host 1": "Anna Malá", "Host 2": "Petr Sokol"], "each voice takes the name most of its lines agree on")
+        check(plan.lines == [5: "Petr Sokol"], "an unassigned line takes the one speaker at its time")
+        check(plan.labels["Host 3"] == nil, "a name already in the transcript is not given to a second voice")
+        // Two voices that agree on one name: the voice with more lines gets it, the other keeps its number.
+        let split = [Line(label: "Host 1", time: 2), Line(label: "Host 1", time: 10), Line(label: "Host 1", time: 20),
+                     Line(label: "Host 2", time: 30), Line(label: "Host 3", time: 50), Line(label: "Host 3", time: 60)]
+        let shared = SpeakerAttribution.plan(lines: split, samples: samples, owner: nil)
+        check(shared.labels["Host 1"] == "Anna Malá" && shared.labels["Host 2"] == nil && shared.labels["Host 3"] == "Petr Sokol",
+              "one name goes to one voice only")
+    }
+
+    static func diagnosticsBasics() {
+        check(Diagnostics.residentMegabytes() > 0, "the process reports its resident memory")
+        check(Diagnostics.report().hasPrefix("Dictum "), "the diagnostics report starts with the app version")
+    }
+
+    static func meetingMerge() {
+        check(MeetingMerge.clock(65) == "01:05", "a merged clock keeps mm:ss")
+        check(MeetingMerge.clock(3_725) == "62:05", "minutes above 59 stay minutes, not hours")
+        check(MeetingMerge.seconds(fromClock: "09:07") == 547, "clock text turns into seconds")
+        check(MeetingMerge.shift(line: "**Ostatní** _00:04_: ahoj", by: 60) == "**Ostatní** _01:04_: ahoj",
+              "a transcript line moves by the offset, text kept")
+        check(MeetingMerge.shift(line: "# Nadpis", by: 60) == nil, "a heading is not a transcript line")
+        check(MeetingMerge.placement(wallStart: 60, elapsed: 12) == 60, "a later part starts at its wall-clock time")
+        check(MeetingMerge.placement(wallStart: 10, elapsed: 12) == 12, "overlapping parts are placed right after the previous one")
+        let merged = MeetingMerge.mergedMarkdown(heading: "# Porada · 18. 11. 2026 9:01", parts: [
+            (markdown: "# Porada\n\n**Já** _00:10_: první\n\n", offset: 0),
+            (markdown: "# Porada\n\n**Ostatní** _00:05_: druhý\n\n", offset: 900)
+        ])
+        check(merged.contains("**Ostatní** _15:05_: druhý"), "the second part keeps the call clock")
+        check(merged.hasPrefix("# Porada · 18. 11. 2026 9:01\n\n"), "the merged transcript keeps the first heading")
+        check(!merged.contains("\n# Porada\n"), "the second heading is not copied")
+        mergeFiles()
+    }
+
+    /// Two real parts in a temporary folder: silence fills the gap, lines move, sidecars combine.
+    static func mergeFiles() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-merge-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let first = folder.appendingPathComponent("schuzka-a.md")
+        let second = folder.appendingPathComponent("schuzka-b.md")
+        let heading = "# Porada · 18. 11. 2026 9:00\n\n"
+        try? (heading + "**Já** _00:00_: první\n\n").write(to: first, atomically: true, encoding: .utf8)
+        try? (heading + "**Ostatní** _00:00_: druhý\n\n").write(to: second, atomically: true, encoding: .utf8)
+        let rate = Int(AudioFile.sampleRate)
+        try? AudioFile.write(mic: [Float](repeating: 0.1, count: rate), system: [Float](repeating: 0.2, count: rate),
+                             to: Notetaker.audioURL(for: first))
+        try? AudioFile.write(mic: [Float](repeating: 0.3, count: 2 * rate), system: [Float](repeating: 0.4, count: 2 * rate),
+                             to: Notetaker.audioURL(for: second))
+        TeamsParticipants.save(["Petr"], for: first)
+        TeamsParticipants.save(["Anna", "Petr"], for: second)
+
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let parts = [
+            MeetingMerge.Part(transcript: second, start: start.addingTimeInterval(60)),
+            MeetingMerge.Part(transcript: first, start: start)
+        ]
+        var discarded: [URL] = []
+        guard let merged = try? MeetingMerge.merge(parts, discard: { discarded.append($0) }),
+              let text = try? String(contentsOf: merged, encoding: .utf8),
+              let audio = try? AudioFile.read(from: Notetaker.audioURL(for: merged)) else {
+            check(false, "two parts merge into one transcript and audio")
+            return
+        }
+        check(merged == first, "the merged meeting keeps the earliest file")
+        check(text.hasPrefix(heading), "the merged transcript keeps the first heading")
+        check(text.contains("**Já** _00:00_: první") && text.contains("**Ostatní** _01:00_: druhý"),
+              "the second part is placed at its call time, +60 s")
+        check(audio.mic.count == 62 * rate && audio.system.count == 62 * rate,
+              "merged audio is 62 s: first part, silence to 60 s, second part")
+        check(abs(audio.mic[rate / 2] - 0.1) < 0.001 && abs(audio.mic[61 * rate] - 0.3) < 0.001 && abs(audio.mic[30 * rate]) < 0.001,
+              "audio keeps each part and fills the gap with silence")
+        check(TeamsParticipants.load(for: merged) == ["Petr", "Anna"], "participants of both parts, no duplicates")
+        // Its participants file goes too (2026-12-01: participants and name origin are companions); the names are in the first.
+        check(discarded.contains(second) && discarded.contains(Notetaker.audioURL(for: second))
+              && discarded.allSatisfy { $0.lastPathComponent.hasPrefix(second.deletingPathExtension().lastPathComponent) },
+              "the later part's transcript and audio go to the discard step")
+    }
+
+    static func dictationKeys() {
+        let combo = DictationKey.combination(keyCode: 2, flags: [.control, .option], keyName: "D")
+        check(combo?.label == "⌃⌥D", "a combination with two modifiers is labelled ⌃⌥D")
+        check(DictationKey.combination(keyCode: 2, flags: [], keyName: "D") == nil, "a key without a modifier is refused")
+        check(DictationKey.combination(keyCode: 2, flags: [.function], keyName: "D") == nil, "fn alone does not make a combination")
+        check(DictationKey.combination(keyCode: 53, flags: [.command], keyName: "Esc") == nil, "Escape is never a dictation key")
+        check(DictationKey.combination(keyCode: 2, flags: [.command], keyName: nil) == nil, "a key without a name is refused")
+        check(DictationKey.modifierOnly(keyCode: 61)?.isModifierOnly == true, "a right Option key can be the dictation key alone")
+        check(DictationKey.modifierOnly(keyCode: 57) == nil, "Caps Lock cannot be the dictation key (it toggles)")
+        check(DictationKey.modifierOnly(keyCode: 0) == nil, "a letter key is not a modifier")
+        check(DictationKey.keyName(keyCode: 49, characters: " ") == "Space", "Space has the name Space")
+        check(DictationKey.keyName(keyCode: 2, characters: "d") == "D", "a typed letter is shown in upper case")
+        check(DictationKey.keyName(keyCode: 122, characters: nil) == "F1", "F1 has its own name")
+        check(DictationKey.keyName(keyCode: 0, characters: "\u{7F}") == nil, "a control character has no name")
+        if let combo {
+            check(combo.carbonModifiers == UInt32(controlKey) | UInt32(optionKey), "the Carbon mask keeps ⌃ and ⌥")
+        }
+        if let data = try? JSONEncoder().encode(combo), let back = try? JSONDecoder().decode(DictationKey.self, from: data) {
+            check(back == combo, "a saved dictation key loads back unchanged")
+        } else {
+            check(false, "a saved dictation key encodes and decodes")
+        }
+    }
+
+    /// Draws a sample of the bundled fonts to a PNG (DICTUM_FONT_SAMPLE=<path>), to check weights and Czech diacritics.
+    static func renderFontSample(to path: String) {
+        let lines: [(String, String, CGFloat, NSFont.Weight)] = [
+            ("Geist", "Schůzky · Přehled 104", 44, .bold),
+            ("Geist", "Žluťoučký kůň úpěl ďábelské ódy", 26, .semibold),
+            ("Inter", "Příliš žluťoučký kůň úpěl ďábelské ódy. 0123456789", 16, .regular),
+            ("Inter", "Spustit Notetaker · Minulé poznámky · Nastavení", 14, .semibold)
+        ]
+        let size = NSSize(width: 900, height: 260)
+        let image = NSImage(size: size, flipped: true) { _ in
+            NSColor.white.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            var y: CGFloat = 20
+            for (family, text, pointSize, weight) in lines {
+                let descriptor = NSFontDescriptor(fontAttributes: [
+                    .family: family,
+                    .traits: [NSFontDescriptor.TraitKey.weight: weight]
+                ])
+                let font = NSFont(descriptor: descriptor, size: pointSize) ?? .systemFont(ofSize: pointSize)
+                let label = "\(text)   [\(font.familyName ?? "?") \(font.fontName)]"
+                (label as NSString).draw(at: NSPoint(x: 20, y: y), withAttributes: [.font: font, .foregroundColor: NSColor.black])
+                y += pointSize * 1.5
+            }
+            return true
+        }
+        if let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: path))
+        }
+    }
+
+    /// Loudspeaker bleed (BleedGate): synthetic speech, the call played into the mic 0.3 s late.
+    static func bleedGate() {
+        func speech(_ seconds: Double, seed: UInt64, level: Float) -> [Float] {
+            var state = seed
+            func rnd() -> Float { state = state &* 6364136223846793005 &+ 1442695040888963407; return Float(Int64(bitPattern: state >> 11) % 2000) / 1000 - 1 }
+            var gate: Float = 0
+            return (0..<Int(seconds * 16_000)).map { i in
+                if i % 2_400 == 0 { gate = rnd() > -0.2 ? 1 : 0.02 }
+                return rnd() * level * gate
+            }
+        }
+        var system = speech(60, seed: 7, level: 0.1)
+        for i in 30 * 16_000..<40 * 16_000 { system[i] = 0 }
+        let lag = 4_800
+        var mic = [Float](repeating: 0, count: system.count)
+        for i in lag..<mic.count { mic[i] = system[i - lag] * 0.9 }
+        let me = speech(60, seed: 99, level: 0.25)
+        for i in 30 * 16_000..<40 * 16_000 { mic[i] += me[i] }
+        for i in 50 * 16_000..<55 * 16_000 { mic[i] += me[i] * 1.6 }
+        let a = BleedGate.analyse(mic: mic, system: system)
+        check(!a.lags.isEmpty && a.lags.allSatisfy { abs($0.lag + lag) <= 1_600 }, "bleed: the lag map finds the loudspeaker delay")
+        check(BleedGate.share(of: (2 * 16_000)..<(28 * 16_000), in: a.mask) > 0.9, "bleed: the call on the mic is bleed")
+        check(BleedGate.share(of: (31 * 16_000)..<(39 * 16_000), in: a.mask) < 0.1, "bleed: the user alone is not bleed")
+        check(BleedGate.share(of: (51 * 16_000)..<(54 * 16_000), in: a.mask) < 0.2, "bleed: the user over the call is not bleed")
+        check(BleedGate.analyse(mic: me, system: system).mask.allSatisfy { !$0 }, "bleed: with headphones nothing is bleed")
+        // 2 s of system audio lost at 50 s of a 120 s call: found after the drift too (lag map ±40 s).
+        let long = speech(120, seed: 11, level: 0.1)
+        var longMic = [Float](repeating: 0, count: long.count)
+        for i in lag..<long.count { longMic[i] = long[i - lag] * 0.9 }
+        var drifted = Array(long[0..<(50 * 16_000)]) + Array(long[(52 * 16_000)...])
+        drifted += [Float](repeating: 0, count: long.count - drifted.count)
+        check(BleedGate.share(of: (75 * 16_000)..<(110 * 16_000), in: BleedGate.analyse(mic: longMic, system: drifted).mask) > 0.8,
+              "bleed: found after the channels drifted apart")
+        // Live chunks: nothing is gated until the bleed level is known, then the call goes and the user stays.
+        let first = BleedGate.liveMask(chunk: Array(mic[(2 * 16_000)..<(12 * 16_000)]), system: system, start: 2 * 16_000, gainDB: nil)
+        check(!first.mask.contains(true) && first.reference.count >= 3, "bleed live: nothing gated before the level is learned")
+        let gain = BleedGate.liveGain(first.reference)
+        let later = BleedGate.liveMask(chunk: Array(mic[(14 * 16_000)..<(24 * 16_000)]), system: system, start: 14 * 16_000, gainDB: gain)
+        check(Double(later.mask.filter { $0 }.count) / Double(max(1, later.mask.count)) > 0.8, "bleed live: a loudspeaker chunk is silenced")
+        let alone = BleedGate.liveMask(chunk: Array(mic[(30 * 16_000)..<(40 * 16_000)]), system: system, start: 30 * 16_000, gainDB: gain)
+        check(!alone.mask.contains(true), "bleed live: the user alone is kept")
+        let over = BleedGate.liveMask(chunk: Array(mic[(48 * 16_000)..<(58 * 16_000)]), system: system, start: 48 * 16_000, gainDB: gain)
+        check(over.mask.count == 20 && over.mask[6..<12].filter { $0 }.count <= 1, "bleed live: the user over the call is kept")
+    }
+
+    /// System audio that skipped time is filled with silence, so both channels stay on one timeline.
+    static func captureGaps() {
+        func t(_ s: Double) -> CMTime { CMTime(seconds: s, preferredTimescale: 48_000) }
+        check(ScreenAudioCapture.gapSamples(expected: nil, actual: t(5)) == 0, "capture: the first buffer has no gap")
+        check(ScreenAudioCapture.gapSamples(expected: t(10), actual: t(10.05)) == 0, "capture: jitter is no gap")
+        check(ScreenAudioCapture.gapSamples(expected: t(10), actual: t(12)) == 32_000, "capture: 2 s lost become 2 s of silence")
+        check(ScreenAudioCapture.gapSamples(expected: t(10), actual: t(9)) == 0
+              && ScreenAudioCapture.gapSamples(expected: t(10), actual: t(400)) == 0, "capture: a clock that goes back or jumps is no gap")
+        check(Notetaker.diarizationDeadline(samples: 93 * 60 * 16_000) > 1_500 && Notetaker.diarizationDeadline(samples: 0) == 120,
+              "refine: the clustering deadline grows with the recording")
+    }
+
+    static func voicesAndChannels() {
+        func voice(_ seed: Float) -> [Float] { (0..<64).map { sin(Float($0) * seed) } }
+        let crowd = LiveVoices()
+        let labels = Set((0..<30).map { crowd.label(for: voice(Float($0) * 0.71 + 0.2), prefix: "Osoba", first: nil, named: []) })
+        check(labels.count <= LiveVoices.maxNumbered && labels.allSatisfy { $0.hasPrefix("Osoba ") }, "live: never more than six numbered voices")
+        check(SpeakerUnify.crossesChannels("Osoba 2", "Host 1") && SpeakerUnify.crossesChannels("Ostatní", "Osoba 1")
+              && !SpeakerUnify.crossesChannels("Host 3", "Jan Šebek") && !SpeakerUnify.crossesChannels("Host 1", "Host 2"),
+              "channels: Osoba is the mic, Host/Ostatní the call, names either")
+        typealias Line = SpeakerAttribution.Line
+        typealias Sample = SpeakingWatch.Sample
+        let lines = [Line(label: "Osoba 2", time: 10), Line(label: "Osoba 2", time: 20), Line(label: "Host 1", time: 30), Line(label: "Host 1", time: 40)]
+        let samples = [Sample(t: 10, names: ["Jan Šebek"]), Sample(t: 20, names: ["Jan Šebek"]),
+                       Sample(t: 30, names: ["Jitka Kolarova"]), Sample(t: 40, names: ["Jitka Kolarova"])]
+        let plan = SpeakerAttribution.plan(lines: lines, samples: samples, owner: nil)
+        check(plan.labels["Osoba 2"] == nil && plan.labels["Host 1"] == "Jitka Kolarova", "attribution: a microphone voice never gets a Teams name")
+        check(Notetaker.echoFlags([(isMe: false, time: 300, text: "Jo, hele, pochopil jsem"),
+                                   (isMe: true, time: 301, text: "Jo, hele, to jsem pochopil, proto jsem odepsal Petrovi hned ráno")]) == [true, true],
+              "echo: a short remote line does not remove the user's long line")
+    }
+
+    static func cleanupRules() {
+        check(TranscriptCleanup.isStockLine("Thank you.") && TranscriptCleanup.isStockLine("Thank you. Thank you.")
+              && TranscriptCleanup.isStockLine("Danke schön."), "stock lines are recognised")
+        check(!TranscriptCleanup.isStockLine("Thank you, Petře, pošli to.") && !TranscriptCleanup.isStockLine("Jo.")
+              && !TranscriptCleanup.isStockLine("Okay.") && !TranscriptCleanup.isStockLine("Čau."), "sentences, assent and greetings are no stock lines")
+        check(TranscriptCleanup.hasNoWords("- -") && TranscriptCleanup.hasNoWords("...") && !TranscriptCleanup.hasNoWords("1"), "lines without words")
+        let items: [(label: String, time: TimeInterval, text: String)] = [
+            (label: "Ostatní", time: 171, text: "Takže..."), (label: "Osoba 2", time: 171, text: "Takže"),
+            (label: "Ostatní", time: 220, text: "Okay."), (label: "Osoba 2", time: 221, text: "OK."),
+            (label: "Já", time: 300, text: "OK."), (label: "Host 1", time: 299, text: "OK."),
+            (label: "Osoba 1", time: 400, text: "Jo.")]
+        check(TranscriptCleanup.shortEchoes(items) == [1, 3], "short loudspeaker copies go; the user's OK and a lone Jo stay")
+        let call = """
+        # T
+
+        **Host 1** _00:10_: Dobře, tak to pošleme klientovi do pátku.
+
+        **Osoba 2** _00:11_: dobře tak to pošleme klientovi do pátku
+
+        **Ostatní** _02:51_: Takže...
+
+        **Osoba 2** _02:51_: Takže
+
+        **Ostatní** _03:51_: Thank you.
+
+        **Osoba 2** _03:57_: -
+
+        **Já** _04:00_: Jo, já to ještě projdu a pošlu ti to zítra.
+        """
+        let cleaned = TranscriptCleanup.clean(call)
+        check(cleaned.noise == 2 && cleaned.echo == 2 && cleaned.text.contains("projdu") && cleaned.text.contains("Takže...")
+              && cleaned.text.contains("klientovi do pátku.") && !cleaned.text.contains("Thank you") && !cleaned.text.contains("\n\n\n"),
+              "cleanup of a call: stock and empty lines, the loudspeaker copies go (\(cleaned.noise)/\(cleaned.echo))")
+        let english = "# T\n\n**Host 1** _00:10_: We will send the numbers tomorrow morning.\n\n**Host 2** _00:12_: Sounds good to me then.\n\n**Host 1** _00:14_: Thank you.\n"
+        check(TranscriptCleanup.clean(english).noise == 0, "an English meeting keeps its Thank you")
+        let englishCall = """
+        # T
+
+        **Host 2** _09:20_: We need to know how many messages we
+
+        **Ostatní** _09:25_: or how many
+
+        **Ostatní** _09:40_: Thank you.
+
+        **Osoba 1** _09:41_: *Loud noise* *Ladies* Thank you. Thank you.
+
+        **Host 1** _09:50_: *laughter* Okay, let's go on with the journeys today.
+
+        **Ostatní** _09:55_: Yeah.
+
+        **Host 1** _10:00_: Thank you.
+
+        **Já** _10:05_: Thank you, see you next week everybody.
+        """
+        let cleanedCall = TranscriptCleanup.clean(englishCall).text
+        check(!cleanedCall.contains("_09:40_") && !cleanedCall.contains("_09:41_"),
+              "an English call: Whisper's Thank you under Ostatní and Osoba N goes")
+        check(cleanedCall.contains("**Host 1** _10:00_: Thank you.") && cleanedCall.contains("Thank you, see you"),
+              "an English call: Thank you of a real voice stays")
+        check(cleanedCall.contains("**Host 1** _09:50_: Okay, let's go on"), "sound tags go, the speech stays")
+        check(cleanedCall.contains("how many messages we or how many") && !cleanedCall.contains("_09:25_"),
+              "a sentence cut into Ostatní goes back to the line it continues")
+        check(cleanedCall.contains("**Ostatní** _09:55_: Yeah."), "assent under Ostatní stays")
+        check(!TranscriptCleanup.continuesSentence(previous: "That is all for today.", next: "and then"),
+              "a finished sentence is not continued")
+        check(!TranscriptCleanup.continuesSentence(previous: "a jestli by třeba", next: "uh-huh"),
+              "a backchannel is not joined to the speaker's sentence")
+        check(!TranscriptCleanup.continuesSentence(previous: "ale neměl byt", next: "jo Thank you."),
+              "assent with thanks is not joined")
+        check(TranscriptCleanup.joinedSentence("Můžeš to udělat, jak jsi to", "jak jsi to měl.") == "Můžeš to udělat, jak jsi to měl.",
+              "words repeated at the seam are kept once")
+    }
+
+}

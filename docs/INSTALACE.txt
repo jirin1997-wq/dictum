@@ -1,0 +1,29 @@
+Dictum – jak nainstalovat
+
+1. Přetáhni Dictum.app do složky Aplikace (Applications).
+2. Otevři Dictum. macOS napíše, že aplikaci nejde ověřit, protože není z App Storu.
+   Zavři hlášku, otevři Nastavení systému → Soukromí a zabezpečení a dole klikni na „Přesto otevřít“.
+   Tohle je potřeba jen jednou.
+3. Dictum tě provede oprávněními:
+   - Mikrofon: kvůli diktování a nahrávání schůzek.
+   - Zpřístupnění (Accessibility): kvůli vkládání textu do jiných aplikací a čtení okna Teams.
+   - Nahrávání obrazovky a systémového zvuku: kvůli zvuku druhé strany hovoru (obraz se nenahrává).
+4. Přepis běží na tomto Macu. Model pro přepis řeči si Dictum stáhne sám při prvním spuštění.
+
+Souhrny a názvy schůzek (volitelné)
+- Stáhni Ollamu z https://ollama.com/download a nainstaluj ji.
+- V Dictu otevři Nastavení → Propojení a klikni na „Stáhnout model gemma3:4b“ (asi 3,3 GB, jednou).
+- Bez Ollamy Dictum funguje dál, souhrny jen skládá jednodušeji.
+
+Kalendář (volitelné)
+- Nastavení → Propojení → Kalendář Outlooku: vlož odkaz ICS z Outlooku na webu, nebo povol Kalendář macOS.
+  Schůzky se pak jmenují podle kalendáře.
+
+Aktualizace
+- Dictum jednou denně zkontroluje novou verzi a nabídne „Nainstalovat“. Schůzky, hlasy i nastavení zůstanou.
+- Ručně: Nastavení → Obecné → Aktualizace → Zkontrolovat teď.
+
+Soukromí
+- Nahrávky, přepisy a hlasy zůstávají na tomto Macu (~/Library/Application Support/Dictum).
+- Nic se neodesílá, pokud sám nezapneš Claude pro souhrny.
+- Než začneš schůzku nahrávat, řekni to ostatním účastníkům.

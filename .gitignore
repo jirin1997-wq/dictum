@@ -1,0 +1,14 @@
+# Build output
+.build/
+build/
+Vendor/FluidAudio/.build/
+*.dSYM
+.swiftpm/
+DerivedData/
+
+# Local backups and scratch copies
+*.orig
+*.bak
+
+# macOS
+.DS_Store

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.jirinovak.dictum</string>
+	<key>CFBundleName</key>
+	<string>Dictum</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1</string>
+	<key>CFBundleVersion</key>
+	<string>0.1</string>
+	<key>DictumUpdateRepo</key>
+	<string>jirin1997-wq/dictum</string>
+	<key>LSUIElement</key>
+	<false/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Dictum čte názvy dnešních schůzek z kalendáře, aby pojmenoval nahrávku. Data zůstávají na Macu.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dictum nahrává hlas pro lokální přepis. Nic neodesílá ven.</string>
+</dict>
+</plist>
