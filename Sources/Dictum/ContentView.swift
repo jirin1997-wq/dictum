@@ -160,6 +160,7 @@ struct ContentView: View {
 
 struct Sidebar: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var updates = UpdateChecker.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -207,10 +208,40 @@ struct Sidebar: View {
                     .padding(.bottom, 8)
                 sidebarRow(.settings)
                 sidebarRow(.help)
+                versionLabel
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
+    }
+
+    /// The installed version under the last row ("Verze 0.1"), with a note when a newer one is out. A click opens
+    /// Settings → Obecné, where the updates are.
+    private var versionLabel: some View {
+        Button {
+            UserDefaults.standard.set(PreferencesView.Category.general.rawValue, forKey: "preferencesCategory")
+            model.section = .settings
+        } label: {
+            HStack(spacing: 6) {
+                Text(L10n.f("Verze %@", UpdateChecker.currentVersion))
+                    .foregroundStyle(.secondary)
+                if let release = updates.available {
+                    Text(L10n.f("nová %@", release.version))
+                        .font(.fig(11, .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Theme.accent))
+                }
+            }
+            .font(.fig(12))
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.t("Verze aplikace a aktualizace"))
     }
 
     /// Custom row, so the selection uses the app palette instead of the system accent colour.

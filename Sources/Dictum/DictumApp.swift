@@ -237,6 +237,14 @@ struct DictumApp: App {
                 model.openSettings()
             }
             Divider()
+            // Which version runs, and the newer one when it is out (UpdateChecker).
+            Text(L10n.f("Dictum %@", UpdateChecker.currentVersion))
+            if let release = UpdateChecker.shared.available {
+                Button(L10n.f("Nainstalovat verzi %@", release.version)) {
+                    Task { await model.installUpdate(release) }
+                }
+            }
+            Divider()
             Button(L10n.t("Ukončit Dictum")) {
                 NSApp.terminate(nil)
             }
