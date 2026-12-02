@@ -262,7 +262,10 @@ enum L10n {
 
         // Dictation
         ("Poslouchám…", "Listening…"),
-        ("Podrž klávesy a mluv", "Hold the key and speak"),
+        ("Podrž klávesu a mluv", "Hold the key and speak"),
+        ("Dvakrát stiskni a mluv", "Double-press and speak"),
+        ("Stiskni a mluv", "Press and speak"),
+        ("Nastav klávesu pro diktování v Nastavení", "Set a dictation key in Settings"),
         ("Text se vloží do aktivní aplikace. Běží offline, jazyk se pozná sám (CZ, EN, DE).", "Text is inserted into the active app. Runs offline, the language is detected automatically (CZ, EN, DE)."),
         ("Poslední diktování", "Last dictation"),
         ("Zatím nic.", "Nothing yet."),

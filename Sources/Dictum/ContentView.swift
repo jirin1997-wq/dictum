@@ -388,17 +388,30 @@ struct DictationView: View {
 
     // MARK: - Hero
 
+    /// The dictation key as set in Settings → Obecné (it was always drawn as ⌥ Space, 2026-12-02): the hold-to-talk key,
+    /// else the hands-free one ("2×" for a double tap).
+    static func dictationShortcut(_ bindings: [ShortcutBinding] = ShortcutStore.load()) -> (hint: String, caps: [String]) {
+        if let hold = bindings.first(where: { $0.action == .pushToTalk }) {
+            return (L10n.t("Podrž klávesu a mluv"), [hold.key.label])
+        }
+        if let free = bindings.first(where: { $0.action == .handsFree }) {
+            return (free.doubleTap ? L10n.t("Dvakrát stiskni a mluv") : L10n.t("Stiskni a mluv"),
+                    (free.doubleTap ? ["2×"] : []) + [free.key.label])
+        }
+        return (L10n.t("Nastav klávesu pro diktování v Nastavení"), [])
+    }
+
     private var heroCard: some View {
         VStack(spacing: 18) {
             Spacer(minLength: 0)
             orb
             Waveform(active: model.isDictating, height: 40)
-            Text(model.isDictating ? L10n.t("Poslouchám…") : L10n.t("Podrž klávesy a mluv"))
+            let shortcut = Self.dictationShortcut()
+            Text(model.isDictating ? L10n.t("Poslouchám…") : shortcut.hint)
                 .font(.fig(20, .semibold))
                 .contentTransition(.opacity)
             HStack(spacing: 8) {
-                KeyCap(label: "⌥")
-                KeyCap(label: "Space")
+                ForEach(shortcut.caps, id: \.self) { KeyCap(label: $0) }
             }
             Text(L10n.t("Text se vloží do aktivní aplikace. Běží offline, jazyk se pozná sám (CZ, EN, DE)."))
                 .font(.fig(13))

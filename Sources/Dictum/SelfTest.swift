@@ -62,6 +62,7 @@ enum SelfTest {
         summaryInput()
         calendarRules()
         sharingRules()
+        dictationShortcutLabel()
         speakerUnify()
         writingFeatures()
         audioImport()
@@ -177,6 +178,15 @@ enum SelfTest {
               "naming a mixed voice by hand renames the transcript but does not learn it")
         check(AppModel.mayLearnNamedVoice(unit([0, 0, 0, 1]), name: "Nový Člověk", profiles: [roman, simona], user: me),
               "naming a new person by hand saves their voice")
+    }
+
+    static func dictationShortcutLabel() {
+        let rightOption = DictationKey(keyCode: 61, modifiers: 0, keyName: nil)
+        let shown = DictationView.dictationShortcut([ShortcutBinding(action: .handsFree, key: rightOption, doubleTap: true),
+                                                     ShortcutBinding(action: .pushToTalk, key: rightOption)])
+        check(shown.caps == [rightOption.label] && !shown.caps.contains("Space"), "the dictation page shows the key set in Settings")
+        check(DictationView.dictationShortcut([ShortcutBinding(action: .handsFree, key: rightOption, doubleTap: true)]).caps.first == "2×",
+              "hands-free only: the double tap is shown")
     }
 
     static func sharingRules() {
