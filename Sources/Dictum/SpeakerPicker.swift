@@ -248,3 +248,22 @@ struct SpeakerSuggestionList: View {
         }
     }
 }
+
+/// The ready-made targets in a speaker's menu.
+enum SpeakerMenus {
+    /// "Stejný člověk jako": "Já" first when the user speaks in the meeting, then the named speakers that are not
+    /// already offered as Teams participants. Never the label itself.
+    static func samePerson(label: String, meSpeaks: Bool, named: [String], people: [String]) -> [String] {
+        unique((meSpeaks ? ["Já"] : []) + named.filter { !people.contains($0) }, without: label)
+    }
+
+    /// "Sloučit s": "Já" when they speak, the named speakers, then the other labels of the meeting. Never the label itself.
+    static func mergeTargets(label: String, meSpeaks: Bool, named: [String], others: [String]) -> [String] {
+        unique((meSpeaks ? ["Já"] : []) + named + others, without: label)
+    }
+
+    private static func unique(_ names: [String], without label: String) -> [String] {
+        var seen = Set([label])
+        return names.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+}

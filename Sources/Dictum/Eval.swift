@@ -3,7 +3,8 @@ import Foundation
 /// Measures transcription and speaker labelling on a recording with known content.
 /// Runs the same code as a real meeting, without a microphone and without touching the user's data:
 ///
-///     DICTUM_EVAL=<meeting.wav> DICTUM_EVAL_MODE=live|refine [DICTUM_EVAL_PROFILE=<my-voice.wav>] Dictum
+///     DICTUM_EVAL=<meeting.wav> DICTUM_EVAL_MODE=live|refine [DICTUM_EVAL_PROFILE=<my-voice.wav>
+///         | DICTUM_EVAL_PROFILE_JSON=<voice-profile.json copy>] Dictum
 ///
 /// The WAV uses the app's own layout (left = microphone, right = system audio).
 /// Prints the transcript between EVAL-BEGIN and EVAL-END, one "speaker|mm:ss|text" line each.
@@ -35,6 +36,11 @@ enum EvalHarness {
            let dominant = result.seconds.max(by: { $0.value < $1.value }),
            let embedding = result.embeddings[dominant.key] {
             profile = VoiceProfile(embedding: embedding, seconds: dominant.value)
+        }
+        // DICTUM_EVAL_PROFILE_JSON=<path>: a voice profile saved as JSON (a copy of voice-profile.json in a scratch
+        // folder). The app's own profile is never read here: Application Support does not follow a fake HOME.
+        if let json = environment["DICTUM_EVAL_PROFILE_JSON"] {
+            profile = (try? Data(contentsOf: URL(fileURLWithPath: json))).flatMap { try? JSONDecoder().decode(VoiceProfile.self, from: $0) }
         }
         print("EVAL-PROFILE \(profile == nil ? "none" : "loaded")")
 

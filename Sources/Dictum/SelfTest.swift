@@ -91,6 +91,8 @@ enum SelfTest {
         recordingCounter()
         speakerPickAndMove()
         micOnlyVoices()
+        mergeIntoMe()
+        micUnitLabels()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1031,6 +1033,157 @@ enum SelfTest {
         }
         let later = SpeakerUnify.mergeSameVoices(transcript: file)
         check(later.contains { $0.from == "Host 5" && $0.into == "Host 4" }, "a stale sample does not block other merges")
+    }
+
+    /// Merging a speaker into "Já" or into another named speaker: lines, samples, menus.
+    static func mergeIntoMe() {
+        let me: [Float] = [1, 0, 0], caller: [Float] = [0, 1, 0], jan: [Float] = [0, 0, 1]
+        // Into "Já": the user's sample stays even when the merged voice is longer; the other voice is dropped.
+        let samples = [SpeakerSample(label: "Já", embedding: me, seconds: 20),
+                       SpeakerSample(label: "Osoba 4", embedding: caller, seconds: 90),
+                       SpeakerSample(label: "Tomáš Krejčí", embedding: jan, seconds: 30)]
+        let intoMe = SpeakerUnify.mergedSamples(samples, from: "Osoba 4", into: "Já")
+        check(intoMe.count == 2 && intoMe.first { $0.label == "Já" }?.embedding == me && !intoMe.contains { $0.label == "Osoba 4" },
+              "merge into Já keeps the user's own sample, never the other voice")
+        // Without a sample of "Já" the merged voice still does not become the user's.
+        let noOwn = SpeakerUnify.mergedSamples(Array(samples.dropFirst()), from: "Osoba 4", into: "Já")
+        check(!noOwn.contains { $0.label == "Já" } && noOwn.count == 1, "merge into Já without an own sample adds none")
+        // A named speaker into "Já" too.
+        let namedIntoMe = SpeakerUnify.mergedSamples(samples, from: "Tomáš Krejčí", into: "Já")
+        check(namedIntoMe.map(\.label).sorted() == ["Osoba 4", "Já"].sorted() && namedIntoMe.first { $0.label == "Já" }?.seconds == 20,
+              "a named speaker merged into Já leaves the user's sample")
+        // Named into named: the longest sample of the two stays, once.
+        let named = SpeakerUnify.mergedSamples(samples + [SpeakerSample(label: "Petr Novák", embedding: caller, seconds: 10)],
+                                               from: "Petr Novák", into: "Tomáš Krejčí")
+        check(named.filter { $0.label == "Tomáš Krejčí" }.count == 1 && named.first { $0.label == "Tomáš Krejčí" }?.seconds == 30
+              && !named.contains { $0.label == "Petr Novák" }, "named into named keeps the longest sample once")
+
+        // The transcript file: "Osoba 4" lines become "Já", the sidecar keeps the user's sample.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-selftest-\(UUID().uuidString).md")
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: SpeakerSample.sidecarURL(for: file))
+        }
+        try? "# T\n\n**Já** _00:01_: a\n\n**Osoba 4** _00:02_: b\n\n**Osoba 44** _00:03_: c\n".write(to: file, atomically: true, encoding: .utf8)
+        if let data = try? JSONEncoder().encode(samples) { try? data.write(to: SpeakerSample.sidecarURL(for: file)) }
+        let done = SpeakerUnify.merge("Osoba 4", into: "Já", transcript: file)
+        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let saved = (try? Data(contentsOf: SpeakerSample.sidecarURL(for: file)))
+            .flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+        check(done && text.contains("**Já** _00:02_: b") && text.contains("**Osoba 44** _00:03_: c") && !text.contains("**Osoba 4**"),
+              "merge into Já relabels only that speaker's lines")
+        check(saved.first { $0.label == "Já" }?.embedding == me && saved.count == 2, "the sidecar keeps Já's own sample after a merge")
+        check(SpeakerUnify.merge("Tomáš Krejčí", into: "Já", transcript: file) == false, "a label without lines changes nothing")
+
+        // Menus: "Já" first under "Same person as" when the user speaks, named speakers in "Merge with", never the label.
+        check(SpeakerMenus.samePerson(label: "Osoba 4", meSpeaks: true, named: ["Tomáš Krejčí"], people: []) == ["Já", "Tomáš Krejčí"],
+              "same person as offers Já first")
+        check(SpeakerMenus.samePerson(label: "Osoba 4", meSpeaks: false, named: ["Tomáš Krejčí"], people: ["Tomáš Krejčí"]).isEmpty,
+              "Já is not offered when the user does not speak")
+        check(SpeakerMenus.mergeTargets(label: "Osoba 4", meSpeaks: true, named: ["Tomáš Krejčí"], others: ["Osoba 2", "Osoba 4"])
+              == ["Já", "Tomáš Krejčí", "Osoba 2"], "merge with lists Já, named and other labels, never itself")
+        check(SpeakerMenus.mergeTargets(label: "Tomáš Krejčí", meSpeaks: true, named: ["Tomáš Krejčí", "Petr Novák"], others: ["Osoba 1"])
+              == ["Já", "Petr Novák", "Osoba 1"], "a named speaker can merge into Já or another named speaker")
+        check(AppModel.isOwnerName("Já", owner: "Jana Dvořáková") && AppModel.isOwnerName(" ja ", owner: "")
+              && AppModel.isOwnerName("Jana Dvorakova", owner: "Jana Dvořáková") && !AppModel.isOwnerName("Jana", owner: "Jana Dvořáková")
+              && !AppModel.isOwnerName("", owner: ""), "Já or the user's full name is the user (a merge into Já, never a saved voice)")
+    }
+
+    /// Live labels of microphone speech units in a phone call (mic only).
+    static func micUnitLabels() {
+        // Whisper's segments go to the speech stretch they overlap most; one in a pause to the nearest stretch.
+        let units = [0..<48_000, 64_000..<112_000, 128_000..<160_000]     // 0–3 s, 4–7 s, 8–10 s
+        let owners = Notetaker.unitOwners([(start: 0.2, end: 2.9), (start: 2.8, end: 6.5), (start: 7.1, end: 7.4),
+                                           (start: 8.1, end: 12.0)], units: units)
+        check(owners == [0, 1, 1, 2], "segments go to the stretch they overlap most, else the nearest")
+        check(Notetaker.unitOwners([(start: 0, end: 1)], units: []) == [0], "no stretches: everything is the one chunk")
+
+        // A voice close to the profile without matching it stays the user's only when nothing else is closer.
+        check(MicOnlyLabels.isMine(similarity: 0.5, others: [0.3]) && !MicOnlyLabels.isMine(similarity: 0.5, others: [0.6])
+              && !MicOnlyLabels.isMine(similarity: 0.42, others: []), "a near-profile voice is mine only above the floor and ahead")
+
+        // Phone call: the user at −25 dB, the caller from the loudspeaker at −40 dB.
+        var labels = MicOnlyLabels()
+        check(labels.label(seconds: 1.0, level: -30, voice: nil) == "Já", "before any voice is known a short stretch keeps the user")
+        _ = labels.label(seconds: 4, level: -25, voice: "Já")
+        _ = labels.label(seconds: 5, level: -40, voice: "Osoba 1")
+        _ = labels.label(seconds: 3, level: -26, voice: "Já")
+        check(labels.mainOther?.label == "Osoba 1", "the caller is the main other voice")
+        check(labels.label(seconds: 1.2, level: -41, voice: nil) == "Osoba 1", "a short quiet stretch is the caller")
+        check(labels.label(seconds: 1.2, level: -24, voice: nil) == "Já", "a short loud stretch is the user")
+        check(labels.label(seconds: 1.2, level: -32.5, voice: nil) == "Já", "halfway between the two the previous speaker goes on")
+        _ = labels.label(seconds: 2, level: -40, voice: "Osoba 1")
+        check(labels.label(seconds: 1.0, level: nil, voice: nil) == "Osoba 1", "no level: the previous speaker goes on")
+        // Levels too close to tell (a room): the previous speaker.
+        var room = MicOnlyLabels()
+        _ = room.label(seconds: 4, level: -25, voice: "Já")
+        _ = room.label(seconds: 4, level: -28, voice: "Osoba 1")
+        check(room.label(seconds: 1, level: -25, voice: nil) == "Osoba 1", "voices close in level: the previous speaker goes on")
+
+        // LiveVoices in a phone call: a voice 0.45–0.6 close joins the voice heard before, a new short voice opens nothing.
+        let voices = LiveVoices()
+        let caller: [Float] = [1, 0, 0]
+        check(voices.label(for: caller, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 1.8)) == nil,
+              "a new voice under 3 s opens no label in a phone call")
+        check(voices.label(for: caller, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 4)) == "Osoba 1",
+              "a new voice of 3 s or more gets a label")
+        let drifted: [Float] = [0.5, 0.85, 0]    // cosine ≈ 0.51 to the caller
+        check(voices.label(for: drifted, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 5)) == "Osoba 1",
+              "a voice 0.45–0.6 close joins the caller in a phone call")
+        // A drifted caller voice (0.3–0.45) joins the voice its level points to instead of opening a label of its own.
+        let far: [Float] = [0.35, 0.94, 0]       // cosine ≈ 0.35 to the first caller voice
+        let byLevel = LiveVoices()
+        _ = byLevel.label(for: caller, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 4))
+        check(byLevel.label(for: far, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 4, levelSide: "Osoba 1")) == "Osoba 1",
+              "a drifted voice joins the voice its level points to")
+        check(byLevel.label(for: [0, 0, 1], prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 4, levelSide: "Osoba 1")) == "Osoba 2",
+              "a different voice opens its own label even when its level fits")
+        var picks = MicOnlyLabels()
+        check(picks.levelPick(-40) == nil, "no level pick before both voices are known")
+        _ = picks.label(seconds: 4, level: -25, voice: "Já")
+        _ = picks.label(seconds: 4, level: -42, voice: "Osoba 1")
+        check(picks.levelPick(-41) == "Osoba 1" && picks.levelPick(-26) == "Já" && picks.levelPick(-33.5) == nil,
+              "the level points to the caller, the user, or neither")
+        // The voice's verdict. A colleague near the user's voice (0.47) who is a saved person keeps their name, even
+        // before any other voice has a label; a stretch whose level points to the caller is never "Já" by the floor.
+        let colleague: [Float] = [0, 1, 0]
+        let saved = [SpeakerProfile(name: "Petr Novák", embedding: colleague, seconds: 30)]
+        check(MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.47, others: saved.map { cosine($0.embedding, colleague) },
+                                    savedPerson: SpeakerProfile.best(for: colleague, in: saved) != nil, levelSide: nil) == .other
+              && LiveVoices().label(for: colleague, prefix: "Osoba", first: nil, named: saved, cautious: .init(seconds: 2)) == "Petr Novák",
+              "a saved person near the user's voice gets their name, not Já")
+        check(MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.47, others: [], savedPerson: false, levelSide: nil) == .mine,
+              "a near-profile voice with nothing closer is the user's")
+        check(MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.5, others: [0.3], savedPerson: false, levelSide: "Osoba 1") == .other,
+              "a near-profile voice at the caller's level is not Já by the floor")
+        check(MicOnlyLabels.verdict(matchesProfile: true, similarity: 0.7, others: [0.3], savedPerson: true, levelSide: "Osoba 1") == .mine,
+              "a voice matching the profile is always the user's")
+        check(MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.4, others: [0.56], savedPerson: false, levelSide: "Já") == .byLevel
+              && MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.4, others: [0.56], savedPerson: false, levelSide: nil) == .other
+              && MicOnlyLabels.verdict(matchesProfile: false, similarity: 0.4, others: [0.7], savedPerson: false, levelSide: "Já") == .other,
+              "a voice near the profile at the user's level goes by the level, unless another voice matches it")
+        // A saved person close (0.5) to a numbered voice keeps their name instead of joining it.
+        let mixed = LiveVoices()
+        _ = mixed.label(for: caller, prefix: "Osoba", first: nil, named: [], cautious: .init(seconds: 4))
+        let petr: [Float] = [0.5, 0.866, 0]          // cosine 0.5 to the caller
+        check(mixed.label(for: petr, prefix: "Osoba", first: nil, named: [SpeakerProfile(name: "Petr Novák", embedding: petr, seconds: 30)],
+                          cautious: .init(seconds: 4, levelSide: "Osoba 1")) == "Petr Novák",
+              "a saved person does not join a numbered voice below the match threshold")
+        // The level join only while one other voice is known and the stretch sits at its level.
+        var call = MicOnlyLabels()
+        _ = call.label(seconds: 4, level: -25, voice: "Já")
+        _ = call.label(seconds: 4, level: -42, voice: "Osoba 1")
+        check(call.levelJoinSide(-41, voices: ["Osoba 1"]) == "Osoba 1", "a phone call: the level join points to the caller")
+        check(call.levelJoinSide(-41, voices: ["Osoba 1", "Osoba 2"]) == "Osoba 1", "a stray short voice does not stop the level join")
+        _ = call.label(seconds: 20, level: -42, voice: "Osoba 1")
+        _ = call.label(seconds: 12, level: -36, voice: "Osoba 2")
+        check(call.levelJoinSide(-41, voices: ["Osoba 1", "Osoba 2"]) == nil, "a second voice with real speech (a room): no level join")
+        check(call.levelJoinSide(-37.5, voices: ["Osoba 1"]) == nil, "a stretch off the caller's level: no level join")
+        check(call.levelJoinSide(-26, voices: ["Osoba 1"]) == nil, "the user's level: no level join")
+        let strict = LiveVoices()
+        _ = strict.label(for: caller, prefix: "Osoba", first: nil, named: [])
+        check(strict.label(for: drifted, prefix: "Osoba", first: nil, named: []) == "Osoba 2",
+              "without caution (Teams call) the same voice opens a new label, as before")
     }
 
     static func writingFeatures() {

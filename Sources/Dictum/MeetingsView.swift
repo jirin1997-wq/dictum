@@ -1036,8 +1036,11 @@ struct MeetingsView: View {
                 FlowLayout(spacing: 8, lineSpacing: 8) {
                     // The user first: how much of the meeting was their own speech.
                     if mine > 0 { myChip(share: mine) }
+                    // Merge targets: the other named speakers first, then the unnamed labels of this meeting.
+                    let unnamed = AppModel.orderedSpeakers(model.entries).filter(SpeakerNaming.isGeneric)
                     ForEach(labels, id: \.self) { label in
-                        speakerChip(label: label, people: people, suggestion: suggested[label], others: labels.filter { $0 != label },
+                        speakerChip(label: label, people: people, suggestion: suggested[label],
+                                    others: labels.filter { $0 != label } + unnamed,
                                     share: speechShare(of: label))
                     }
                 }
@@ -1089,71 +1092,101 @@ struct MeetingsView: View {
         .help(L10n.t("Kolik z řeči ve schůzce jsi mluvil ty"))
     }
 
-    /// One speaker in the strip, in the speaker's bubble colour. Click for the name menu; a suggested name
-    /// (Teams participant or introduction) shows next to it with a check to accept it.
+    /// One speaker in the strip, in the speaker's bubble colour. A click turns the name into the same name field as on
+    /// the unnamed chips ("Kdo mluvil?"): type another name, or pick another speaker of this meeting (a merge), a
+    /// participant or a saved voice. Right click keeps "Jiné jméno…", the colour and a merge. A suggested name (Teams
+    /// participant or introduction) shows next to it with a check to accept it.
     @ViewBuilder
     private func speakerChip(label: String, people: [String], suggestion: String?, others: [String], share: Double) -> some View {
         let tint = TranscriptBubble.color(for: label)
+        let key = "chip:" + label
+        // Read once per render (it loads the Teams participants), for the field and its list.
+        let suggestions = nameDrafts.editing == key ? model.speakerSuggestions(for: label) : []
+        let pick: (SpeakerSuggestion) -> Void = { picked in
+            guard nameDrafts.editing == key else { return }
+            nameDrafts.editing = nil
+            model.pickSpeaker(label: label, picked)
+        }
         HStack(spacing: 4) {
-            Menu {
-                if let suggestion {
-                    Button(L10n.f("%@ (návrh)", suggestion)) { model.nameSpeaker(label: label, name: suggestion) }
-                    Divider()
+            if nameDrafts.editing == key {
+                // The field alone in the row; its list goes under the row (`FlowBelowPrevious`), so the next chips
+                // stay right beside the field.
+                SpeakerNameEditor(label: label, tint: tint, suggestions: suggestions,
+                                  dotSize: 7, fontSize: 12, fieldWidth: 160, showsList: false, rename: { result in
+                    // Already closed by a pick from the list: the field only lost focus.
+                    guard nameDrafts.editing == key else { return }
+                    renameFromField(label: label, key: key, value: result)
+                }, pick: pick)
+                .padding(.vertical, 2)
+            } else {
+                Button {
+                    nameDrafts.editing = key
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(tint).frame(width: 7, height: 7)
+                        Text(label)
+                            .font(.fig(12, .semibold))
+                            .foregroundStyle(tint)
+                        // Share of the speech, as on the unnamed chips above.
+                        Text(L10n.f("%d %%", max(1, Int((share * 100).rounded()))))
+                            .font(.fig(11))
+                            .foregroundStyle(.secondary)
+                        if let suggestion {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text(suggestion)
+                                .font(.fig(12, .medium))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(tint.opacity(0.14)))
+                    .contentShape(Capsule())
                 }
-                ForEach(people.filter { $0 != suggestion }, id: \.self) { name in
-                    Button(name) { model.nameSpeaker(label: label, name: name) }
-                }
-                if !people.isEmpty { Divider() }
-                Button(L10n.t("Jiné jméno…")) { SpeakerDialogState.shared.ask(label: label) }
-                colorMenu(label)
-                if !others.isEmpty {
-                    Divider()
-                    Menu(L10n.t("Sloučit s")) {
-                        ForEach(others, id: \.self) { other in
-                            Button(other) { model.mergeSpeaker(label: label, into: other) }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(L10n.t("Klikni a přepiš jméno. Pravým tlačítkem změníš barvu nebo sloučíš."))
+                .contextMenu {
+                    if let suggestion {
+                        Button(L10n.f("%@ (návrh)", suggestion)) { model.nameSpeaker(label: label, name: suggestion) }
+                        Divider()
+                    }
+                    ForEach(people.filter { $0 != suggestion && $0 != label }, id: \.self) { name in
+                        Button(name) { model.nameSpeaker(label: label, name: name) }
+                    }
+                    if !people.isEmpty { Divider() }
+                    Button(L10n.t("Jiné jméno…")) { SpeakerDialogState.shared.ask(label: label) }
+                    colorMenu(label)
+                    let meSpeaks = model.entries.contains { $0.speaker == "Já" }
+                    let targets = SpeakerMenus.mergeTargets(label: label, meSpeaks: meSpeaks, named: others, others: [])
+                    if !targets.isEmpty {
+                        Divider()
+                        Menu(L10n.t("Sloučit s")) {
+                            ForEach(targets, id: \.self) { other in
+                                Button(other) { model.mergeSpeaker(label: label, into: other) }
+                            }
                         }
                     }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(tint).frame(width: 7, height: 7)
-                    Text(label)
-                        .font(.fig(12, .semibold))
-                        .foregroundStyle(tint)
-                    // Share of the speech, as on the unnamed chips above.
-                    Text(L10n.f("%d %%", max(1, Int((share * 100).rounded()))))
-                        .font(.fig(11))
-                        .foregroundStyle(.secondary)
-                    if let suggestion {
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Text(suggestion)
-                            .font(.fig(12, .medium))
-                            .foregroundStyle(.primary)
+                if let suggestion {
+                    Button {
+                        model.nameSpeaker(label: label, name: suggestion)
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(tint)
                     }
+                    .buttonStyle(.plain)
+                    .help(L10n.f("Pojmenovat %@ jako %@", label, suggestion))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(tint.opacity(0.14)))
-                .contentShape(Capsule())
             }
-            // Button menu style keeps the custom label (colour, dot); the borderless style drew it plain.
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            if let suggestion {
-                Button {
-                    model.nameSpeaker(label: label, name: suggestion)
-                } label: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(tint)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.f("Pojmenovat %@ jako %@", label, suggestion))
-            }
+        }
+        if nameDrafts.editing == key {
+            SpeakerSuggestionList(label: label, suggestions: suggestions, pick: pick)
+                .padding(.leading, 7 + 8)
+                .layoutValue(key: FlowBelowPrevious.self, value: true)
         }
     }
 
@@ -1211,19 +1244,24 @@ struct MeetingsView: View {
         let tint = TranscriptBubble.color(for: speaker.label)
         let key = "chip:" + speaker.label
         if nameDrafts.editing == key {
-            // The same picker as the name above a transcript line: type a name, or pick another speaker of this
-            // meeting (merge), a participant or a saved voice.
-            SpeakerNameEditor(label: speaker.label, tint: tint, suggestions: model.speakerSuggestions(for: speaker.label),
-                              dotSize: 6, fontSize: 12, fieldWidth: 150, rename: { result in
-                // Already closed by a pick from the list: the field only lost focus.
-                guard nameDrafts.editing == key else { return }
-                renameFromField(label: speaker.label, key: key, value: result)
-            }, pick: { suggestion in
+            let suggestions = model.speakerSuggestions(for: speaker.label)
+            let pick: (SpeakerSuggestion) -> Void = { suggestion in
                 guard nameDrafts.editing == key else { return }
                 nameDrafts.editing = nil
                 model.pickSpeaker(label: speaker.label, suggestion)
-            })
+            }
+            // The same picker as the name above a transcript line: type a name, or pick another speaker of this
+            // meeting (merge), a participant or a saved voice. The list goes under the row (`FlowBelowPrevious`).
+            SpeakerNameEditor(label: speaker.label, tint: tint, suggestions: suggestions,
+                              dotSize: 6, fontSize: 12, fieldWidth: 150, showsList: false, rename: { result in
+                // Already closed by a pick from the list: the field only lost focus.
+                guard nameDrafts.editing == key else { return }
+                renameFromField(label: speaker.label, key: key, value: result)
+            }, pick: pick)
             .padding(.vertical, 2)
+            SpeakerSuggestionList(label: speaker.label, suggestions: suggestions, pick: pick)
+                .padding(.leading, 6 + 8)
+                .layoutValue(key: FlowBelowPrevious.self, value: true)
         } else {
             Button {
                 nameDrafts.editing = key
@@ -1282,7 +1320,9 @@ struct MeetingsView: View {
         ForEach(people.filter { $0 != suggestion }, id: \.self) { name in
             Button(name) { model.nameSpeaker(label: label, name: name) }
         }
-        let same = named.filter { !people.contains($0) }
+        // The user first when they speak in this meeting: a voice the recognizer split off them is merged back.
+        let meSpeaks = model.entries.contains { $0.speaker == "Já" }
+        let same = SpeakerMenus.samePerson(label: label, meSpeaks: meSpeaks, named: named, people: people)
         if !same.isEmpty {
             Divider()
             Section(L10n.t("Stejný člověk jako")) {
@@ -1291,10 +1331,11 @@ struct MeetingsView: View {
                 }
             }
         }
-        if !others.isEmpty {
+        let targets = SpeakerMenus.mergeTargets(label: label, meSpeaks: meSpeaks, named: named, others: others)
+        if !targets.isEmpty {
             Divider()
             Menu(L10n.t("Sloučit s")) {
-                ForEach(others, id: \.self) { other in
+                ForEach(targets, id: \.self) { other in
                     Button(other) { model.mergeSpeaker(label: label, into: other) }
                 }
             }

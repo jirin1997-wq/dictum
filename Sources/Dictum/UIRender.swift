@@ -207,6 +207,39 @@ enum UIRender {
                 }
                 .padding(24)
                 .background(Theme.canvas))
+            // A made-up meeting (written to the temporary folder, nothing of the user's is read) on its transcript tab,
+            // with the named chip "Tomáš Krejčí" in "Mluvčí v této schůzce" open as a name field with the picker.
+            case "speaker-strip-rename":
+                let folder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                let url = folder.appendingPathComponent("schuzka-2026-12-03_10-00 Render.md")
+                let transcript = """
+                # Plánování kampaně · 3. 12. 2026 10:00
+
+                **Já** _00:01_: Dobrý den, můžeme začít s plánem na první čtvrtletí.
+
+                **Tomáš Krejčí** _00:06_: Ahoj, mám připravená čísla z kampaně.
+
+                **Osoba 4** _00:12_: Já bych k tomu doplnil výsledky newsletteru.
+
+                **Simona Horáková** _00:20_: Díky, to se hodí do souhrnu.
+
+                **Tomáš Krejčí** _00:31_: Otevíranost byla 41 procent, proklik 6.
+
+                **Já** _00:40_: Super, pošlu to dál.
+
+                """
+                try? transcript.write(to: url, atomically: true, encoding: .utf8)
+                let meeting = AppModel.MeetingFile(url: url, date: Date(), heading: "Plánování kampaně")
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                model.previewModelReady()
+                model.previewSpeakerProfiles(["Petra Malá", "Tomáš Veselý"])
+                model.meetings = [meeting]
+                model.section = .meetings
+                model.selected = meeting
+                MeetingDetailTab.shared.select(.transcript, for: url)
+                SpeakerNameDrafts.shared.editing = "chip:Tomáš Krejčí"
+                SpeakerPickerState.shared.highlight = 0
+                part = AnyView(MeetingsView(model: model))
             // The feedback sheet with sample text, on the window canvas as a sheet would sit.
             case "feedback":
                 let draft = FeedbackDraft.shared

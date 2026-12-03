@@ -416,6 +416,14 @@ final class AppModel: ObservableObject {
         return own >= 0.60 && own - (others.max() ?? -1) >= 0.15
     }
 
+    /// True when a typed or picked name stands for the user: "Já", or the user's full name (`NSFullUserName`).
+    nonisolated static func isOwnerName(_ name: String, owner: String) -> Bool {
+        let folded = NameSpelling.fold(name.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !folded.isEmpty else { return false }
+        let ownerFolded = NameSpelling.fold(owner.trimmingCharacters(in: .whitespacesAndNewlines))
+        return folded == NameSpelling.fold("Já") || (!ownerFolded.isEmpty && folded == ownerFolded)
+    }
+
     func deleteSpeakerProfile(_ profile: SpeakerProfile) {
         // From disk, not the copy in memory: learning may have saved a newer list meanwhile.
         let list = SpeakerProfile.load().filter { $0.id != profile.id }
@@ -430,6 +438,12 @@ final class AppModel: ObservableObject {
         let clean = NameSpelling.spelled(typed, among: SpeakerProfile.load().map(\.name) + entries.map(\.speaker))
         guard let url = selected?.url, !clean.isEmpty, clean != label else { return }
         guard !isBusy(url) else { return }
+        // "Já" or the user's own full name is the user: a merge, never a saved voice under the user's name (the user
+        // has an own profile, which a merge never touches either).
+        if Self.isOwnerName(clean, owner: NSFullUserName()) {
+            mergeSpeaker(label: label, into: "Já")
+            return
+        }
 
         let sidecar = SpeakerSample.sidecarURL(for: url)
         var savedVoice = false
@@ -512,13 +526,41 @@ final class AppModel: ObservableObject {
     }
 
     /// Joins two speakers of the open meeting: every line of `label` gets `into`.
+    /// Into "Já" the user's voice sample stays as it was (see `SpeakerUnify.mergedSamples`). The summary gets the name too.
+    /// The transcript is backed up before the first change (`.md.bak`), and a toast offers to undo the merge: the
+    /// transcript, the voice samples and the summary go back as they were, as long as nothing changed them since.
     func mergeSpeaker(label: String, into: String) {
         guard let url = selected?.url, label != into, !isBusy(url) else { return }
+        let sidecar = SpeakerSample.sidecarURL(for: url)
+        let summaryURL = Self.summaryURL(for: url)
+        let before = (transcript: try? Data(contentsOf: url), samples: try? Data(contentsOf: sidecar),
+                      summary: try? Data(contentsOf: summaryURL))
+        guard before.transcript != nil, Self.backupBeforeRename(url) else {
+            lastError = L10n.t("Přepis se nepodařilo uložit.")
+            return
+        }
         if SpeakerUnify.merge(label, into: into, transcript: url) {
+            if let summary = try? String(contentsOf: summaryURL, encoding: .utf8) {
+                let renamed = Self.renamedSpeaker(in: summary, label: label, name: into)
+                if renamed != summary { try? renamed.write(to: summaryURL, atomically: true, encoding: .utf8) }
+            }
+            let merged = try? Data(contentsOf: url)
             Diagnostics.log("mluvčí", "ručně sloučeno \(label) → \(into)")
             panels.showToast(title: L10n.t("Mluvčí sloučeni"),
                              message: "\(label) → \(into)",
-                             primary: nil, secondary: nil)
+                             primary: (label: L10n.t("Vrátit"), action: { [weak self] in
+                                 guard let self, self.selected?.url == url, !self.isBusy(url) else { return }
+                                 // Edited since the merge (a rename, a moved line): going back would lose that change.
+                                 guard (try? Data(contentsOf: url)) == merged else {
+                                     self.lastError = L10n.t("Přepis se mezitím změnil. Zkus to znovu.")
+                                     return
+                                 }
+                                 if let data = before.transcript { try? data.write(to: url, options: .atomic) }
+                                 if let data = before.samples { try? data.write(to: sidecar, options: .atomic) }
+                                 if let data = before.summary { try? data.write(to: summaryURL, options: .atomic) }
+                                 Diagnostics.log("mluvčí", "sloučení vráceno \(label) ← \(into)")
+                                 self.loadSelected()
+                             }), secondary: nil)
         }
         loadSelected()
     }
@@ -1182,6 +1224,11 @@ final class AppModel: ObservableObject {
     /// Render harness only: draws views as they look once the Whisper model is loaded, without loading it.
     func previewModelReady() {
         modelReady = true
+    }
+
+    /// Renders only: made-up saved voices in memory, so a picture never shows the user's saved people. Nothing is written.
+    func previewSpeakerProfiles(_ names: [String]) {
+        speakerProfiles = names.map { SpeakerProfile(name: $0, embedding: [], seconds: 0) }
     }
 
     /// Downloads and loads the model. Safe to call again after a failure (retry button).

@@ -167,19 +167,39 @@ enum SpeakerUnify {
         let sidecar = SpeakerSample.sidecarURL(for: url)
         if let data = try? Data(contentsOf: sidecar),
            let samples = try? JSONDecoder().decode([SpeakerSample].self, from: data) {
-            let moved = samples.map { $0.label == from ? SpeakerSample(label: into, embedding: $0.embedding, seconds: $0.seconds) : $0 }
-            // Keep the longest sample of the merged label only.
-            let best = bestSamples(moved)
-            var seen = Set<String>()
-            let cleaned = moved.filter { sample in
-                guard sample.label == into else { return true }
-                guard !seen.contains(into), sample.seconds == best[into]?.seconds else { return false }
-                seen.insert(into)
-                return true
-            }
+            let cleaned = mergedSamples(samples, from: from, into: into)
             if let out = try? JSONEncoder().encode(cleaned) { try? out.write(to: sidecar, options: .atomic) }
         }
         return true
+    }
+
+    /// The voice samples after `from` was merged into `into`: one sample for `into`, the longest of the two.
+    /// Into "Já" the user's own sample stays and the merged voice is dropped: a line given to the user by hand may be
+    /// another person's voice (a phone caller on the loudspeaker), and it must never stand for the user's voice.
+    static func mergedSamples(_ samples: [SpeakerSample], from: String, into: String) -> [SpeakerSample] {
+        guard from != into else { return samples }
+        if into == "Já" {
+            let own = samples.filter { $0.label == "Já" }
+            let keep = own.max { $0.seconds < $1.seconds }
+            var kept = false
+            return samples.filter { sample in
+                if sample.label == from { return false }
+                guard sample.label == "Já" else { return true }
+                guard !kept, sample.seconds == keep?.seconds else { return false }
+                kept = true
+                return true
+            }
+        }
+        let moved = samples.map { $0.label == from ? SpeakerSample(label: into, embedding: $0.embedding, seconds: $0.seconds) : $0 }
+        // Keep the longest sample of the merged label only.
+        let best = bestSamples(moved)
+        var seen = Set<String>()
+        return moved.filter { sample in
+            guard sample.label == into else { return true }
+            guard !seen.contains(into), sample.seconds == best[into]?.seconds else { return false }
+            seen.insert(into)
+            return true
+        }
     }
 
     /// Merges every generic voice that clearly matches another voice of the meeting (score ≥ `autoThreshold`, 0.70).

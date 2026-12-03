@@ -116,6 +116,8 @@ final class Notetaker {
         liveBleedReference.removeAll()
         liveDiarizationPausedUntil = nil
         liveDiarizationTimeouts = 0
+        liveSystemLoudBlocks = 0
+        micOnlyLabels = MicOnlyLabels()
         liveWaitLogged = false
         lastWrittenMarkdown = nil
         resetPending()
@@ -309,6 +311,10 @@ final class Notetaker {
     /// Takes newly captured audio of both sources and transcribes everything up to the last pause.
     /// `final`: nothing more will come, so the rest is transcribed as well.
     private func ingest(mic mine: [Float], system theirs: [Float], final: Bool) async {
+        // Counted until the channel is known to carry sound (a few 0.5 s blocks, a cheap level check per tick).
+        if !liveSystemHasSound {
+            liveSystemLoudBlocks += MicVoices.loudBlocks(theirs, upTo: MicVoices.silentBlocks + 1)
+        }
         pendingMic.append(contentsOf: mine)
         pendingSystem.append(contentsOf: theirs)
         await drain(.mic, final: final)
@@ -499,6 +505,13 @@ final class Notetaker {
                 return
             }
         }
+        // A phone call or a room: every speech stretch of the microphone gets a label of its own. A Teams call (sound on
+        // the system channel) keeps the label of the whole chunk, as before.
+        if source == .mic, liveProfile != nil, !liveSystemHasSound {
+            let units = Self.speechUnits(samples, minRMS: minRMS)
+            await transcribeMicUnits(samples, units.isEmpty ? [0..<samples.count] : units, offset: offset)
+            return
+        }
         // A result cut at Whisper's limit is decoded again in halves (transcribeUnit).
         var text = (await transcribeUnit(samples, depth: 0) ?? "")
         // Drop the first word if it repeats the last word of this source's previous chunk (overlap).
@@ -537,6 +550,11 @@ final class Notetaker {
 
     /// Voices heard so far in this meeting, shared by the microphone and the other side of the call.
     private let liveVoices = LiveVoices()
+    /// 0.5 s blocks with sound on the system channel so far (counted up to a few). Up to `MicVoices.silentBlocks` the
+    /// meeting is a phone call or a room, and the microphone is labelled stretch by stretch (`MicOnlyLabels`).
+    private var liveSystemLoudBlocks = 0
+    private var liveSystemHasSound: Bool { liveSystemLoudBlocks > MicVoices.silentBlocks }
+    private var micOnlyLabels = MicOnlyLabels()
     /// Label of the last remote speaker whose voice could be judged.
     private var lastRemoteLabel: String?
     /// Live diarization back-off: consecutive missed deadlines, and until when it is skipped.
@@ -561,21 +579,19 @@ final class Notetaker {
     private let abortSignal = AbortSignal()
     private(set) var refineAborted = false
 
-    private func liveSpeaker(for samples: [Float], source: Source) async -> String {
-        // Other side of the call: one label per person, so a live transcript shows who is speaking.
-        // Microphone without a voice profile: everything on it is the user (as before voices were told apart).
-        if source == .mic, liveProfile == nil { return "Já" }
-        let fallback = source == .system ? (lastRemoteLabel ?? remoteLabel) : "Já"
+    /// Live voice diarization of a piece, with the deadline and the back-off. Nil: skipped (back-off, a call still
+    /// running) or not finished in time; `.some(nil)`: it ran and failed.
+    private func liveDiarize(_ samples: [Float]) async -> SpeakerDiarizer.Result?? {
         // Back-off: the call that missed its deadline keeps running in the background. Calling again while one runs, or
         // right after two misses, only piles more work on a busy Mac (2026-12-03: 40 misses in 25 min while a refine ran).
         let now = Date()
         if let until = liveDiarizationPausedUntil, now < until {
             Perf.diarizationSkipped()
-            return fallback
+            return nil
         }
         guard liveDiarizationFlight.begin() else {
             Perf.diarizationSkipped()
-            return fallback
+            return nil
         }
         let diarizer = self.diarizer
         let flight = liveDiarizationFlight
@@ -594,7 +610,16 @@ final class Notetaker {
         } else {
             liveDiarizationTimeouts = 0
         }
-        guard let finished = outcome, let result = finished,
+        return outcome
+    }
+
+    private func liveSpeaker(for samples: [Float], source: Source) async -> String {
+        // Other side of the call: one label per person, so a live transcript shows who is speaking.
+        // Microphone without a voice profile: everything on it is the user (as before voices were told apart).
+        if source == .mic, liveProfile == nil { return "Já" }
+        let fallback = source == .system ? (lastRemoteLabel ?? remoteLabel) : "Já"
+        guard let outcome = await liveDiarize(samples) else { return fallback }
+        guard let result = outcome,
               let dominant = result.seconds.max(by: { $0.value < $1.value }),
               let embedding = result.embeddings[dominant.key] else {
             // Too short to judge (under 1 s): the other side keeps the voice of the last remote speaker,
@@ -1110,6 +1135,13 @@ final class Notetaker {
     /// Transcribes one unit. A result long enough to have hit Whisper's output limit is thrown away
     /// and the unit is done again in two halves, split at its quietest point.
     private func transcribeUnit(_ samples: [Float], depth: Int) async -> String? {
+        guard let segments = await transcribeTimed(samples, depth: depth) else { return nil }
+        return segments.map(\.text).joined(separator: " ")
+    }
+
+    /// `transcribeUnit` with Whisper's timed segments (seconds from the start of `samples`), hallucinations left out.
+    /// The halves of a result cut at the output limit keep their place in time.
+    private func transcribeTimed(_ samples: [Float], depth: Int) async -> [Transcriber.Segment]? {
         if abortRefine { return nil }
         let transcriber = self.transcriber
         let began = Date()
@@ -1126,11 +1158,111 @@ final class Notetaker {
         let tokens = transcribed.segments.reduce(0) { $0 + $1.tokenCount }
         if tokens >= truncationTokens, depth < 3, samples.count >= 6 * 16_000 {
             let middle = Self.quietestPoint(samples, from: samples.count / 3, to: samples.count * 2 / 3)
-            let left = await transcribeUnit(Array(samples[..<middle]), depth: depth + 1) ?? ""
-            let right = await transcribeUnit(Array(samples[middle...]), depth: depth + 1) ?? ""
-            return [left, right].filter { !$0.isEmpty }.joined(separator: " ")
+            let left = await transcribeTimed(Array(samples[..<middle]), depth: depth + 1) ?? []
+            let shift = Double(middle) / 16_000
+            let right = (await transcribeTimed(Array(samples[middle...]), depth: depth + 1) ?? []).map {
+                Transcriber.Segment(start: $0.start + shift, end: $0.end + shift, text: $0.text,
+                                    avgLogprob: $0.avgLogprob, tokenCount: $0.tokenCount)
+            }
+            return left + right
         }
-        return transcribed.segments.map(\.text).filter { !Self.isHallucination($0) }.joined(separator: " ")
+        return transcribed.segments.filter { !Self.isHallucination($0.text) }
+    }
+
+    /// Which speech stretch each timed segment belongs to: the one it overlaps most, or the nearest one when it overlaps
+    /// none (Whisper's times are rounded and can run into a pause). Times in seconds, stretches in samples (16 kHz).
+    nonisolated static func unitOwners(_ segments: [(start: Double, end: Double)], units: [Range<Int>]) -> [Int] {
+        guard !units.isEmpty else { return segments.map { _ in 0 } }
+        return segments.map { segment in
+            let start = segment.start * 16_000, end = max(segment.end, segment.start) * 16_000
+            var best = 0
+            var bestScore = -Double.greatestFiniteMagnitude
+            for (index, unit) in units.enumerated() {
+                let low = Double(unit.lowerBound), high = Double(unit.upperBound)
+                let overlap = min(end, high) - max(start, low)
+                // Overlap counts positive; without any, the distance to the stretch counts negative.
+                let score = overlap > 0 ? overlap : -max(low - end, start - high, 0) - 1
+                if score > bestScore {
+                    bestScore = score
+                    best = index
+                }
+            }
+            return best
+        }
+    }
+
+    /// Microphone in a phone call or a room: the chunk is transcribed once (no extra Whisper work), its segments go to
+    /// the speech stretches by time, and each stretch gets its own label (`micOnlySpeaker`). Neighbouring stretches of
+    /// the same speaker make one line.
+    private func transcribeMicUnits(_ samples: [Float], _ units: [Range<Int>], offset: TimeInterval) async {
+        guard let segments = await transcribeTimed(samples, depth: 0), !segments.isEmpty else { return }
+        let owners = Self.unitOwners(segments.map { (start: $0.start, end: $0.end) }, units: units)
+        var texts = [String](repeating: "", count: units.count)
+        for (segment, owner) in zip(segments, owners) {
+            texts[owner] = texts[owner].isEmpty ? segment.text : texts[owner] + " " + segment.text
+        }
+        // Drop the first word if it repeats the last word of the microphone's previous chunk (overlap).
+        if let first = texts.firstIndex(where: { !$0.isEmpty }),
+           let previous = entries.last(where: { $0.source == .mic })?.text.split(separator: " ").last,
+           let word = texts[first].split(separator: " ").first,
+           word.lowercased().trimmingCharacters(in: .punctuationCharacters)
+               == previous.lowercased().trimmingCharacters(in: .punctuationCharacters) {
+            texts[first] = texts[first].split(separator: " ").dropFirst().joined(separator: " ")
+        }
+        var lines: [Entry] = []
+        for (unit, raw) in zip(units, texts) {
+            let text = Corrections.apply(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let speaker = await micOnlySpeaker(Array(samples[unit]))
+            let start = offset + Double(unit.lowerBound) / 16_000
+            let end = offset + Double(unit.upperBound) / 16_000
+            if var last = lines.last, last.speaker == speaker {
+                last.text += " " + text
+                last.length = end - last.offset
+                lines[lines.count - 1] = last
+            } else {
+                lines.append(Entry(offset: start, length: end - start, source: .mic, speaker: speaker, text: text))
+            }
+        }
+        guard !lines.isEmpty else { return }
+        lastSpeechAt = Date()
+        entries.append(contentsOf: lines)
+    }
+
+    /// Label of one microphone stretch in a phone call or a room. From 1.5 s on its voice decides
+    /// (`MicOnlyLabels.verdict`): the profile (or closer to it than to any other voice and saved person, from
+    /// `MicVoices.mineFloor`) is "Já", another voice a cautious `LiveVoices` label. Shorter stretches, new voices under
+    /// 3 s, and a voice near the profile at the user's level go by their level (`MicOnlyLabels`).
+    private func micOnlySpeaker(_ part: [Float]) async -> String {
+        let seconds = Double(part.count) / 16_000
+        let level = MicVoices.speechLevel(part[...])
+        var voice: String?
+        if seconds >= MicOnlyLabels.minVoiceSeconds, let liveProfile, let outcome = await liveDiarize(part), let result = outcome,
+           let dominant = result.seconds.max(by: { $0.value < $1.value }), let embedding = result.embeddings[dominant.key] {
+            let similarity = cosine(liveProfile.embedding, embedding)
+            let named = SpeakerProfile.load()
+            // Every voice heard so far and every saved person compete with the profile, so a colleague close to the
+            // user's voice is not "Já" just because no other voice has a label yet.
+            let others = liveVoices.voices.map { cosine($0.centroid, embedding) } + named.map { cosine($0.embedding, embedding) }
+            switch MicOnlyLabels.verdict(matchesProfile: liveProfile.matches(embedding), similarity: similarity, others: others,
+                                         savedPerson: SpeakerProfile.best(for: embedding, in: named) != nil,
+                                         levelSide: micOnlyLabels.levelPick(level)) {
+            case .mine:
+                voice = "Já"
+            case .byLevel:
+                voice = nil
+            case .other:
+                let side = micOnlyLabels.levelJoinSide(level, voices: liveVoices.voices.map(\.label))
+                voice = liveVoices.label(for: embedding, prefix: "Osoba", first: nil, named: named,
+                                         cautious: LiveVoices.Caution(seconds: dominant.value, levelSide: side))
+            }
+        }
+        let label = micOnlyLabels.label(seconds: seconds, level: level, voice: voice)
+        if ProcessInfo.processInfo.environment["DICTUM_EVAL"] != nil {
+            print(String(format: "EVAL-MICUNIT %.1fs level=%@ voice=%@ -> %@", seconds, level.map { String(format: "%.1f", $0) } ?? "-",
+                         voice ?? "-", label))
+        }
+        return label
     }
 
     /// Splits a source into units for the refine pass.
@@ -1222,6 +1354,8 @@ final class Notetaker {
         systemBase = 0
         spool = nil
         liveBleedReference.removeAll()
+        liveSystemLoudBlocks = 0
+        micOnlyLabels = MicOnlyLabels()
         resetPending()
 
         let step = Int(chunkInterval * 16_000)
@@ -1236,6 +1370,15 @@ final class Notetaker {
             await ingest(mic: mine, system: theirs, final: end == total)
             start = end
         }
+        // Every live line with its time span, to compare the live labels with the refine pass's clusters.
+        for entry in entries.sorted(by: { $0.offset < $1.offset }) {
+            print(String(format: "EVAL-LIVE %@ %.2f %.2f %@", entry.source == .mic ? "mic" : "system",
+                         entry.offset, entry.offset + entry.length, entry.speaker))
+        }
+        let perf = Perf.take()
+        print(String(format: "EVAL-PERF whisper calls=%d audio=%.0fs compute=%.1fs diarize calls=%d compute=%.1fs",
+                     perf.refineUnits + perf.liveUnits, perf.refineAudio + perf.liveAudio, perf.refineCompute + perf.liveCompute,
+                     perf.diarizeCalls, perf.diarizeSeconds))
         writeTranscript(startedAt: Date())
     }
 
