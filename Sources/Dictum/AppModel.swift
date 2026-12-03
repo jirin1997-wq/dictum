@@ -572,6 +572,19 @@ final class AppModel: ObservableObject {
     private var tapDetector = TapDetector()
     /// Dictation started with a press (hands-free): releasing the key does not stop it.
     private var handsFreeActive = false
+    /// The key whose hold started the current dictation (hold-to-talk), nil otherwise.
+    private var pushToTalkKey: DictationKey?
+
+    /// Hands-free pressed while a hold-to-talk dictation runs takes that dictation over (keeps it running) when
+    /// the hands-free press is the held key itself: the second tap of a double tap on the same modifier, or a
+    /// combination built on the held modifier (⌥Space while Right ⌥ is down). Otherwise it stops the dictation.
+    nonisolated static func handsFreeTakesOver(isDictating: Bool, handsFree: Bool, heldKeyCode: Int?,
+                                               handsFreeKey: DictationKey) -> Bool {
+        guard isDictating, !handsFree, let held = heldKeyCode else { return false }
+        if handsFreeKey.keyCode == held { return true }
+        guard let flag = DictationKey.modifierFlag(forKeyCode: held) else { return false }
+        return NSEvent.ModifierFlags(rawValue: handsFreeKey.modifiers).contains(flag)
+    }
     private lazy var notetaker = Notetaker(transcriber: transcriber)
     private var started = false
     private var liveTimer: Timer?
@@ -909,7 +922,8 @@ final class AppModel: ObservableObject {
         if environment["DICTUM_LAUNCHER_DEMO"] != nil { setLauncher(true) }
         writeStatusFile()
         probeScreenCapture()
-        // A newer release on GitHub is offered once a day (UpdateChecker), never while a meeting records.
+        // A newer release on GitHub is checked for at launch, after wake and every 6 hours (UpdateChecker), and never
+        // offered while a meeting records.
         if let note = UpdateChecker.takeUpdateNote() {
             panels.showToast(title: L10n.f("Dictum aktualizováno na %@", note.to),
                              message: L10n.f("Z verze %@. Co je nového: Nastavení → Obecné → Aktualizace.", note.from),
@@ -2802,7 +2816,11 @@ final class AppModel: ObservableObject {
         let code = Int(event.keyCode)
         guard let flag = DictationKey.modifierFlag(forKeyCode: code) else { return }
         let pressed = event.modifierFlags.contains(flag)
-        for binding in ShortcutStore.load() where binding.key.isModifierOnly {
+        // Hold-to-talk first: on the same key event it opens the dictation that hands-free then takes over, and when
+        // hands-free stops it hold-to-talk has already been skipped (otherwise it restarted a ghost dictation).
+        let bindings = ShortcutStore.load()
+        for binding in bindings.filter({ $0.action == .pushToTalk }) + bindings.filter({ $0.action != .pushToTalk })
+            where binding.key.isModifierOnly {
             if binding.key.isChord {
                 // A chord (⌃⌥, fn⌃) is down while all its modifiers are down, in any order; it ends when one goes up.
                 let own = DictationKey.modifierFlag(forKeyCode: binding.key.keyCode) ?? []
@@ -2849,8 +2867,9 @@ final class AppModel: ObservableObject {
         case .pushToTalk:
             guard !handsFreeActive else { return }
             startDictation()
+            if isDictating { pushToTalkKey = binding.key }
         case .handsFree:
-            toggleHandsFree()
+            toggleHandsFree(binding.key)
         case .pressEnter:
             Paster.pressReturn()
         }
@@ -2863,7 +2882,17 @@ final class AppModel: ObservableObject {
     }
 
     /// Hands-free: starts dictation and keeps it running until the same shortcut stops it.
-    private func toggleHandsFree() {
+    private func toggleHandsFree(_ key: DictationKey) {
+        // The second tap of a double tap is also a press of the hold-to-talk key on the same modifier, and that
+        // press has just started a dictation. Stopping it here ended hands-free before it began (0.1 s dictations,
+        // tapped again and again, 2026-12-03); the started dictation continues hands-free instead.
+        if Self.handsFreeTakesOver(isDictating: isDictating, handsFree: handsFreeActive,
+                                   heldKeyCode: pushToTalkKey?.keyCode, handsFreeKey: key) {
+            handsFreeActive = true
+            pushToTalkKey = nil
+            Diagnostics.log("diktát", "dvojí ťuknutí: diktuje dál bez držení")
+            return
+        }
         if isDictating {
             stopDictation()
         } else {
@@ -2882,6 +2911,7 @@ final class AppModel: ObservableObject {
         }
         do {
             try recorder.start()
+            pushToTalkKey = nil
             isDictating = true
             panels.showHUD(
                 onConfirm: { [weak self] in self?.stopDictation() },
@@ -2897,6 +2927,7 @@ final class AppModel: ObservableObject {
     private func stopDictation() {
         guard isDictating else { return }
         handsFreeActive = false
+        pushToTalkKey = nil
         isDictating = false
         panels.hideHUD()
         recorder.stop()
@@ -2923,6 +2954,7 @@ final class AppModel: ObservableObject {
     private func cancelDictation() {
         guard isDictating else { return }
         handsFreeActive = false
+        pushToTalkKey = nil
         isDictating = false
         panels.hideHUD()
         recorder.stop()

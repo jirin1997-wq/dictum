@@ -649,7 +649,7 @@ struct PreferencesView: View {
     }
 }
 
-/// Settings → Obecné → Aktualizace: the installed version, the daily check, and the newest release when there is one.
+/// Settings → Obecné → Aktualizace: the installed version, the automatic checks, and the newest release when there is one.
 struct UpdatesRow: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var updates = UpdateChecker.shared
@@ -658,6 +658,8 @@ struct UpdatesRow: View {
 
     var body: some View {
         LabeledContent(L10n.t("Verze"), value: UpdateChecker.currentVersion)
+            // Opening the panel checks again when the last check is over 10 minutes old, so it never shows a stale version.
+            .onAppear { updates.checkIfStale() }
         if UpdateChecker.repository == nil {
             Text(L10n.t("Tahle verze aktualizace nehledá (sestavení bez odkazu na repozitář)."))
                 .font(.fig(12))
@@ -678,7 +680,7 @@ struct UpdatesRow: View {
                     .disabled(updates.installing)
                 }
                 Button(updates.checking ? L10n.t("Kontroluji…") : L10n.t("Zkontrolovat teď")) {
-                    Task { await updates.check() }
+                    Task { await updates.checkNow() }
                 }
                 .buttonStyle(PaletteButtonStyle(prominent: updates.available == nil))
                 .disabled(updates.checking || updates.installing)

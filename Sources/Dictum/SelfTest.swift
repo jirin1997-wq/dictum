@@ -81,6 +81,7 @@ enum SelfTest {
         voicesAndChannels()
         cleanupRules()
         feedbackRules()
+        meetingStatsRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -228,6 +229,36 @@ enum SelfTest {
               && !UpdateChecker.mayInstallQuietly(autoInstall: true, dictumIdle: false, secondsSinceInput: 4_000)
               && !UpdateChecker.mayInstallQuietly(autoInstall: false, dictumIdle: true, secondsSinceInput: 4_000),
               "an update installs by itself only while the Mac and Dictum are idle")
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        check(UpdateChecker.isCheckDue(now: now, lastCheck: nil, minimumGap: 6 * 3_600)
+              && UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(-7 * 3_600), minimumGap: 6 * 3_600)
+              && !UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(-5 * 3_600), minimumGap: 6 * 3_600),
+              "a regular update check is due once the last one is 6 hours old")
+        check(!UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(-300), minimumGap: 0)
+              && !UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(-599), minimumGap: 60)
+              && UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(-600), minimumGap: 60),
+              "automatic update checks never come closer than 10 minutes (shared GitHub rate limit)")
+        check(UpdateChecker.isCheckDue(now: now, lastCheck: now.addingTimeInterval(3_600), minimumGap: 6 * 3_600),
+              "a last check dated in the future (clock set back) does not block checks")
+        func update(_ version: String) -> UpdateChecker.Release {
+            UpdateChecker.Release(version: version, notes: "", download: URL(string: "https://example.com/\(version).dmg")!, page: nil)
+        }
+        check(UpdateChecker.releaseToInstall(given: update("0.7"), fresh: update("0.9"), current: "0.6")?.version == "0.9",
+              "install takes a newer release published since the check")
+        check(UpdateChecker.releaseToInstall(given: update("0.7"), fresh: nil, current: "0.6")?.version == "0.7",
+              "install falls back to the found release when GitHub does not answer")
+        check(UpdateChecker.releaseToInstall(given: update("0.7"), fresh: update("0.7"), current: "0.6")?.version == "0.7",
+              "install keeps the found release when GitHub has nothing newer")
+        check(UpdateChecker.releaseToInstall(given: update("0.8"), fresh: update("0.7"), current: "0.6")?.version == "0.7",
+              "a release GitHub no longer lists as latest (pulled) is not installed when GitHub answers")
+        check(!UpdateChecker.reachedGitHub(URLError(.notConnectedToInternet))
+              && !UpdateChecker.reachedGitHub(URLError(.cannotFindHost))
+              && UpdateChecker.reachedGitHub(URLError(.badServerResponse))
+              && UpdateChecker.reachedGitHub(NSError(domain: "DictumUpdate", code: 403)),
+              "an offline update request does not count toward the 10-minute gap")
+        check(UpdateChecker.releaseToInstall(given: update("0.7"), fresh: update("0.6"), current: "0.6") == nil
+              && UpdateChecker.releaseToInstall(given: update("0.6"), fresh: nil, current: "0.6") == nil,
+              "install stops when nothing is newer than the running app")
         var pull = OllamaConnector.PullProgress()
         pull.add(#"{"status":"pulling manifest"}"#)
         pull.add(#"{"status":"pulling aa","digest":"aa","total":300,"completed":150}"#)
@@ -1334,6 +1365,19 @@ enum SelfTest {
         let other = UUID()
         _ = taps.isDouble(other, now: 200)
         check(!taps.isDouble(id, now: 200.1), "taps of one shortcut do not count for another")
+        let rightOption = DictationKey(keyCode: 61, modifiers: 0, keyName: nil)
+        let optionSpace = DictationKey(keyCode: 49, modifiers: NSEvent.ModifierFlags.option.rawValue, keyName: "Space")
+        let rightShift = DictationKey(keyCode: 60, modifiers: 0, keyName: nil)
+        check(AppModel.handsFreeTakesOver(isDictating: true, handsFree: false, heldKeyCode: 61, handsFreeKey: rightOption),
+              "a double tap on the held hold-to-talk modifier keeps its dictation, hands-free")
+        check(AppModel.handsFreeTakesOver(isDictating: true, handsFree: false, heldKeyCode: 61, handsFreeKey: optionSpace),
+              "a hands-free combination on the held modifier keeps the dictation")
+        check(!AppModel.handsFreeTakesOver(isDictating: true, handsFree: false, heldKeyCode: 61, handsFreeKey: rightShift),
+              "hands-free on another key stops a hold-to-talk dictation")
+        check(!AppModel.handsFreeTakesOver(isDictating: true, handsFree: true, heldKeyCode: nil, handsFreeKey: rightOption),
+              "a double tap during hands-free dictation stops it")
+        check(!AppModel.handsFreeTakesOver(isDictating: false, handsFree: false, heldKeyCode: nil, handsFreeKey: rightOption),
+              "a double tap with no dictation starts one")
 
         let legacy = ShortcutStore.legacyBindings(trigger: "rightShift")
         check(legacy.contains { $0.action == .pushToTalk && $0.key.isModifierOnly && $0.key.keyCode == 60 },
@@ -2059,4 +2103,159 @@ enum SelfTest {
               "words repeated at the seam are kept once")
     }
 
+
+    /// Numbers of the Overview's meetings tab: transcript digest, totals, my share, people, weekdays, series.
+    static func meetingStatsRules() {
+        let md = """
+        # Weekly · 1. 12. 2026 10:00
+
+        **Já** _00:00_: Ahoj všichni, začneme.
+
+        **Roman Bílý** _00:10_: Dobře.
+
+        **Já** _00:15_: A ještě jedna věc
+
+        **Osoba 2** _01:00_: Jo.
+        """
+        let digest = MeetingRecord.digest(md)
+        check(near(digest.speaking["Já"] ?? 0, 40) && near(digest.speaking["Roman Bílý"] ?? 0, 5),
+              "a line is credited until the next one starts, at most 30 s")
+        check(near(digest.speaking["Osoba 2"] ?? 0, 0.4) && near(digest.duration, 60.4),
+              "the last line counts by its words and ends the meeting")
+        check(MeetingRecord.parseLine("**Já** _123:05_: Dlouhá schůzka.")?.time == 7385, "minutes over 99 are read")
+        check(MeetingRecord.parseLine("# Weekly · 1. 12. 2026") == nil && MeetingRecord.parseLine("**tučně** v textu") == nil,
+              "a heading or bold text is not a transcript line")
+        check(MeetingRecord.digest("").duration == 0, "an empty transcript has no length")
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        func at(_ day: Int, _ month: Int, _ hour: Int) -> Date {
+            utc.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
+        }
+        let url = { (name: String) in URL(fileURLWithPath: "/tmp/\(name).md") }
+        let records = [
+            // Monday, this week.
+            MeetingRecord(url: url("a"), title: "Weekly CRM", start: at(30, 11, 9), duration: 3600,
+                          speaking: ["Já": 600, "Roman Bílý": 1200, "Osoba 2": 300, "Host 1": 100],
+                          participants: ["Bílý Roman", "Simona Horáková", "Jiří Novák"]),
+            // Tuesday, this week.
+            MeetingRecord(url: url("b"), title: "weekly crm", start: at(1, 12, 10), duration: 1800,
+                          speaking: ["Já": 900, "Simona Horakova": 600, "Ostatní": 300]),
+            // Tuesday, three weeks back: neither this nor last week.
+            MeetingRecord(url: url("c"), title: nil, start: at(17, 11, 14), duration: 5400,
+                          speaking: ["Já": 1000, "Jan Šebek": 2000]),
+            // Wednesday, last week; a free/busy placeholder name is no series.
+            MeetingRecord(url: url("d"), title: "Tentative", start: at(25, 11, 8), duration: 600,
+                          speaking: ["Jiri Novak": 200, "Roman Bílý": 100])
+        ]
+        let stats = MeetingStats.compute(from: records, owner: "Jiří Novák", now: at(3, 12, 12), calendar: utc)
+        check(stats.count == 4 && near(stats.totalSeconds, 11400) && near(stats.averageSeconds, 2850),
+              "meeting count, recorded time and average")
+        check(stats.lastWeekCount == 2 && near(stats.lastWeekSeconds, 5400) && stats.previousWeekCount == 1,
+              "the last 7 days and the 7 days before")
+        check(near(stats.mySeconds, 2700) && near(stats.speakingSeconds, 7300) && near(stats.myShare ?? 0, 2700.0 / 7300),
+              "my share counts Já and my own name against all speech")
+        check(stats.people.map(\.name) == ["Roman Bílý", "Simona Horáková", "Jan Šebek"] && stats.peopleCount == 3,
+              "people ranked by meetings together, without me and without generic labels")
+        check(stats.people.first?.meetings == 2 && near(stats.people.first?.seconds ?? 0, 1300),
+              "a participant and a speaker of the same name are one person in one meeting")
+        check(stats.people.dropFirst().first?.meetings == 2, "spellings with and without diacritics are one person")
+        check(stats.weekdays == [1, 2, 1, 0, 0, 0, 0] && stats.busiestWeekday == 1, "meetings per weekday, Monday first")
+        check(stats.busiestDay?.key == "2026-11-17", "the busiest day breaks a tie by recorded time")
+        check(stats.longest?.url == url("c"), "the longest meeting")
+        check(stats.series?.count == 2 && stats.series?.latest == url("b") && near(stats.series?.averageSeconds ?? 0, 2700),
+              "the most frequent name ignores case; its newest meeting opens")
+        check(MeetingStats.personKey("Bílý Roman") == MeetingStats.personKey("Roman Bily (Guest)"),
+              "name order, diacritics and a guest suffix do not split a person")
+
+        let empty = MeetingStats.compute(from: [], owner: "Jiří Novák")
+        check(empty.count == 0 && empty.myShare == nil && empty.people.isEmpty && empty.series == nil && empty.busiestWeekday == nil,
+              "no meetings give an empty overview")
+        let quiet = MeetingStats.compute(from: [records[2]].map {
+            MeetingRecord(url: $0.url, title: "Jednou", start: $0.start, duration: $0.duration, speaking: [:])
+        }, owner: "")
+        check(quiet.series == nil && quiet.myShare == nil, "a single meeting is no series; no speech, no share")
+
+        // A test start of one line and no length is not a meeting: it changes no number.
+        let stub = MeetingRecord(url: url("stub"), title: "Weekly CRM", start: at(2, 12, 9), duration: 0, speaking: ["Já": 0.4])
+        let withStub = MeetingStats.compute(from: records + [stub], owner: "Jiří Novák", now: at(3, 12, 12), calendar: utc)
+        check(withStub.count == 4 && near(withStub.averageSeconds, 2850) && withStub.weekdays == stats.weekdays
+              && withStub.lastWeekCount == 2 && withStub.series?.count == 2,
+              "a recording under a minute is left out of the count, the average, the weekdays and the series")
+        check(MeetingStats.compute(from: [stub], owner: "").count == 0, "only stub recordings give the empty overview")
+
+        // Week boundaries: exactly 7 days ago is still the last week, a start in the future is in neither week.
+        let edge = MeetingStats.compute(from: [
+            MeetingRecord(url: url("w1"), title: nil, start: at(26, 11, 12), duration: 600, speaking: [:]),
+            MeetingRecord(url: url("w2"), title: nil, start: at(19, 11, 12), duration: 600, speaking: [:]),
+            MeetingRecord(url: url("w3"), title: nil, start: at(3, 12, 13), duration: 600, speaking: [:])
+        ], owner: "", now: at(3, 12, 12), calendar: utc)
+        check(edge.count == 3 && edge.lastWeekCount == 1 && edge.previousWeekCount == 1,
+              "7 days ago counts in the last week, 14 days ago in the week before, the future in neither")
+
+        // The days card names the busiest day of its own window only.
+        check(stats.busiestDay(since: "2026-11-23", timeZone: utc.timeZone)?.key == "2026-11-30"
+              && stats.busiestDay(since: "2026-12-04") == nil, "the busiest day can be limited to the grid")
+        // Day keys stay Gregorian under another system calendar, so they match the heatmap grid.
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = utc.timeZone
+        let buddhistStats = MeetingStats.compute(from: records, owner: "Jiří Novák", now: at(3, 12, 12), calendar: buddhist)
+        check(buddhistStats.dayCounts.keys.sorted() == stats.dayCounts.keys.sorted() && buddhistStats.weekdays == stats.weekdays,
+              "day keys are Gregorian whatever the system calendar")
+
+        check(MeetingInsightsPage.duration(5400) == "1 h 30 min" && MeetingInsightsPage.duration(2400) == "40 min"
+              && MeetingInsightsPage.duration(7200) == "2 h" && MeetingInsightsPage.compactDuration(38 * 3600 + 1200) == "38 h",
+              "meeting time reads as hours and minutes")
+        let previous = UserDefaults.standard.string(forKey: "appLanguage")
+        UserDefaults.standard.set("cs", forKey: "appLanguage")
+        check(MeetingInsightsPage.meetingCount(1) == "1 schůzka" && MeetingInsightsPage.meetingCount(3) == "3 schůzky"
+              && MeetingInsightsPage.meetingCount(5) == "5 schůzek", "Czech plural of meetings")
+        check(MeetingInsightsPage.pluralWord(1, "schůzka", "schůzky", "schůzek") == "schůzka"
+              && MeetingInsightsPage.pluralWord(3, "schůzka", "schůzky", "schůzek") == "schůzky"
+              && MeetingInsightsPage.pluralWord(63, "schůzka", "schůzky", "schůzek") == "schůzek", "the caption under the count agrees with it")
+        UserDefaults.standard.set("en", forKey: "appLanguage")
+        check(MeetingInsightsPage.pluralWord(1, "schůzka", "schůzky", "schůzek") == "meeting"
+              && MeetingInsightsPage.pluralWord(3, "schůzka", "schůzky", "schůzek") == "meetings", "English caption under the count")
+        if let previous { UserDefaults.standard.set(previous, forKey: "appLanguage") }
+        else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
+
+        // Loader: reads transcript and participants once, then reuses them while the files stay the same.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-stats-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transcript = folder.appendingPathComponent("schuzka-2026-12-01_10-00 Weekly.md")
+        try? md.write(to: transcript, atomically: true, encoding: .utf8)
+        TeamsParticipants.save(["Roman Bílý", "Simona Horáková"], for: transcript)
+        let input = [(url: transcript, start: at(1, 12, 10), title: Optional("Weekly"))]
+        let first = MeetingStatsStore.load(input, cache: [:])
+        check(first.records.first?.participants == ["Roman Bílý", "Simona Horáková"] && near(first.records.first?.duration ?? 0, 60.4),
+              "the loader reads the transcript and its participants")
+        let cached = MeetingStatsStore.Cached(modified: first.cache[transcript]!.modified,
+                                              participantsModified: first.cache[transcript]!.participantsModified,
+                                              digest: MeetingRecord.Digest(duration: 999, speaking: [:]), participants: [])
+        let second = MeetingStatsStore.load(input, cache: [transcript: cached])
+        check(second.records.first?.duration == 999, "an unchanged transcript is not read again")
+
+        // A changed transcript (a speaker renamed) is read again.
+        let later = (first.cache[transcript]!.modified).addingTimeInterval(60)
+        try? FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: transcript.path)
+        let third = MeetingStatsStore.load(input, cache: [transcript: cached])
+        check(near(third.records.first?.duration ?? 0, 60.4), "a changed transcript is read again")
+        // A participant list removed later drops the participants.
+        try? FileManager.default.removeItem(at: TeamsParticipants.fileURL(for: transcript))
+        let fourth = MeetingStatsStore.load(input, cache: third.cache)
+        check(fourth.records.first?.participants == [], "a removed participant list is noticed")
+        // Saved audio longer than the transcript (transcription stopped early) sets the length; the file is sparse.
+        let audio = Notetaker.audioURL(for: transcript)
+        FileManager.default.createFile(atPath: audio.path, contents: nil)
+        if let handle = try? FileHandle(forWritingTo: audio) {
+            try? handle.truncate(atOffset: 44 + 64_000 * 300)
+            try? handle.close()
+        }
+        let fifth = MeetingStatsStore.load(input, cache: fourth.cache)
+        check(near(fifth.records.first?.duration ?? 0, 300), "the saved audio's length wins over a shorter transcript")
+        try? FileManager.default.removeItem(at: audio)
+        check(near(MeetingStatsStore.load(input, cache: fifth.cache).records.first?.duration ?? 0, 60.4),
+              "without audio the transcript gives the length")
+    }
 }

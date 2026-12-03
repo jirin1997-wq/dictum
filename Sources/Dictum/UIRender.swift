@@ -79,6 +79,14 @@ enum UIRender {
             case "split-tint": part = AnyView(NavigationSplitView { Text("Sidebar text") } detail: { Text("Detail text") }
                 .navigationSplitViewStyle(.balanced).tint(Theme.accentDeep))
             case "insights": part = AnyView(InsightsView(usage: model.usage, model: model))
+            // The Overview's meetings tab with fictional sample meetings (or none), without the app model.
+            case "insights-meetings", "insights-meetings-empty":
+                let stats = MeetingStats.compute(from: variant == "insights-meetings" ? sampleMeetings() : [], owner: "")
+                part = AnyView(OverviewPage(tab: .constant("meetings"), share: {}) {
+                    MeetingInsightsPage(stats: stats, open: { _ in })
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.canvas))
             case "meetings": part = AnyView(MeetingsView(model: model))
             case "setup": part = AnyView(SetupCard(model: model).frame(width: 200))
             case "c-plain": part = AnyView(NavigationSplitView { Sidebar(model: model) } detail: {
@@ -169,5 +177,49 @@ enum UIRender {
         }
         // Time for an outside `screencapture -l <window>` of the composited window.
         try? await Task.sleep(for: .seconds(6))
+    }
+
+    /// Twelve weeks of made-up meetings with fictional people: a weekly series, stand-ups and one-off meetings.
+    /// A fixed seed, so every render shows the same numbers.
+    static func sampleMeetings(now: Date = Date()) -> [MeetingRecord] {
+        var seed: UInt64 = 42
+        func random(_ range: ClosedRange<Int>) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return range.lowerBound + Int((seed >> 33) % UInt64(range.count))
+        }
+        let people = ["Roman Bílý", "Simona Horáková", "Jan Šebek", "Petra Malá", "Tomáš Krejčí", "Lucie Dvořáková", "Martin Veselý"]
+        let oneOffs = ["Kampaň Vánoce 2026", "Revize newsletteru", "Plánování Q1", "Nový e-shop: checkout", nil, nil, "Workshop s agenturou"]
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        var records: [MeetingRecord] = []
+        for back in 0..<84 {
+            guard let day = calendar.date(byAdding: .day, value: -back, to: today) else { continue }
+            let weekday = (calendar.component(.weekday, from: day) + 5) % 7
+            guard weekday < 5 else { continue }
+            var plan: [(hour: Int, title: String?, minutes: Int, people: [String])] = []
+            if weekday == 0 { plan.append((10, "CRM – týdenní porada", random(45...70), Array(people.prefix(4)))) }
+            if weekday == 1 || weekday == 3 { plan.append((9, "Stand-up e-shop", random(12...25), [people[0], people[2], people[5]])) }
+            if random(0...9) < 4 {
+                var crew: [String] = []
+                for _ in 0..<random(1...3) {
+                    let person = people[random(0...people.count - 1)]
+                    if !crew.contains(person) { crew.append(person) }
+                }
+                plan.append((random(11...16), oneOffs[random(0...oneOffs.count - 1)], random(25...95), crew))
+            }
+            for item in plan {
+                guard let start = calendar.date(bySettingHour: item.hour, minute: 0, second: 0, of: day), start <= now else { continue }
+                let total = Double(item.minutes * 60) * 0.85
+                let mine = total * Double(random(22...40)) / 100
+                var speaking: [String: TimeInterval] = ["Já": mine, "Osoba 2": total * 0.04]
+                for (index, person) in item.people.enumerated() {
+                    speaking[person] = (total - mine) * 0.96 / Double(item.people.count) * (index == 0 ? 1.2 : 0.9)
+                }
+                records.append(MeetingRecord(url: URL(fileURLWithPath: "/tmp/sample-\(records.count).md"), title: item.title,
+                                             start: start, duration: Double(item.minutes * 60), speaking: speaking,
+                                             participants: item.people))
+            }
+        }
+        return records
     }
 }
