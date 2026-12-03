@@ -1738,6 +1738,9 @@ enum SelfTest {
         let hidden = FeedbackSending.hideToken("github_pat_ABC123")
         check(!hidden.contains("github_pat") && FeedbackSending.revealToken(hidden) == "github_pat_ABC123",
               "feedback: the stored token round-trips and is not plain text")
+        // What make-app.sh 0.8 stored: base64 of the reversed token plus the newline `rev` adds.
+        let withNewline = Data((String("github_pat_ABC123".reversed()) + "\n").utf8).base64EncodedString()
+        check(FeedbackSending.revealToken(withNewline) == "github_pat_ABC123", "feedback: a newline stored with the token is dropped")
         check(FeedbackSending.resolve(info: [FeedbackSending.endpointKey: "owner/repo"]) == nil,
               "feedback: no sender without the token")
         check(FeedbackSending.resolve(info: [FeedbackSending.endpointKey: "owner", FeedbackSending.tokenKey: hidden]) == nil,

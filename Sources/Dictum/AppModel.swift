@@ -2900,7 +2900,23 @@ final class AppModel: ObservableObject {
         isDictating = false
         panels.hideHUD()
         recorder.stop()
-        transcribeAndPaste(recorder.drain(), app: ActiveContext.current())
+        let samples = recorder.drain()
+        let stats = recorder.stats
+        let held = Date().timeIntervalSince(stats.started)
+        let first = stats.firstBufferAfter.map { String(format: "%.2f s", $0) } ?? "nikdy"
+        Diagnostics.log("diktát", String(format: "konec: drženo %.1f s, zvuk %.1f s, bloků %d, prázdných %d, první blok %@, formát %@, rms %.4f",
+                                         held, Double(samples.count) / 16_000, stats.buffers, stats.emptyChunks, first, stats.format,
+                                         DictationNoise.rms(samples)))
+        // The microphone delivered nothing usable during a deliberate hold: say so instead of a silent nothing.
+        // A short tap is usually accidental and stays quiet; a short clip with some audio goes on to Whisper.
+        let noAudio = stats.buffers == 0 || stats.emptyChunks == stats.buffers || samples.isEmpty
+        if noAudio, held >= 0.6 {
+            panels.showToast(title: L10n.t("Mikrofon nic nenahrál"),
+                             message: L10n.t("Zkus to znovu. Když se to opakuje, zkontroluj mikrofon v Nastavení → Mikrofon."),
+                             primary: nil, secondary: nil)
+            return
+        }
+        transcribeAndPaste(samples, app: ActiveContext.current())
     }
 
     /// Discards the current dictation, keeps the audio so the user can undo.
@@ -2929,6 +2945,12 @@ final class AppModel: ObservableObject {
     }
 
     private func transcribeAndPaste(_ samples: [Float], app: String? = nil) {
+        // Too little audio to hold a word: Whisper only invents text from it ("You, you, you…", the vocabulary
+        // prompt). Checked here so the undo of a cancelled dictation is covered too.
+        guard samples.count >= DictationNoise.minimumSamples else {
+            Diagnostics.log("diktát", "nepřepsáno: zvuk \(String(format: "%.2f", Double(samples.count) / 16_000)) s")
+            return
+        }
         Task {
             do {
                 let scored = try await transcriber.transcribeScored(samples)

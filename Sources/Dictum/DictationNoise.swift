@@ -40,6 +40,10 @@ enum DictationNoise {
     }
 
     /// Whole-text noise: a sound tag with no words, or a silence phrase on a quiet clip.
+    /// 0.1 s at 16 kHz: below this a recording holds no word, only what Whisper invents. Kept low: the first
+    /// buffer arrives 0.1–0.3 s after the key, so a quick "Ano" can deliver little more than this.
+    static let minimumSamples = 1_600
+
     static func isNoise(_ text: String, samples: [Float]) -> Bool {
         if isSoundTag(text) { return true }
         let key = normalized(text)

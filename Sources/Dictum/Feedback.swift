@@ -206,7 +206,9 @@ enum FeedbackSending {
     static func revealToken(_ stored: String) -> String? {
         guard let data = Data(base64Encoded: stored.trimmingCharacters(in: .whitespacesAndNewlines)),
               let text = String(data: data, encoding: .utf8) else { return nil }
-        return String(text.reversed())
+        // Trimmed: `rev` in make-app.sh 0.8 ended the line with a newline, which became part of the token and
+        // GitHub answered 401 (2026-12-02).
+        return String(text.reversed()).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

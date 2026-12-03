@@ -35,7 +35,8 @@ cp Sources/Dictum/Info.plist "$APP/Contents/Info.plist"
 # Without it the app still works and keeps feedback in its outbox until a build that has the token.
 FEEDBACK_TOKEN="$(security find-generic-password -a dictum -s dictum-feedback-token -w 2>/dev/null || true)"
 if [[ -n "$FEEDBACK_TOKEN" ]]; then
-    HIDDEN_TOKEN="$(printf '%s' "$FEEDBACK_TOKEN" | rev | base64)"
+    # rev ends its output with a newline; it must not become part of the token.
+    HIDDEN_TOKEN="$(printf '%s' "$FEEDBACK_TOKEN" | rev | tr -d '\n' | base64)"
     /usr/libexec/PlistBuddy -c "Add :DictumFeedbackKey string $HIDDEN_TOKEN" "$APP/Contents/Info.plist"
     unset HIDDEN_TOKEN
     echo "Feedback token: included"
