@@ -13,11 +13,18 @@ final class ICSLinkDraft: ObservableObject {
 enum ICSCalendar {
     static let keychainAccount = "outlook-ics-url"
 
-    static var url: URL? {
-        Keychain.read(account: keychainAccount).flatMap(normalizedURL)
+    /// The link as known in memory (see `Keychain`): never waits for the Keychain, nil until the background read
+    /// at launch has found it.
+    static var cachedURL: URL? {
+        Keychain.cached(account: keychainAccount).flatMap(normalizedURL)
     }
 
-    static var isConnected: Bool { url != nil }
+    static var isConnected: Bool { cachedURL != nil }
+
+    /// The link, read from the Keychain off the main thread the first time.
+    static func loadURL() async -> URL? {
+        await Keychain.value(account: keychainAccount).flatMap(normalizedURL)
+    }
 
     /// "webcal://…" → "https://…"; nil for anything that is not an http(s) link.
     static func normalizedURL(_ text: String) -> URL? {
@@ -35,7 +42,7 @@ enum ICSCalendar {
 
     /// Downloads the calendar (at most every 5 minutes unless `force`) and returns its text.
     @MainActor static func text(force: Bool = false) async throws -> String {
-        guard let url else { throw URLError(.badURL) }
+        guard let url = await loadURL() else { throw URLError(.badURL) }
         if !force, let cached, Date().timeIntervalSince(cached.fetched) < 300 { return cached.text }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("text/calendar", forHTTPHeaderField: "Accept")

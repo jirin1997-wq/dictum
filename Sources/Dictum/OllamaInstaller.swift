@@ -186,6 +186,13 @@ final class OllamaInstaller: ObservableObject {
         autoOn && enabled && installed && running && !pulling && !hasModel(models, model)
     }
 
+    /// Nothing left to set up: the Ollama app is installed and the chosen model is on disk (or the server listed it).
+    /// Checked before every gate: on 2026-12-03 a Mac with both waited for "another network than mobile data" and said
+    /// so in Settings, although nothing needed downloading.
+    nonisolated static func isAlreadyReady(installed: Bool, hasModel: Bool) -> Bool {
+        installed && hasModel
+    }
+
     /// Whether the setup may run now. Recording or dictating first (never compete with a call), then the first Whisper
     /// download (bandwidth), no network at all, a metered or Low Data network, and the free disk space (nil: unknown,
     /// allowed). Offline and metered are waits, polled every minute, not failures.
@@ -359,6 +366,12 @@ final class OllamaInstaller: ObservableObject {
                 Diagnostics.log("ollama", "automatická instalace pozastavena (schůzka, síť nebo vypnuto)")
                 runTask.cancel()
             }
+            return
+        }
+        // Ollama and the model are already here: done, before any network, disk or meeting check.
+        if !finished, Self.isAlreadyReady(installed: OllamaConnector.isInstalled, hasModel: OllamaConnector.hasModel) {
+            Diagnostics.log("ollama", "Ollama i model \(OllamaConnector.model) jsou nainstalované, automatická instalace není potřeba")
+            finish(toast: false)
             return
         }
         guard wanted else {

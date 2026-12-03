@@ -26,6 +26,7 @@ enum MeetingSummarizer {
     /// Short meeting name (3 to 6 words) from the transcript. Uses the on-device model when available,
     /// otherwise the most frequent topic words. Nil for an empty transcript.
     static func title(transcript: String) async -> String? {
+        await ClaudeConnector.ready()
         let lines = modelLines(transcript)
         // The first tenth of a longer meeting is mostly the lobby (greetings, small talk): the name comes from the rest.
         let body = lines.count > 20 ? Array(lines.dropFirst(lines.count / 10)) : lines
@@ -56,6 +57,7 @@ enum MeetingSummarizer {
     /// the whole meeting, so the name is about the main topic, not the first minutes. Nil when no model answers or
     /// nothing specific comes back (`MeetingTitles.clean`).
     static func title(summary: String, transcript: String, participants: [String], people: [String]) async -> String? {
+        await ClaudeConnector.ready()
         guard LanguageModel.isAvailable else { return nil }
         var parts: [String] = []
         var inSteps = false
@@ -104,6 +106,7 @@ enum MeetingSummarizer {
         guard hasEnoughContent(transcript) else {
             throw RuleSummarizer.usableLines(transcript).isEmpty ? Failure.empty : Failure.tooShort
         }
+        await ClaudeConnector.ready()
         if LanguageModel.isAvailable {
             // Invited people need not be the speakers, and need not have come: said so, or the model gives them speech.
             // Every name in one spelling, the one with diacritics: Teams writes "Adam Tkac", the transcript "Adam Tkáč".

@@ -23,8 +23,8 @@ enum UIRender {
             if let previousTab { UserDefaults.standard.set(previousTab, forKey: "overviewTab") }
             else { UserDefaults.standard.removeObject(forKey: "overviewTab") }
         }
-        // Built only when a view needs it: AppModel.init reads the keychain, which can wait on a password prompt
-        // and stall a render that needs no model (the feedback sheet).
+        // Built only when a view needs it: a render that needs no model (the feedback sheet) stays light. Renders
+        // never read the Keychain (see `Keychain.isHarness`).
         lazy var model = AppModel()
         // DICTUM_RENDER_EXPAND=browser opens that row of the Overview usage card.
         if let kind = ProcessInfo.processInfo.environment["DICTUM_RENDER_EXPAND"] {
@@ -155,6 +155,58 @@ enum UIRender {
                 model.previewModelReady()
                 model.previewRecording(startedAt: live.date, file: live.url)
                 part = AnyView(MeetingsView(model: model))
+            // A transcript with fictional people: the name above "Osoba 2" open as a field with the people to pick
+            // from under it (the second row marked, as after one ↓). Nothing is read or written.
+            case "speaker-rename":
+                let lines: [(String, String, String)] = [
+                    ("Já", "00:01", "Dobrý den, můžeme začít s plánem na první čtvrtletí."),
+                    ("Roman Bílý", "00:06", "Ahoj, mám připravená čísla z kampaně."),
+                    ("Osoba 2", "00:12", "Já bych k tomu doplnil výsledky newsletteru."),
+                    ("Osoba 2", "00:18", "Otevíranost byla 41 procent."),
+                    ("Simona Horáková", "01:02", "Díky, to se hodí do souhrnu.")
+                ]
+                let entries = lines.enumerated().map { index, line in
+                    AppModel.TranscriptEntry(speaker: line.0, time: line.1, text: line.2, index: index)
+                }
+                TranscriptBubble.assignColors(entries.map(\.speaker))
+                let suggestions = SpeakerSuggestions.build(current: "Osoba 2", speakers: entries.map(\.speaker),
+                                                           participants: ["Roman Bílý", "Simona Horáková", "Jan Šebek"],
+                                                           voices: ["Petra Malá"])
+                SpeakerNameDrafts.shared.editing = "line:2"
+                SpeakerPickerState.shared.highlight = 1
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                part = AnyView(VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        TranscriptBubble(entry: entry,
+                                         showHeader: index == 0 || entries[index - 1].speaker != entry.speaker,
+                                         onInlineSave: { _ in },
+                                         onRenameSpeaker: { _ in },
+                                         nameSuggestions: index == 2 ? suggestions : [],
+                                         onPickSpeaker: { _ in },
+                                         moveTargets: entries.map(\.speaker),
+                                         onMoveLine: { _ in })
+                    }
+                    Spacer()
+                }
+                .padding(24)
+                .background(Theme.canvas))
+            // The "Kdo mluvil?" chip of "Osoba 2" open for rewriting: the same picker as above a line, chip-sized.
+            case "speaker-chip-rename":
+                TranscriptBubble.assignColors(["Já", "Roman Bílý", "Osoba 2", "Simona Horáková"])
+                let suggestions = SpeakerSuggestions.build(current: "Osoba 2", speakers: ["Já", "Roman Bílý", "Osoba 2", "Simona Horáková"],
+                                                           participants: ["Roman Bílý", "Simona Horáková", "Jan Šebek"],
+                                                           voices: ["Petra Malá"])
+                SpeakerNameDrafts.shared.editing = "chip:Osoba 2"
+                SpeakerPickerState.shared.query = "s"
+                SpeakerPickerState.shared.hovered = 1
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                part = AnyView(VStack(alignment: .leading, spacing: 4) {
+                    SpeakerNameEditor(label: "Osoba 2", tint: TranscriptBubble.color(for: "Osoba 2"), suggestions: suggestions,
+                                      dotSize: 6, fontSize: 12, fieldWidth: 150, rename: { _ in }, pick: { _ in })
+                    Spacer()
+                }
+                .padding(24)
+                .background(Theme.canvas))
             // The feedback sheet with sample text, on the window canvas as a sheet would sit.
             case "feedback":
                 let draft = FeedbackDraft.shared

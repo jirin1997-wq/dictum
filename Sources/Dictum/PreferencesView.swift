@@ -15,6 +15,8 @@ struct PreferencesView: View {
     @AppStorage("appIconStyle") private var appIconStyle: String = AppIcon.Style.appleTV.rawValue
     @AppStorage("whisperModel") private var whisperModel: String = Transcriber.defaultModel
     @ObservedObject private var claudeKey = ClaudeKeyDraft.shared
+    /// Redraws "Klíč API: Uložen" once the key arrives from the background Keychain read.
+    @ObservedObject private var keychain = KeychainState.shared
     @AppStorage(ClaudeConnector.enabledDefaultsKey) private var cloudSummaries: Bool = false
     @AppStorage("googleClientID") private var googleClientID: String = ""
     @AppStorage("hudPosition") private var hudPosition: String = PanelPosition.bottomCenter.rawValue
@@ -294,7 +296,11 @@ struct PreferencesView: View {
             Text(L10n.t("Z kalendáře se berou názvy schůzek a dnešní schůzky se ukážou v přehledu. Stačí jedna z cest níže, Azure ani správce nejsou potřeba."))
                 .font(.fig(12))
                 .foregroundStyle(.secondary)
-            LabeledContent(L10n.t("Odkaz ICS z Outlooku"), value: model.icsConnected ? L10n.t("Připojeno") : L10n.t("Nepřipojeno"))
+            // While the Keychain is still being read (a password prompt may be waiting), "Nepřipojeno" would invite
+            // pasting the link again over the stored one.
+            let icsReading = !model.icsConnected && Keychain.isReading(account: ICSCalendar.keychainAccount)
+            LabeledContent(L10n.t("Odkaz ICS z Outlooku"),
+                           value: icsReading ? L10n.t("Načítám…") : (model.icsConnected ? L10n.t("Připojeno") : L10n.t("Nepřipojeno")))
             if model.icsConnected {
                 Button(L10n.t("Odpojit odkaz")) { model.disconnectICS() }
                     .buttonStyle(PaletteButtonStyle(prominent: false))
@@ -309,7 +315,7 @@ struct PreferencesView: View {
                         icsDraft.text = ""
                     }
                     .buttonStyle(PaletteButtonStyle(prominent: true))
-                    .disabled(model.icsChecking || icsDraft.text.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(icsReading || model.icsChecking || icsDraft.text.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button(L10n.t("Otevřít Outlook na webu")) {
                         if let url = URL(string: "https://outlook.office.com/calendar/options/calendar/SharedCalendars") {
                             NSWorkspace.shared.open(url)
@@ -346,8 +352,10 @@ struct PreferencesView: View {
             }
         }
         Section(L10n.t("Microsoft 365 (pokročilé)")) {
+            let outlookReading = !model.outlookConnected && MicrosoftCalendar.keychainAccounts.contains { Keychain.isReading(account: $0) }
             LabeledContent(L10n.t("Stav")) {
-                Text(model.outlookConnected ? L10n.t("Připojeno") : (m365ClientID.isEmpty ? L10n.t("Nepřipojeno") : L10n.t("Čeká na přihlášení")))
+                Text(outlookReading ? L10n.t("Načítám…")
+                     : model.outlookConnected ? L10n.t("Připojeno") : (m365ClientID.isEmpty ? L10n.t("Nepřipojeno") : L10n.t("Čeká na přihlášení")))
                     .foregroundStyle(.secondary)
             }
             TextField(L10n.t("Application (client) ID z Azure"), text: $m365ClientID)
@@ -362,7 +370,7 @@ struct PreferencesView: View {
                     model.connectOutlook(clientID: m365ClientID)
                 }
             }
-            .disabled(!model.outlookConnected && m365ClientID.isEmpty)
+            .disabled(outlookReading || (!model.outlookConnected && m365ClientID.isEmpty))
         }
         Section(L10n.t("Claude konektor (bez API klíče)")) {
             Text(L10n.t("Claude se připojí přímo k Dictum přes tvoje předplatné Claude. V Claude pak napiš třeba „shrň mi poslední schůzku a ulož souhrn do Dictum“. Claude čte schůzky jen z tohoto Macu, když se ho zeptáš."))
@@ -390,7 +398,9 @@ struct PreferencesView: View {
             Text(L10n.t("Přepis schůzky se při každém souhrnu odešle na api.anthropic.com. Bez zapnutí zůstává vše na Macu."))
                 .font(.fig(12))
                 .foregroundStyle(.secondary)
-            LabeledContent(L10n.t("Klíč API"), value: ClaudeConnector.storedKey != nil ? L10n.t("Uložen") : L10n.t("Není uložen"))
+            let keyReading = ClaudeConnector.storedKey == nil && Keychain.isReading(account: ClaudeConnector.keyAccount)
+            LabeledContent(L10n.t("Klíč API"),
+                           value: keyReading ? L10n.t("Načítám…") : (ClaudeConnector.storedKey != nil ? L10n.t("Uložen") : L10n.t("Není uložen")))
             SecureField(L10n.t("Vlož klíč Claude API"), text: $claudeKey.text)
                 .textFieldStyle(.roundedBorder)
             HStack(spacing: 8) {
@@ -399,7 +409,7 @@ struct PreferencesView: View {
                     claudeKey.text = ""
                 }
                 .buttonStyle(PaletteButtonStyle(prominent: true))
-                .disabled(claudeKey.text.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(keyReading || claudeKey.text.trimmingCharacters(in: .whitespaces).isEmpty)
                 if ClaudeConnector.storedKey != nil {
                     Button(L10n.t("Smazat klíč")) { ClaudeConnector.saveKey("") }
                         .buttonStyle(PaletteButtonStyle(prominent: false))

@@ -2,6 +2,7 @@ import AppKit
 import AuthenticationServices
 import CryptoKit
 import Foundation
+import os
 import Security
 
 /// One calendar entry for today.
@@ -45,9 +46,17 @@ final class MicrosoftCalendar: NSObject, ASWebAuthenticationPresentationContextP
     private var accessToken: String?
     private var accessExpiry = Date.distantPast
 
+    /// From memory only (see `Keychain`): false until the background read at launch has found the token.
     var isConnected: Bool {
-        Keychain.read(account: Self.keychainAccount) != nil
+        Keychain.cached(account: Self.keychainAccount) != nil
     }
+
+    /// Whether a token is stored, read off the main thread the first time.
+    func loadConnected() async -> Bool {
+        await Keychain.value(account: Self.keychainAccount) != nil
+    }
+
+    static var keychainAccounts: [String] { [keychainAccount] }
 
     // MARK: - Connect / disconnect
 
@@ -140,7 +149,7 @@ final class MicrosoftCalendar: NSObject, ASWebAuthenticationPresentationContextP
 
     private func validAccessToken(clientID: String) async throws -> String {
         if let accessToken, Date() < accessExpiry { return accessToken }
-        guard let refresh = Keychain.read(account: Self.keychainAccount) else { throw CalendarError.notConnected }
+        guard let refresh = await Keychain.value(account: Self.keychainAccount) else { throw CalendarError.notConnected }
         let tokens = try await tokenRequest([
             "client_id": clientID,
             "grant_type": "refresh_token",
@@ -270,26 +279,135 @@ private struct GraphEvents: Decodable {
 // MARK: - Keychain
 
 /// Minimal generic-password store for the refresh token.
+/// Secrets of Dictum in the login Keychain (calendar links and tokens, the Claude API key).
+///
+/// A Keychain read can wait for minutes: macOS may show a password prompt for it, and the calling thread blocks until
+/// the user answers. On 2026-12-03 the launch froze because the ICS link was read on the main thread while the app
+/// model was built. So nothing reads the Keychain on the main thread any more: values are read once on a background
+/// queue (`value(account:)`, `preload`) and kept in memory; views and other synchronous code use `cached(account:)`,
+/// which never touches the Keychain and only starts that background read when the value is not known yet.
 enum Keychain {
     private static let service = "com.jirinovak.dictum"
 
+    /// Values read or written so far, by account. `.some(nil)` means read and nothing is stored.
+    private static let known = OSAllocatedUnfairLock<[String: String?]>(initialState: [:])
+    /// One read at a time, so two callers never put up two password prompts for the same item.
+    private static let queue = DispatchQueue(label: "dictum.keychain", qos: .userInitiated)
+    /// When a read last failed, by account. A failure is not cached as "nothing stored" (the user may have denied or
+    /// cancelled the prompt, or the Keychain was still locked at login), so the value is read again, but not more than
+    /// once a minute: a denied prompt would otherwise come back on every redraw of a view.
+    private static let failedAt = OSAllocatedUnfairLock<[String: Date]>(initialState: [:])
+    private static let retryAfter: TimeInterval = 60
+
+    /// Keeps the value in memory at once and writes it on the background queue: deleting the old item may also wait
+    /// for a password prompt (an item made by an older build).
     static func save(_ value: String, account: String) {
-        delete(account: account)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: Data(value.utf8)
-        ]
-        SecItemAdd(query as CFDictionary, nil)
+        remember(value, account: account)
+        queue.async {
+            removeItem(account: account)
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: Data(value.utf8)
+            ]
+            if !isHarness { SecItemAdd(query as CFDictionary, nil) }
+        }
     }
 
-    /// UI renders never read secrets: a debug build asks for the Keychain password, which stalled the render and put a
-    /// password prompt on the user's screen.
-    private static let isRender = ProcessInfo.processInfo.environment["DICTUM_RENDER_UI"] != nil
+    static func delete(account: String) {
+        remember(nil, account: account)
+        queue.async { removeItem(account: account) }
+    }
 
-    static func read(account: String) -> String? {
-        guard !isRender else { return nil }
+    /// The value known in memory, without touching the Keychain. Nil while it has not been read yet; the first call
+    /// starts the background read, and `KeychainState` tells the views when it is there.
+    static func cached(account: String) -> String? {
+        if let value = known.withLock({ $0[account] }) { return value }
+        if !recentlyFailed(account) { preload([account]) }
+        return nil
+    }
+
+    /// Whether the value of `account` has been read (or written) in this run.
+    static func isLoaded(account: String) -> Bool {
+        known.withLock { $0[account] != nil }
+    }
+
+    /// Whether the value is still being read: not known yet and the last read did not fail just now. Settings show
+    /// "Načítám…" meanwhile instead of "not stored", which would invite storing it again.
+    static func isReading(account: String) -> Bool {
+        !isLoaded(account: account) && !recentlyFailed(account)
+    }
+
+    private static func recentlyFailed(_ account: String) -> Bool {
+        failedAt.withLock { $0[account].map { Date().timeIntervalSince($0) < retryAfter } ?? false }
+    }
+
+    /// The value, read from the Keychain on a background queue the first time. Safe to await from the main actor:
+    /// a password prompt then waits off the main thread.
+    static func value(account: String) async -> String? {
+        if let value = known.withLock({ $0[account] }) { return value }
+        return await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: loadOnQueue(account)) }
+        }
+    }
+
+    /// Starts the background reads of these accounts (at launch), so the views find the values in memory.
+    static func preload(_ accounts: [String]) {
+        queue.async { for account in accounts { _ = loadOnQueue(account) } }
+    }
+
+    /// On `queue` only. A value written meanwhile wins over the read. Only "found" and "not stored" are kept; a
+    /// failed read leaves the value unknown, to be read again after `retryAfter`.
+    private static func loadOnQueue(_ account: String) -> String? {
+        if let value = known.withLock({ $0[account] }) { return value }
+        guard !recentlyFailed(account) else { return nil }
+        let read: String?
+        switch readFromStore(account: account) {
+        case .value(let value): read = value
+        case .notFound: read = nil
+        case .failed(let status):
+            failedAt.withLock { $0[account] = Date() }
+            Diagnostics.log("klíčenka", "čtení \(account) selhalo: \(status), zkusím znovu za \(Int(retryAfter)) s")
+            DispatchQueue.main.async { KeychainState.shared.changed() }
+            return nil
+        }
+        failedAt.withLock { $0[account] = nil }
+        let result = known.withLock { values -> String? in
+            if let value = values[account] { return value }
+            values[account] = .some(read)
+            return read
+        }
+        DispatchQueue.main.async { KeychainState.shared.changed() }
+        return result
+    }
+
+    private static func remember(_ value: String?, account: String) {
+        known.withLock { $0[account] = .some(value) }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { KeychainState.shared.changed() }
+        } else {
+            DispatchQueue.main.async { KeychainState.shared.changed() }
+        }
+    }
+
+    /// UI renders and the self test never read secrets: a debug build asks for the Keychain password, which stalled
+    /// the render and put a password prompt on the user's screen.
+    private static let isHarness: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        return env["DICTUM_RENDER_UI"] != nil || env["DICTUM_SELFTEST"] != nil
+    }()
+
+    private enum ReadResult {
+        case value(String?)
+        case notFound
+        /// Denied or cancelled prompt (errSecAuthFailed, errSecUserCanceled), a locked Keychain
+        /// (errSecInteractionNotAllowed) or any other error: says nothing about what is stored.
+        case failed(OSStatus)
+    }
+
+    private static func readFromStore(account: String) -> ReadResult {
+        guard !isHarness else { return .notFound }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -298,12 +416,16 @@ enum Keychain {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess: return .value((result as? Data).flatMap { String(data: $0, encoding: .utf8) })
+        case errSecItemNotFound: return .notFound
+        default: return .failed(status)
+        }
     }
 
-    static func delete(account: String) {
+    private static func removeItem(account: String) {
+        guard !isHarness else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -311,4 +433,13 @@ enum Keychain {
         ]
         SecItemDelete(query as CFDictionary)
     }
+}
+
+/// Tells views that a Keychain value arrived in memory or changed, so "Připojeno" and "Klíč uložen" redraw.
+@MainActor
+final class KeychainState: ObservableObject {
+    static let shared = KeychainState()
+    @Published private(set) var revision = 0
+
+    func changed() { revision += 1 }
 }

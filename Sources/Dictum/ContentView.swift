@@ -716,6 +716,14 @@ struct TranscriptBubble: View {
     @ObservedObject private var inline = InlineLineEditState.shared
     /// Set by the meeting view: a click on the speaker's name turns it into a text field, Enter renames the speaker.
     var onRenameSpeaker: ((String) -> Void)? = nil
+    /// People offered under the open name field (only for the line being renamed; empty otherwise) and what a pick
+    /// does: merge with a speaker of this meeting, or take the name of a participant or a saved voice.
+    var nameSuggestions: [SpeakerSuggestion] = []
+    var onPickSpeaker: ((SpeakerSuggestion) -> Void)? = nil
+    /// Speakers of the meeting for "Patří mluvčímu" in the context menu, and what moving this one line does
+    /// (nil: a new speaker).
+    var moveTargets: [String] = []
+    var onMoveLine: ((String?) -> Void)? = nil
     @ObservedObject private var nameDrafts = SpeakerNameDrafts.shared
     private var nameKey: String { "line:\(entry.index)" }
 
@@ -786,48 +794,60 @@ struct TranscriptBubble: View {
 
     private var tint: Color { Self.color(for: entry.speaker) }
 
+    /// The name above this line is open for rewriting (only on the line that shows it).
+    private var isEditingName: Bool { showHeader && onRenameSpeaker != nil && nameDrafts.editing == nameKey }
+
+    private func pickSpeaker(_ suggestion: SpeakerSuggestion) {
+        guard nameDrafts.editing == nameKey else { return }
+        nameDrafts.editing = nil
+        onPickSpeaker?(suggestion)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if showHeader {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: 8, height: 8)
-                    if onRenameSpeaker != nil, nameDrafts.editing == nameKey {
-                        // Rewriting the name in place. Enter renames the speaker everywhere, Esc leaves it.
-                        InlineTitleField(text: entry.speaker, font: .systemFont(ofSize: 13, weight: .semibold)) { result in
-                            if nameDrafts.editing == nameKey { nameDrafts.editing = nil }
-                            let name = (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !name.isEmpty, name != entry.speaker else { return }
-                            onRenameSpeaker?(name)
-                        }
-                        .frame(width: 180, height: 17)
-                        .padding(.horizontal, 6)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.12)))
-                    } else {
-                    Text(entry.speaker)
-                        .font(.fig(13, .semibold))
-                        .foregroundStyle(tint)
-                        // The name above a line is the quickest way to rename that speaker (not "Já", the user).
-                        .onTapGesture {
-                            guard entry.speaker != "Já" else { return }
-                            if onRenameSpeaker != nil {
-                                nameDrafts.editing = nameKey
-                            } else {
-                                SpeakerDialogState.shared.ask(label: entry.speaker)
+                if isEditingName {
+                    // Rewriting the name in place; the people to pick from are listed under the line itself, so
+                    // the sentence being attributed stays in view. Enter renames the speaker everywhere (or picks
+                    // the marked person), Esc or a click elsewhere leaves it.
+                    SpeakerNameEditor(label: entry.speaker, time: entry.time, tint: tint, suggestions: nameSuggestions,
+                                      showsList: false, rename: { result in
+                        // Already closed by a pick from the list: the field only lost focus.
+                        guard nameDrafts.editing == nameKey else { return }
+                        nameDrafts.editing = nil
+                        let name = (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty, name != entry.speaker else { return }
+                        onRenameSpeaker?(name)
+                    }, pick: pickSpeaker)
+                    .padding(.top, 10)
+                } else {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 8, height: 8)
+                        Text(entry.speaker)
+                            .font(.fig(13, .semibold))
+                            .foregroundStyle(tint)
+                            // The name above a line is the quickest way to rename that speaker (not "Já", the user).
+                            .onTapGesture {
+                                guard entry.speaker != "Já" else { return }
+                                if onRenameSpeaker != nil {
+                                    nameDrafts.editing = nameKey
+                                } else {
+                                    SpeakerDialogState.shared.ask(label: entry.speaker)
+                                }
                             }
-                        }
-                        .onHover { inside in
-                            guard entry.speaker != "Já" else { return }
-                            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                        }
-                        .help(entry.speaker == "Já" ? "" : L10n.f("Pojmenovat %@", entry.speaker))
+                            .onHover { inside in
+                                guard entry.speaker != "Já" else { return }
+                                if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                            }
+                            .help(entry.speaker == "Já" ? "" : L10n.f("Pojmenovat %@", entry.speaker))
+                        Text(entry.time)
+                            .font(.fig(12))
+                            .foregroundStyle(.secondary)
                     }
-                    Text(entry.time)
-                        .font(.fig(12))
-                        .foregroundStyle(.secondary)
+                    .padding(.top, 10)
                 }
-                .padding(.top, 10)
             }
             if onInlineSave != nil, inline.index == entry.index {
                 // Editing this line in place. Enter saves, Esc cancels.
@@ -887,6 +907,11 @@ struct TranscriptBubble: View {
                     }
                 }
             }
+            if isEditingName {
+                SpeakerSuggestionList(label: entry.speaker, suggestions: nameSuggestions, pick: pickSpeaker)
+                    .padding(.leading, 16)
+                    .padding(.top, 2)
+            }
         }
         .contextMenu {
             if let onEdit {
@@ -894,6 +919,20 @@ struct TranscriptBubble: View {
             }
             if !isMe {
                 Button(L10n.t("Pojmenovat mluvčího…")) { SpeakerDialogState.shared.ask(label: entry.speaker) }
+            }
+            if let onMoveLine {
+                // Only this line goes to another speaker (the recognizer gave one sentence to the wrong person).
+                let others = moveTargets.filter { $0 != entry.speaker }
+                Menu(L10n.t("Patří mluvčímu")) {
+                    // No separator above "Nový mluvčí…" when nobody else speaks in the meeting.
+                    if !others.isEmpty {
+                        ForEach(others, id: \.self) { name in
+                            Button(name) { onMoveLine(name) }
+                        }
+                        Divider()
+                    }
+                    Button(L10n.t("Nový mluvčí…")) { onMoveLine(nil) }
+                }
             }
             if let onDelete {
                 Divider()

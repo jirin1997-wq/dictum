@@ -35,9 +35,26 @@ enum ClaudeConnector {
         UserDefaults.standard.bool(forKey: enabledDefaultsKey) && (ClaudeCLI.isInstalled || storedKey != nil)
     }
 
+    /// The key as known in memory (see `Keychain`): never waits for the Keychain. Nil until the background read at
+    /// launch has found it; requests use `loadKey()`.
     static var storedKey: String? {
-        guard let key = Keychain.read(account: keyAccount), !key.isEmpty else { return nil }
+        guard let key = Keychain.cached(account: keyAccount), !key.isEmpty else { return nil }
         return key
+    }
+
+    /// The key, read from the Keychain off the main thread the first time.
+    static func loadKey() async -> String? {
+        guard let key = await Keychain.value(account: keyAccount), !key.isEmpty else { return nil }
+        return key
+    }
+
+    /// Waits for the background Keychain read of the key when Claude is switched on and the key would decide the
+    /// provider (no Claude Code, no local model). Without it, a summary or name made while a Keychain prompt waits at
+    /// launch would quietly come from Apple's model or the rules and be saved as the meeting's summary.
+    static func ready() async {
+        guard UserDefaults.standard.bool(forKey: enabledDefaultsKey), !ClaudeCLI.isInstalled, !OllamaConnector.isEnabled,
+              !Keychain.isLoaded(account: keyAccount) else { return }
+        _ = await loadKey()
     }
 
     static func saveKey(_ key: String) {
@@ -60,10 +77,10 @@ enum ClaudeConnector {
             } catch {
                 // Not logged in or failed: fall back to the API key when one is stored, otherwise report the error.
                 Diagnostics.log("claude", "Claude Code selhal: \(error.localizedDescription)")
-                if storedKey == nil { throw error }
+                if await loadKey() == nil { throw error }
             }
         }
-        guard let key = storedKey else { throw Failure.noKey }
+        guard let key = await loadKey() else { throw Failure.noKey }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 180

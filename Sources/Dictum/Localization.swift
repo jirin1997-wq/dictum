@@ -913,6 +913,16 @@ enum L10n {
         ("Zkus to znovu. Když se to opakuje, zkontroluj mikrofon v Nastavení → Mikrofon.", "Try again. If it keeps happening, check the microphone in Settings → Microphone."),
         ("Zapni Claude v Nastavení → Připojení, nebo Apple Intelligence v Nastavení systému.",
          "Turn on Claude in Settings → Connections, or Apple Intelligence in System Settings."),
+        // Picking a person for a speaker, moving one line to another speaker
+        ("sloučit", "merge"),
+        ("účastník", "participant"),
+        ("uložený hlas", "saved voice"),
+        ("+%d dalších, piš jméno", "+%d more, type a name"),
+        ("Patří mluvčímu", "Belongs to speaker"),
+        ("Nový mluvčí…", "New speaker…"),
+        ("Replika přesunuta", "Line moved"),
+        ("Vrátit", "Undo"),
+        ("Přepis se nepodařilo uložit.", "The transcript could not be saved."),
         // Feedback
         ("Zpětná vazba", "Feedback"),
         ("Napsat zpětnou vazbu…", "Send feedback…"),

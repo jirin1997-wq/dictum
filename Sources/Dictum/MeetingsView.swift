@@ -782,6 +782,12 @@ struct MeetingsView: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             let entries = TranscriptSearch.filter(model.entries, query: transcriptSearch.query)
+                            let speakers = AppModel.orderedSpeakers(model.entries)
+                            // The people to pick from, only while a name above a line is open (reads the participants file).
+                            let renaming = nameDrafts.editing.flatMap { key in
+                                model.entries.first { "line:\($0.index)" == key }
+                            }
+                            let suggestions = renaming.map { model.speakerSuggestions(for: $0.speaker) } ?? []
                             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                                 TranscriptBubble(
                                     entry: entry,
@@ -789,7 +795,11 @@ struct MeetingsView: View {
                                     onEdit: { editDialog.open(entry, url: meeting.url) },
                                     onDelete: { model.deleteEntry(entry) },
                                     onInlineSave: { text in model.editEntry(entry, in: meeting.url, text: text, learn: false) },
-                                    onRenameSpeaker: { name in model.nameSpeaker(label: entry.speaker, name: name) }
+                                    onRenameSpeaker: { name in model.nameSpeaker(label: entry.speaker, name: name) },
+                                    nameSuggestions: renaming?.index == entry.index ? suggestions : [],
+                                    onPickSpeaker: { pick in model.pickSpeaker(label: entry.speaker, pick) },
+                                    moveTargets: speakers,
+                                    onMoveLine: { target in model.moveEntry(entry, to: target) }
                                 )
                                 .id(entry.index)
                                 // The line a search result opened: marked until another one is opened.
@@ -1201,17 +1211,19 @@ struct MeetingsView: View {
         let tint = TranscriptBubble.color(for: speaker.label)
         let key = "chip:" + speaker.label
         if nameDrafts.editing == key {
-            HStack(spacing: 5) {
-                Circle().fill(tint).frame(width: 6, height: 6)
-                InlineTitleField(text: speaker.label, font: .systemFont(ofSize: 12, weight: .semibold)) { result in
-                    renameFromField(label: speaker.label, key: key, value: result)
-                }
-                .frame(width: 150, height: 16)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(tint.opacity(0.12)))
-            .overlay(Capsule().stroke(tint.opacity(0.6), lineWidth: 1))
+            // The same picker as the name above a transcript line: type a name, or pick another speaker of this
+            // meeting (merge), a participant or a saved voice.
+            SpeakerNameEditor(label: speaker.label, tint: tint, suggestions: model.speakerSuggestions(for: speaker.label),
+                              dotSize: 6, fontSize: 12, fieldWidth: 150, rename: { result in
+                // Already closed by a pick from the list: the field only lost focus.
+                guard nameDrafts.editing == key else { return }
+                renameFromField(label: speaker.label, key: key, value: result)
+            }, pick: { suggestion in
+                guard nameDrafts.editing == key else { return }
+                nameDrafts.editing = nil
+                model.pickSpeaker(label: speaker.label, suggestion)
+            })
+            .padding(.vertical, 2)
         } else {
             Button {
                 nameDrafts.editing = key
@@ -1970,8 +1982,10 @@ final class SpeakerNameDrafts: ObservableObject {
     @Published var names: [String: String] = [:]
     @Published var showAll = false
     /// The speaker name being rewritten in place: "chip:<label>" for a chip, "line:<index>" for the name above
-    /// a transcript line. Nil when none.
-    @Published var editing: String?
+    /// a transcript line. Nil when none. Opening or closing one clears what was typed into the suggestion list.
+    @Published var editing: String? {
+        didSet { if editing != oldValue { SpeakerPickerState.shared.reset() } }
+    }
 }
 
 final class SpeakerDialogState: ObservableObject {
@@ -2195,8 +2209,31 @@ struct InlineTitleField: NSViewRepresentable {
     let text: String
     let font: NSFont
     let done: (String?) -> Void
+    /// Optional, for a field with a suggestion list under it: every change of the text, the arrow keys (-1 up, +1 down;
+    /// true when the list took the key) and Enter (true when the list picked an item, so `done` is not called).
+    var onChange: ((String) -> Void)? = nil
+    var onArrow: ((Int) -> Bool)? = nil
+    var onReturn: ((String) -> Bool)? = nil
+    /// False: leaving the field (a click elsewhere) cancels like Esc, only Enter commits. For a field that doubles as
+    /// a search box, where a half-typed "sim" must not become a name.
+    var commitOnEndEditing = true
 
-    func makeCoordinator() -> Coordinator { Coordinator(done: done) }
+    init(text: String, font: NSFont, onChange: ((String) -> Void)? = nil, onArrow: ((Int) -> Bool)? = nil,
+         onReturn: ((String) -> Bool)? = nil, commitOnEndEditing: Bool = true, done: @escaping (String?) -> Void) {
+        self.text = text
+        self.font = font
+        self.done = done
+        self.onChange = onChange
+        self.onArrow = onArrow
+        self.onReturn = onReturn
+        self.commitOnEndEditing = commitOnEndEditing
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator(done: done)
+        coordinator.commitOnEndEditing = commitOnEndEditing
+        return coordinator
+    }
 
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: text)
@@ -2207,7 +2244,9 @@ struct InlineTitleField: NSViewRepresentable {
         field.lineBreakMode = .byTruncatingTail
         field.delegate = context.coordinator
         DispatchQueue.main.async {
-            field.window?.makeFirstResponder(field)
+            // Already editing (the window made it its first responder when it appeared): asking again would end that
+            // session, and the end of editing commits and closes the field before anything was typed.
+            if field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
             field.currentEditor()?.selectAll(nil)
         }
         return field
@@ -2215,10 +2254,18 @@ struct InlineTitleField: NSViewRepresentable {
 
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.done = done
+        context.coordinator.onChange = onChange
+        context.coordinator.onArrow = onArrow
+        context.coordinator.onReturn = onReturn
+        context.coordinator.commitOnEndEditing = commitOnEndEditing
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var done: (String?) -> Void
+        var onChange: ((String) -> Void)?
+        var onArrow: ((Int) -> Bool)?
+        var onReturn: ((String) -> Bool)?
+        var commitOnEndEditing = true
         private var finished = false
 
         init(done: @escaping (String?) -> Void) { self.done = done }
@@ -2229,14 +2276,27 @@ struct InlineTitleField: NSViewRepresentable {
                 return true
             }
             if selector == #selector(NSResponder.insertNewline(_:)) {
-                finish((control as? NSTextField)?.stringValue)
+                let value = (control as? NSTextField)?.stringValue ?? ""
+                if let onReturn, !finished, onReturn(value) {
+                    // The list under the field took Enter (picked a person); the field only closes.
+                    finished = true
+                    return true
+                }
+                finish(value)
                 return true
             }
+            if selector == #selector(NSResponder.moveDown(_:)), let onArrow { return onArrow(1) }
+            if selector == #selector(NSResponder.moveUp(_:)), let onArrow { return onArrow(-1) }
             return false
         }
 
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            onChange?(field.stringValue)
+        }
+
         func controlTextDidEndEditing(_ notification: Notification) {
-            finish((notification.object as? NSTextField)?.stringValue)
+            finish(commitOnEndEditing ? (notification.object as? NSTextField)?.stringValue : nil)
         }
 
         private func finish(_ value: String?) {

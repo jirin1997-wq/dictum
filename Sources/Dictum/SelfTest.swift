@@ -89,6 +89,7 @@ enum SelfTest {
         callEndTimelines()
         placeholderStatuses()
         recordingCounter()
+        speakerPickAndMove()
         micOnlyVoices()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
@@ -1218,6 +1219,9 @@ enum SelfTest {
             I.gate(busy: busy, whisperReady: whisper, online: online, expensive: expensive, constrained: constrained, freeBytes: free)
         }
         check(gate() == .go, "ollama gate: idle Mac on normal network goes")
+        check(I.isAlreadyReady(installed: true, hasModel: true), "ollama auto: app and model installed is ready before any gate")
+        check(!I.isAlreadyReady(installed: true, hasModel: false) && !I.isAlreadyReady(installed: false, hasModel: true),
+              "ollama auto: the app without the model, or a model without the app, still needs the setup")
         check(gate(busy: true) == .busy && gate(busy: true, online: false) == .busy,
               "ollama gate: waits while recording or dictating")
         check(gate(whisper: false) == .whisperLoading, "ollama gate: waits for the Whisper download")
@@ -2728,8 +2732,38 @@ extension SelfTest {
               == Fix(heading: "Bílý, Roman", restored: true, base: nil), "only the heading changes when the file name has no status")
         check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_14-02 Tentative", heading: "Kampaň Vánoce", original: nil)
               == Fix(heading: nil, restored: false, base: "schuzka-2026-12-03_14-02"), "a name the user typed stays, the file loses the status")
+        typealias Origin = MeetingTitles.Origin
+        let manual = Origin(source: .user, original: "Working elsewhere")
+        check(MeetingTitles.isStatusTakenAsUserName(manual, heading: "Working elsewhere")
+              && MeetingTitles.isStatusTakenAsUserName(manual, heading: " working ELSEWHERE"),
+              "a status saved as the user's name by a manual start (same as its original) counts as a status")
+        check(!MeetingTitles.isStatusTakenAsUserName(Origin(source: .user, original: "Bílý, Roman"), heading: "Volno")
+              && !MeetingTitles.isStatusTakenAsUserName(Origin(source: .user, original: nil), heading: "Volno")
+              && !MeetingTitles.isStatusTakenAsUserName(manual, heading: "Kampaň Vánoce")
+              && !MeetingTitles.isStatusTakenAsUserName(Origin(source: .calendar, original: "Busy"), heading: "Busy")
+              && !MeetingTitles.isStatusTakenAsUserName(nil, heading: "Busy"),
+              "a status the user typed over another name, a renamed meeting and other origins stay as they are")
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_17-34 Working elsewhere", heading: "Working elsewhere", original: nil)
+              == Fix(heading: "Schůzka", restored: false, base: "schuzka-2026-12-03_17-34"),
+              "the manual start named by a status goes back to the time and gets a name from the summary")
         check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_11-50 Call with 404 Campaigns-chaos", heading: "Call with 404 Campaigns/chaos",
                                            original: nil) == nil, "a meeting with a real name is left alone")
+        // The repair's own decision, with the exact origin file of the meeting that was skipped on 2026-12-03.
+        let skipped = MeetingTitles.placeholderRepair(origin: manual, heading: "Working elsewhere",
+                                                      base: "schuzka-2026-12-03_17-34 Working elsewhere")
+        check(skipped?.fix == Fix(heading: "Schůzka", restored: false, base: "schuzka-2026-12-03_17-34")
+              && skipped?.origin == Origin(source: .calendar, original: nil),
+              "the repair renames the manual start named \"Working elsewhere\" and drops its user origin")
+        check(MeetingTitles.placeholderRepair(origin: manual, heading: nil, base: "schuzka-2026-12-03_17-34 Working elsewhere")?.fix.base
+              == "schuzka-2026-12-03_17-34", "without a heading the file name's status decides")
+        check(MeetingTitles.placeholderRepair(origin: Origin(source: .user, original: "Bílý, Roman"), heading: "Volno",
+                                              base: "schuzka-2026-12-03_09-00 Volno") == nil
+              && MeetingTitles.placeholderRepair(origin: manual, heading: "Kampaň Vánoce",
+                                                 base: "schuzka-2026-12-03_17-34 Working elsewhere") == nil,
+              "the repair leaves a status the user typed and a meeting the user renamed")
+        check(MeetingTitles.placeholderRepair(origin: Origin(source: .calendar, original: "Bílý, Roman"), heading: "Busy",
+                                              base: "schuzka-2026-12-02_10-00")?.fix == Fix(heading: "Bílý, Roman", restored: true, base: nil),
+              "a calendar status still gives way to the name before it")
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-rename-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -2779,5 +2813,61 @@ extension SelfTest {
                                         (isMe: true, time: 12, text: "pošleme newsletter zítra ráno"),
                                         (isMe: true, time: 40, text: "pošleme newsletter zítra ráno")])
         check(echo == [true, false, true], "a microphone line repeating the other side at the same moment is echo, later it is not")
+    }
+
+    /// Picking a person for a speaker's name (the list under the field) and giving one line to another speaker.
+    static func speakerPickAndMove() {
+        let built = SpeakerSuggestions.build(current: "Osoba 2",
+                                             speakers: ["Roman Bílý", "Já", "Osoba 2", "Osoba 3", "Já", "Roman Bílý"],
+                                             participants: ["Roman Bily", "Simona Horáková", "Jiří Tester"],
+                                             voices: ["Jan Šebek", "Simona Horáková"], owner: "Jiří Tester")
+        check(built.map(\.name) == ["Já", "Roman Bílý", "Osoba 3", "Simona Horáková", "Jan Šebek"],
+              "speaker list: Já first, the other speakers as they spoke, then participants and voices, each once, not the label itself or the user")
+        check(built.prefix(3).allSatisfy { $0.kind == .speaker } && built[3].kind == .participant && built[4].kind == .voice,
+              "speaker list: speakers of the meeting are merges, the rest are names")
+        let filtered = SpeakerSuggestions.filter(built, query: "sim hor")
+        check(filtered.map(\.name) == ["Simona Horáková"], "speaker list: typed words match word starts without diacritics")
+        check(SpeakerSuggestions.filter(built, query: "ja").map(\.name) == ["Já", "Jan Šebek"]
+              && SpeakerSuggestions.filter(built, query: "sebek").map(\.name) == ["Jan Šebek"],
+              "speaker list: \"ja\" finds Já and Jan, \"sebek\" finds Šebek")
+        check(SpeakerSuggestions.filter(built, query: "").count == built.count
+              && SpeakerSuggestions.filter(built, query: "Osoba 2", current: "Osoba 2").count == built.count,
+              "speaker list: an empty field or the unchanged label shows everyone")
+        check(SpeakerSuggestions.filter(built, query: "Petra Malá").isEmpty, "speaker list: a new name matches nobody, Enter keeps it")
+
+        let transcript = """
+        # Plánování Q1 – 3. 12. 2026 10:00
+
+        **Já** _00:01_: Dobrý den všem.
+
+        **Roman Bílý** _00:05_: Ahoj, můžeme začít.
+
+        **Osoba 2** _00:09_: Já mám připravené čísla.
+
+        **Osoba 2** _00:14_: Pošlu je po schůzce.
+
+        **Simona Horáková** _01:02_: Díky, to stačí.
+        """
+        let entries = AppModel.parse(transcript)
+        let line = entries[3]
+        let moved = AppModel.movedLine(in: transcript, index: 3, speaker: line.speaker, time: line.time, text: line.text, to: "Roman Bílý")
+        let after = moved.map(AppModel.parse) ?? []
+        check(after.count == entries.count && after[3].speaker == "Roman Bílý" && after[3].time == "00:14"
+              && after[3].text == "Pošlu je po schůzce.",
+              "move line: line 3 goes to the other speaker with its time and text")
+        check(zip(entries, after).enumerated().allSatisfy { $0.offset == 3 || ($0.element.0.speaker == $0.element.1.speaker
+                                                                                  && $0.element.0.time == $0.element.1.time
+                                                                                  && $0.element.0.text == $0.element.1.text) }
+              && moved?.hasPrefix("# Plánování Q1 – 3. 12. 2026 10:00\n\n**Já**") == true
+              && moved?.components(separatedBy: "\n").count == transcript.components(separatedBy: "\n").count,
+              "move line: the heading, blank lines and every other line stay")
+        check(AppModel.movedLine(in: transcript, index: 3, speaker: "Osoba 3", time: line.time, text: line.text, to: "Já") == nil
+              && AppModel.movedLine(in: transcript, index: 9, speaker: line.speaker, time: line.time, text: line.text, to: "Já") == nil,
+              "move line: a line that changed meanwhile or is gone is not touched")
+        check(AppModel.newSpeakerLabel(existing: ["Já", "Osoba 2", "Osoba 11", "Host 3", "Osoba"]) == "Osoba 12"
+              && AppModel.newSpeakerLabel(existing: ["Já", "Roman Bílý"]) == "Osoba 1",
+              "move line: a new speaker gets an Osoba number nobody uses")
+        check(AppModel.orderedSpeakers(entries) == ["Já", "Roman Bílý", "Osoba 2", "Simona Horáková"],
+              "move line: the menu lists each speaker once, as they first spoke")
     }
 }

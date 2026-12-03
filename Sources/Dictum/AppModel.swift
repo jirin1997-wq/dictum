@@ -1,6 +1,7 @@
 import ApplicationServices
 import AVFoundation
 import AppKit
+import Combine
 import Foundation
 import ScreenCaptureKit
 import ServiceManagement
@@ -84,6 +85,9 @@ final class AppModel: ObservableObject {
 
     // MARK: - Outlook calendar
 
+    /// From memory only: the Keychain is read in the background (`Keychain`), and `syncKeychainFlags` updates these
+    /// once the values are there. A Keychain read here, while the app model was built, froze the launch for minutes
+    /// behind a password prompt (2026-12-03).
     @Published private(set) var outlookConnected = MicrosoftCalendar.shared.isConnected
     /// Calendar access granted in macOS (EventKit). Set on refresh, so the settings views update.
     @Published private(set) var systemCalendarAllowed = SystemCalendar.hasAccess
@@ -119,6 +123,23 @@ final class AppModel: ObservableObject {
                 calendarError = L10n.f("Kalendář se nepodařilo načíst: %@", error.localizedDescription)
             }
         }
+    }
+
+    private var keychainWatch: AnyCancellable?
+
+    /// Starts the background Keychain reads and keeps the "connected" flags in step with what they find.
+    private func watchKeychain() {
+        Keychain.preload([ICSCalendar.keychainAccount, ClaudeConnector.keyAccount] + MicrosoftCalendar.keychainAccounts)
+        keychainWatch = KeychainState.shared.$revision.sink { [weak self] _ in
+            // The publisher fires before the value changes: read the cache on the next turn.
+            DispatchQueue.main.async { self?.syncKeychainFlags() }
+        }
+    }
+
+    private func syncKeychainFlags() {
+        // While a new link is being checked, connectICS sets the flag itself (a link that fails is not kept).
+        if !icsChecking, Keychain.isLoaded(account: ICSCalendar.keychainAccount) { icsConnected = ICSCalendar.isConnected }
+        if MicrosoftCalendar.keychainAccounts.allSatisfy(Keychain.isLoaded) { outlookConnected = MicrosoftCalendar.shared.isConnected }
     }
 
     func disconnectICS() {
@@ -167,7 +188,9 @@ final class AppModel: ObservableObject {
     /// Then saved meetings are named after the calendar event they were recorded in (`applyCalendarTitles`).
     func refreshCalendar() async {
         systemCalendarAllowed = SystemCalendar.hasAccess
-        icsConnected = ICSCalendar.isConnected
+        // Off the main thread the first time (a Keychain prompt must never stop the window).
+        icsConnected = await ICSCalendar.loadURL() != nil
+        outlookConnected = await MicrosoftCalendar.shared.loadConnected()
         var events = SystemCalendar.todayEvents()
         var problem: String?
         if icsConnected {
@@ -209,8 +232,6 @@ final class AppModel: ObservableObject {
         var renamed = 0
         for meeting in candidates {
             let origin = MeetingTitles.origin(of: meeting.url)
-            // A name the user typed stays, even when it is a status word ("Volno", "Private").
-            if origin?.source == .user { continue }
             let heading = Self.headingTitle(of: meeting.url)
             switch origin?.source {
             case .user?, .calendar?: continue
@@ -500,6 +521,101 @@ final class AppModel: ObservableObject {
                              primary: nil, secondary: nil)
         }
         loadSelected()
+    }
+
+    /// The speakers of a transcript, each once, in the order they first spoke.
+    nonisolated static func orderedSpeakers(_ entries: [TranscriptEntry]) -> [String] {
+        var seen = Set<String>()
+        return entries.map(\.speaker).filter { seen.insert($0).inserted }
+    }
+
+    /// People to offer while the name of `label` is rewritten above a line: the other speakers of the open meeting
+    /// (a pick merges), its Teams participants and the saved voices.
+    func speakerSuggestions(for label: String) -> [SpeakerSuggestion] {
+        SpeakerSuggestions.build(current: label, speakers: Self.orderedSpeakers(entries),
+                                 participants: selected.map { TeamsParticipants.load(for: $0.url) } ?? [],
+                                 voices: speakerProfiles.map(\.name), owner: NSFullUserName())
+    }
+
+    /// A person picked from the list under the name field: a speaker of this meeting is the same person, so the two
+    /// labels merge; a participant or a saved voice names the speaker (which merges too if that name already speaks).
+    func pickSpeaker(label: String, _ pick: SpeakerSuggestion) {
+        switch pick.kind {
+        case .speaker: mergeSpeaker(label: label, into: pick.name)
+        case .participant, .voice: nameSpeaker(label: label, name: pick.name)
+        }
+    }
+
+    /// Gives one line of the open meeting to another speaker; nil: a new one ("Osoba N", not used in the meeting yet),
+    /// whose name field opens right away. Only the transcript changes: the voice samples (`.speakers.json`) belong to
+    /// whole labels and stay, and no saved voice learns from one moved line. The transcript is backed up before the
+    /// first change (`.md.bak`). A toast offers to move the line back; `undo` is that move back (no toast of its own).
+    func moveEntry(_ entry: TranscriptEntry, to target: String?, undo: Bool = false) {
+        guard let url = selected?.url, !isBusy(url) else { return }
+        let samples = (try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)))
+            .flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+        let speaker = target ?? Self.newSpeakerLabel(existing: entries.map(\.speaker) + samples.map(\.label))
+        guard speaker != entry.speaker, !speaker.isEmpty else { return }
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let moved = Self.movedLine(in: text, index: entry.index, speaker: entry.speaker, time: entry.time,
+                                         text: entry.text, to: speaker) else {
+            lastError = L10n.t("Replika se mezitím změnila. Zkus to znovu.")
+            loadSelected()
+            return
+        }
+        guard Self.backupBeforeRename(url), (try? moved.write(to: url, atomically: true, encoding: .utf8)) != nil else {
+            lastError = L10n.t("Přepis se nepodařilo uložit.")
+            return
+        }
+        Diagnostics.log("mluvčí", "replika \(entry.index) \(undo ? "vrácena" : "přesunuta") \(entry.speaker) → \(speaker)")
+        loadSelected()
+        guard !undo else { return }
+        if target == nil {
+            // A new speaker: name them in place at once (the header of this line is now theirs).
+            SpeakerNameDrafts.shared.editing = "line:\(entry.index)"
+        }
+        let original = entry.speaker
+        panels.showToast(title: L10n.t("Replika přesunuta"), message: "\(original) → \(speaker)",
+                         primary: (label: L10n.t("Vrátit"), action: { [weak self] in
+                             guard let self, self.selected?.url == url else { return }
+                             // A name field opened for the new speaker belongs to a label that goes away.
+                             if SpeakerNameDrafts.shared.editing == "line:\(entry.index)" { SpeakerNameDrafts.shared.editing = nil }
+                             // The line as it is now: the new speaker may have been named or merged since the move,
+                             // so it goes back from whoever has it, as long as it is still the same sentence.
+                             guard let current = self.entries.first(where: { $0.index == entry.index }),
+                                   current.time == entry.time, current.text == entry.text else {
+                                 self.lastError = L10n.t("Replika se mezitím změnila. Zkus to znovu.")
+                                 return
+                             }
+                             guard current.speaker != original else { return }
+                             self.moveEntry(current, to: original, undo: true)
+                         }), secondary: nil)
+    }
+
+    /// The transcript with line `index` (counted among the "**Speaker** _mm:ss_: text" lines) given to `target`.
+    /// The time, the text, the heading and every other line stay as they are. Nil when that line is not the expected
+    /// one any more (the file changed after the view read it) or the index is out of range.
+    nonisolated static func movedLine(in transcript: String, index: Int, speaker: String, time: String, text: String,
+                                      to target: String) -> String? {
+        var lines = transcript.components(separatedBy: "\n")
+        var seen = -1
+        for (position, line) in lines.enumerated() where line.firstMatch(of: linePattern) != nil {
+            seen += 1
+            guard seen == index else { continue }
+            guard line == "**\(speaker)** _\(time)_: \(text)" else { return nil }
+            lines[position] = "**\(target)** _\(time)_: \(text)"
+            return lines.joined(separator: "\n")
+        }
+        return nil
+    }
+
+    /// A speaker label nobody uses yet: "Osoba N" one above the highest "Osoba" number in `existing`.
+    nonisolated static func newSpeakerLabel(existing: [String]) -> String {
+        let numbers = existing.compactMap { label -> Int? in
+            guard label.hasPrefix("Osoba ") else { return nil }
+            return Int(label.dropFirst("Osoba ".count))
+        }
+        return "Osoba \((numbers.max() ?? 0) + 1)"
     }
 
     /// Speakers of the open meeting that sound like another speaker (score ≥ 0.70), to offer a merge.
@@ -948,6 +1064,7 @@ final class AppModel: ObservableObject {
             return (busy, "nahrávání=\(self.isMeetingRecording ? "ano" : "ne") zpřesňování=\(self.refining.count) "
                     + "souhrny=\(self.summarizing.count) diktování=\(self.isDictating ? "ano" : "ne") dávky=\(self.batchBusy.count)")
         }
+        watchKeychain()
         recoverCrashedRecordings()
         resumeUnfinishedRefines()
         SpeakerDialogState.participantsProvider = { [weak self] in self?.participantsOfSelected() ?? [] }
@@ -1139,11 +1256,12 @@ final class AppModel: ObservableObject {
 
     /// Version 0.4 named meetings after a free/busy Outlook calendar ("Busy", "Tentative", 2026-12-02), and a recording
     /// started by hand still took such a status as its name and file name until 2026-12-03 ("… Working elsewhere.md").
-    /// Once (V2): the heading gets back the name it had before (the Teams name in the origin file) or the default, so a
+    /// Once (V3): the heading gets back the name it had before (the Teams name in the origin file) or the default, so a
     /// name is made from the summary; a file name with the status loses it, with all files of the meeting. The transcript
-    /// is backed up first (`.md.bak`).
+    /// is backed up first (`.md.bak`). V3 (2026-12-03) also repairs a status that a manual start saved as the user's own
+    /// name (`MeetingTitles.isStatusTakenAsUserName`), which V2 left alone.
     func repairPlaceholderTitles() {
-        let key = "calendarPlaceholderRepairV2"
+        let key = "calendarPlaceholderRepairV3"
         let env = ProcessInfo.processInfo.environment
         guard !UserDefaults.standard.bool(forKey: key),
               ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
@@ -1151,13 +1269,14 @@ final class AppModel: ObservableObject {
         var repaired = 0
         var toName: [URL] = []
         for meeting in meetings where !isWorking(meeting.url) {
-            let origin = MeetingTitles.origin(of: meeting.url)
-            // A name the user typed stays, even when it is a status word ("Volno", "Private").
-            if origin?.source == .user { continue }
             let heading = Self.headingTitle(of: meeting.url)
             let base = meeting.url.deletingPathExtension().lastPathComponent
-            guard let fix = MeetingTitles.placeholderFix(base: base, heading: heading, original: origin?.original),
+            // A name the user typed stays, even a status word ("Volno"); a status a manual start saved as the user's
+            // name is repaired like one from the calendar (MeetingTitles.placeholderRepair).
+            guard let repair = MeetingTitles.placeholderRepair(origin: MeetingTitles.origin(of: meeting.url),
+                                                               heading: heading, base: base),
                   Self.backupBeforeRename(meeting.url) else { continue }
+            let (fix, origin) = repair
             var url = meeting.url
             if let newHeading = fix.heading, let text = try? String(contentsOf: url, encoding: .utf8) {
                 try? Self.renamedTranscript(text, to: newHeading, start: meeting.date).write(to: url, atomically: true, encoding: .utf8)
@@ -2163,7 +2282,7 @@ final class AppModel: ObservableObject {
 
     /// Parses lines written by Notetaker: `**Speaker** _mm:ss_: text`.
     /// One transcript line: speaker, time, text. Minutes can have three digits in meetings over 99 minutes.
-    static var linePattern: Regex<(Substring, Substring, Substring, Substring)> {
+    nonisolated static var linePattern: Regex<(Substring, Substring, Substring, Substring)> {
         try! Regex(#"^\*\*(.+?)\*\* _(\d{2,}:\d{2})_: (.*)$"#)
     }
 

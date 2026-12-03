@@ -128,6 +128,17 @@ enum MeetingTitles {
         return clean.isEmpty || foldedPlaceholders.contains(clean)
     }
 
+    /// A name marked as typed by the user that is really the calendar status a recording started by hand took
+    /// ("schuzka-2026-12-03_17-34 Working elsewhere.md" with {"source":"user","original":"Working elsewhere"}): the name
+    /// is a status and the same as the one it "replaced", so the user never typed it. A status the user typed over
+    /// another name ("Volno" over "Bílý, Roman") stays.
+    static func isStatusTakenAsUserName(_ origin: Origin?, heading: String?) -> Bool {
+        guard let origin, origin.source == .user, let original = origin.original, isPlaceholderTitle(original),
+              !foldedStatus(original).isEmpty else { return false }
+        guard let heading else { return true }
+        return foldedStatus(heading) == foldedStatus(original)
+    }
+
     /// What to change on a meeting named by a free/busy status. `base`: its file name without ".md"; `heading`: the name in
     /// its transcript; `original`: the name before it was replaced (origin file). `heading` is the new name of the transcript
     /// (the original one when there is a real one, `restored`; otherwise the default "Schůzka", so the summary names it);
@@ -136,6 +147,21 @@ enum MeetingTitles {
         var heading: String?
         var restored = false
         var base: String?
+    }
+
+    /// The one-time repair's decision for one meeting: the fix and the origin it is made under. Nil leaves the meeting
+    /// alone. A name the user typed stays, even a status word ("Volno" over "Bílý, Roman"); a status that a manual
+    /// start saved as the user's name (`isStatusTakenAsUserName`) is treated as a status from the calendar with no
+    /// name before it, so the heading goes back to the default and the file name loses the status.
+    static func placeholderRepair(origin: Origin?, heading: String?, base: String) -> (fix: PlaceholderFix, origin: Origin?)? {
+        var origin = origin
+        if origin?.source == .user {
+            let shown = heading ?? fileTitle(of: URL(fileURLWithPath: base + ".md"))
+            guard isStatusTakenAsUserName(origin, heading: shown) else { return nil }
+            origin = Origin(source: .calendar, original: nil)
+        }
+        guard let fix = placeholderFix(base: base, heading: heading, original: origin?.original) else { return nil }
+        return (fix, origin)
     }
 
     static func placeholderFix(base: String, heading: String?, original: String?) -> PlaceholderFix? {
