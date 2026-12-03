@@ -126,6 +126,35 @@ enum UIRender {
                 LauncherState.shared.stopNotice = .init(title: L10n.t("Notetaker zastaven"), detail: L10n.t("Hovor skončil."),
                                                         done: variant != "launcher-stopping", resumable: variant == "launcher-resume")
                 part = AnyView(LauncherView(model: model).background(Color(white: 0.85)))
+            // A running recording: the launcher handle with its counter (12:34), the open pill with the counter beside
+            // "Ukončit Notetaker" (over an hour), the dictation label with the key from Settings.
+            case "launcher-recording", "launcher-recording-pill", "launcher-dictate":
+                if variant != "launcher-dictate" {
+                    model.previewRecording(startedAt: Date().addingTimeInterval(variant == "launcher-recording" ? -754 : -3_725), file: nil)
+                }
+                if variant != "launcher-recording" {
+                    LauncherState.shared.expanded = true
+                    LauncherState.shared.hovered = variant == "launcher-dictate" ? "dictate" : "meeting"
+                }
+                part = AnyView(LauncherView(model: model).background(Color(white: 0.85)))
+            // The meetings list during a recording, with made-up meetings (no files are read): the live card and the
+            // recording's row with their counters.
+            case "meetings-recording":
+                let folder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                let now = Date()
+                let live = AppModel.MeetingFile(url: folder.appendingPathComponent("schuzka-render-live.md"),
+                                                date: now.addingTimeInterval(-2_754), heading: nil)
+                let older = [("Plánování Q1", -26_000.0), ("Stand-up e-shop", -90_000.0), ("Revize newsletteru", -180_000.0)]
+                    .enumerated().map { index, item in
+                        AppModel.MeetingFile(url: folder.appendingPathComponent("schuzka-render-\(index).md"),
+                                             date: now.addingTimeInterval(item.1), heading: item.0)
+                    }
+                model.meetings = [live] + older
+                // Drawn on white: in light mode unless dark is asked for (a dark system drew white text on the white page).
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                model.previewModelReady()
+                model.previewRecording(startedAt: live.date, file: live.url)
+                part = AnyView(MeetingsView(model: model))
             // The feedback sheet with sample text, on the window canvas as a sheet would sit.
             case "feedback":
                 let draft = FeedbackDraft.shared

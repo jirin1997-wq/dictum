@@ -18,9 +18,16 @@ enum AudioFile {
             appendSample(index < system.count ? system[index] : 0, to: &pcm)
         }
 
+        var file = header(dataBytes: pcm.count)
+        file.append(pcm)
+        try file.write(to: url, options: .atomic)
+    }
+
+    /// The 44-byte header of a 16 kHz, 16-bit stereo PCM file with `dataBytes` of samples after it.
+    static func header(dataBytes: Int) -> Data {
         var file = Data()
         file.append(contentsOf: Array("RIFF".utf8))
-        appendUInt32(UInt32(36 + pcm.count), to: &file)
+        appendUInt32(UInt32(36 + dataBytes), to: &file)
         file.append(contentsOf: Array("WAVE".utf8))
         file.append(contentsOf: Array("fmt ".utf8))
         appendUInt32(16, to: &file)
@@ -31,9 +38,16 @@ enum AudioFile {
         appendUInt16(4, to: &file)              // block align
         appendUInt16(16, to: &file)             // bits per sample
         file.append(contentsOf: Array("data".utf8))
-        appendUInt32(UInt32(pcm.count), to: &file)
-        file.append(pcm)
-        try file.write(to: url, options: .atomic)
+        appendUInt32(UInt32(dataBytes), to: &file)
+        return file
+    }
+
+    /// Mono samples as little-endian 16-bit PCM, quantized exactly like `write`, so a file assembled from these bytes
+    /// (RecordingSpool) is the same file `write` makes from the same samples.
+    static func pcm16(_ samples: [Float]) -> Data {
+        var data = Data(capacity: samples.count * 2)
+        for sample in samples { appendSample(sample, to: &data) }
+        return data
     }
 
     static func read(from url: URL) throws -> (mic: [Float], system: [Float]) {

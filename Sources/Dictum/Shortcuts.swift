@@ -211,8 +211,11 @@ struct ShortcutsSettings: View {
             }
             .padding(.vertical, 4)
         }
-        Text(L10n.t("Klávesa fn funguje jen tehdy, když ji systém nepoužívá pro 🌐. Jinak v Nastavení → Klávesnice nastav „Stisknutí klávesy 🌐“ na „Nedělat nic“."))
-            .font(.fig(12))
-            .foregroundStyle(.secondary)
+        // Only when a shortcut uses fn: the hint said "fn" to everybody, also to users of Right ⌥.
+        if editor.bindings.contains(where: { $0.key.label.contains("fn") }) {
+            Text(L10n.t("Klávesa fn funguje jen tehdy, když ji systém nepoužívá pro 🌐. Jinak v Nastavení → Klávesnice nastav „Stisknutí klávesy 🌐“ na „Nedělat nic“."))
+                .font(.fig(12))
+                .foregroundStyle(.secondary)
+        }
     }
 }

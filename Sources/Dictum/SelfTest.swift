@@ -84,6 +84,12 @@ enum SelfTest {
         cleanupRules()
         feedbackRules()
         meetingStatsRules()
+        recordingSpool()
+        performanceLine()
+        callEndTimelines()
+        placeholderStatuses()
+        recordingCounter()
+        micOnlyVoices()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -731,6 +737,77 @@ enum SelfTest {
         check(bold != nil, "Geist has a bold face")
     }
 
+    /// Phone on speaker next to the Mac: both voices on the microphone, a silent system channel (2026-12-03).
+    static func micOnlyVoices() {
+        // A tone at a given level in dB (RMS) standing in for a voice.
+        func voice(_ seconds: Double, db: Float) -> [Float] {
+            let amplitude = Float(pow(10, Double(db) / 20)) * Float(2).squareRoot()
+            return (0..<Int(seconds * 16_000)).map { amplitude * sin(Float($0) * 0.2) }
+        }
+        check(MicVoices.isSilent(silence(60)), "a system channel of zeros is silent")
+        check(MicVoices.isSilent((0..<(60 * 16_000)).map { 0.0003 * sin(Float($0) * 0.7) }), "−88 dB noise on the system channel is silent")
+        check(!MicVoices.isSilent(silence(30) + voice(5, db: -30) + silence(25)), "a remote voice of 5 s in a minute is not silent")
+        check(MicVoices.isSilent([]), "an empty system channel is silent")
+        // A 60 min presentation where the other side asks one question: counted in blocks, not as a share of the meeting.
+        check(!MicVoices.isSilent(silence(300) + voice(10, db: -30) + silence(290)), "10 s of remote speech in 10 min is not silent")
+        check(MicVoices.isSilent(silence(30) + voice(1, db: -30) + silence(29)), "one click of 1 s on the system channel is still silent")
+
+        // The level rule only among the voices around the stretch (2026-12-03 17:34: S3 spoke only in the last minutes).
+        typealias T = SpeakerDiarizer.Turn
+        let phoneTurns = [T(speaker: "S1", start: 0, end: 30), T(speaker: "S2", start: 30, end: 60),
+                          T(speaker: "S1", start: 1_000, end: 1_030), T(speaker: "S2", start: 1_030, end: 1_060),
+                          T(speaker: "S3", start: 2_400, end: 2_500)]
+        let phoneLevels: [String: Float] = ["S1": -25, "S2": -37, "S3": -47]
+        check(MicVoices.pickByLevel(-44, from: 1_100, to: 1_105, me: "S1", turns: phoneTurns, levels: phoneLevels) == .cluster("S2"),
+              "a quiet stretch mid-call is the caller, not a voice heard only at the end")
+        check(MicVoices.pickByLevel(-26, from: 1_100, to: 1_105, me: "S1", turns: phoneTurns, levels: phoneLevels) == .me,
+              "a loud stretch is the user at the Mac")
+        check(MicVoices.pickByLevel(-46, from: 2_450, to: 2_455, me: "S1", turns: phoneTurns + [T(speaker: "S2", start: 2_380, end: 2_400)],
+                                    levels: phoneLevels) == .cluster("S3"),
+              "with two other voices around, a stretch at one voice's level is that voice")
+        check(MicVoices.pickByLevel(-42, from: 2_450, to: 2_455, me: "S1", turns: phoneTurns + [T(speaker: "S2", start: 2_380, end: 2_400)],
+                                    levels: phoneLevels) == .unknown,
+              "with two other voices around, a level between them is nobody's (no blind merge into the main voice)")
+        check(MicVoices.pickByLevel(-44, from: 1_100, to: 1_105, me: nil, turns: phoneTurns, levels: phoneLevels) == nil
+              && MicVoices.pickByLevel(-44, from: 1_500, to: 1_505, me: "S1", turns: phoneTurns, levels: phoneLevels) == nil,
+              "without the user's voice, or with no other voice around, the level decides nothing")
+
+        let level = MicVoices.speechLevel((silence(1) + voice(1, db: -26) + silence(1))[...]) ?? 0
+        check(abs(level - -26) < 0.5, "speech level ignores the pauses around the speech")
+        check(MicVoices.speechLevel(silence(2)[...]) == nil, "silence has no speech level")
+        let turns = [SpeakerDiarizer.Turn(speaker: "S1", start: 0, end: 2), SpeakerDiarizer.Turn(speaker: "S2", start: 2, end: 4)]
+        let levels = MicVoices.clusterLevels(voice(2, db: -25) + voice(2, db: -37), turns: turns)
+        check(abs((levels["S1"] ?? 0) - -25) < 0.5 && abs((levels["S2"] ?? 0) - -37) < 0.5, "cluster levels follow their turns")
+
+        let clusters: [String: [Float]] = ["S1": [1, 0, 0, 0], "S2": [0, 1, 0, 0], "S3": [0, 0, 1, 0]]
+        let nearCaller: [Float] = [0.1, 0.78, 0.0, 0.62]   // 0.78 to S2
+        let nearest = MicVoices.nearestCluster(nearCaller, in: clusters)
+        check(nearest?.cluster == "S2" && (nearest?.similarity ?? 0) >= MicVoices.nearestSimilarity,
+              "a stretch outside the turns joins the voice it is 0.78 like")
+        let vague: [Float] = [0.3, 0.3, 0.3, 0.85]
+        check((MicVoices.nearestCluster(vague, in: clusters)?.similarity ?? 1) < MicVoices.nearestSimilarity,
+              "a stretch only 0.3 like any voice joins none")
+        check(MicVoices.nearestCluster(nearCaller, in: clusters, excluding: ["S2"])?.cluster != "S2", "the loudspeakers are never the nearest voice")
+
+        let nearMe: [Float] = [0.7, 0.4, 0.1, 0.58]
+        check(MicVoices.staysMine(own: nearMe, similarity: 0.5, cluster: "S1", embeddings: clusters),
+              "the user's cluster, a voice a little short of the profile and nearest to the user, stays Já")
+        check(!MicVoices.staysMine(own: nearMe, similarity: 0.42, cluster: "S1", embeddings: clusters),
+              "a colleague at 0.42 to the profile is not the user even in the user's cluster")
+        check(!MicVoices.staysMine(own: nearCaller, similarity: 0.5, cluster: "S1", embeddings: clusters),
+              "a voice nearer another cluster is that person, not the user")
+
+        check(MicVoices.sideByLevel(-26, me: -25, other: -37) == .me, "−26 dB is the user at the Mac")
+        check(MicVoices.sideByLevel(-38, me: -25, other: -37) == .other, "−38 dB is the phone's loudspeaker")
+        check(MicVoices.sideByLevel(-31, me: -25, other: -37) == .previous, "halfway between keeps the previous speaker")
+        check(MicVoices.sideByLevel(-30, me: -30, other: -33) == nil, "voices 3 dB apart cannot be told by level")
+
+        check(MicVoices.isNoise(level: -55, quietest: -47), "a speechless stretch 8 dB below the quietest voice is noise")
+        check(!MicVoices.isNoise(level: -45, quietest: -47), "a stretch at the level of a voice is kept")
+        check(MicVoices.isNoise(level: nil, quietest: -47), "a stretch with no sound frame is noise")
+        check(!MicVoices.isNoise(level: -60, quietest: nil), "without voice levels nothing is dropped")
+    }
+
     /// A tone standing in for speech, and silence.
     private static func tone(_ seconds: Double) -> [Float] {
         (0..<Int(seconds * 16_000)).map { 0.3 * sin(Float($0) * 0.2) }
@@ -759,6 +836,15 @@ enum SelfTest {
         let point = Notetaker.cutPoint(long, from: 0, window: 15 * 16_000)
         check(point > 13 * 16_000 && point < Int(13.4 * 16_000), "refine window is cut in the pause before its end")
         check(Notetaker.cutPoint(tone(5), from: 0, window: 15 * 16_000) == 5 * 16_000, "short audio is one window")
+
+        // A backlog of 70 s goes to Whisper in pieces of at most 25 s, each at a pause.
+        let backlog = (0..<7).reduce([Float]()) { audio, _ in audio + tone(9.5) + silence(0.5) }
+        let first = Notetaker.liveChunkEnd(backlog, final: false)
+        check(first > 0 && first <= Notetaker.liveMaxChunk && first % (10 * 16_000) > Int(9.5 * 16_000),
+              "a long backlog is cut at a pause within its first 25 s")
+        check(Notetaker.liveChunkEnd(backlog, final: true) == first, "at stop a long rest also goes in bounded pieces")
+        check(Notetaker.liveChunkEnd(tone(5), final: true) == 5 * 16_000 && Notetaker.liveChunkEnd(tone(5), final: false) == 0,
+              "a short rest goes whole at stop and waits for a pause before")
     }
 
     static func refineUnits() {
@@ -1433,16 +1519,16 @@ enum SelfTest {
               "a Teams call gone with the microphone off for 65 s stops the recording, even while someone talks")
         check(verdict(.teamsEnded, endFor: 5, checks: 1, absent: 5) == .keep,
               "a 5 s Teams window reload with the microphone off does not stop it (2026-11-26 17:12)")
-        check(verdict(.teamsEnded, endFor: 35, checks: 7, absent: 35) == .keep,
-              "a 35 s gap while moving to another call does not stop it (2026-11-26 17:13)")
-        check(verdict(.teamsEnded, endFor: 55, checks: 12, absent: 55) != .stop(.teamsEnded),
-              "55 s is below the end confirmation")
-        check(verdict(.teamsEnded, endFor: 59.9, checks: 13, absent: 60) == .stop(.teamsEnded),
-              "timer drift: the 13th check at 59.9 s stops instead of showing 1 s")
-        check(verdict(.teamsEnded, endFor: 70, checks: 3, absent: 70) != .stop(.teamsEnded),
+        check(verdict(.teamsEnded, endFor: 15, checks: 4, absent: 15) == .stop(.teamsEnded),
+              "the end holds 15 s over four checks: the recording stops (was 60 s, 2026-12-03)")
+        check(verdict(.teamsEnded, endFor: 10, checks: 3, absent: 10) != .stop(.teamsEnded),
+              "10 s is below the end confirmation")
+        check(verdict(.teamsEnded, endFor: 14.9, checks: 4, absent: 15) == .stop(.teamsEnded),
+              "timer drift: the 4th check at 14.9 s stops instead of showing 1 s")
+        check(verdict(.teamsEnded, endFor: 70, checks: 2, absent: 70) != .stop(.teamsEnded),
               "few checks after a main-thread stall or sleep do not stop it")
-        check(verdict(.teamsEnded, endFor: 45, checks: 9, absent: 45) == .warn(remaining: 15),
-              "from 40 s a toast counts down the stop")
+        check(verdict(.teamsEnded, endFor: 10, checks: 3, absent: 10) == .warn(remaining: 5),
+              "from 8 s a toast counts down the stop")
         check(verdict(.teamsEnded, endFor: 600, checks: 120, armed: false, absent: 600) == .keep,
               "a call window seen under 30 s (Teams splash) does not arm the fast rule")
         check(verdict(.teamsEnded, endFor: 600, checks: 120, keep: true, absent: 600) == .keep,
@@ -1456,7 +1542,7 @@ enum SelfTest {
         check(verdict(.teamsQuit, absent: 900, quit: 20) == .keep,
               "the Teams-quit wait counts from the quit, not from when the window went")
         check(verdict(.teamsQuit, armed: false, absent: 181, quit: 181) == .keep, "Teams quit after a splash window keeps the slow rule")
-        check(verdict(.teamsEnded, endFor: 70, checks: 4, absent: 70) == .warn(remaining: 30),
+        check(verdict(.teamsEnded, endFor: 70, checks: 1, absent: 70) == .warn(remaining: 10),
               "after sleep the countdown shows the checks still missing, not 1 s")
         check(verdict(.unknown, absent: 15 * 60, quiet: 10 * 60) == .stop(.fallback),
               "Zoom, Webex and Meet keep the 15 + 10 min rule")
@@ -2385,5 +2471,313 @@ enum SelfTest {
         try? FileManager.default.removeItem(at: audio)
         check(near(MeetingStatsStore.load(input, cache: fifth.cache).records.first?.duration ?? 0, 60.4),
               "without audio the transcript gives the length")
+    }
+}
+
+extension SelfTest {
+    /// Crash-safe recording audio: the parts on disk give the same WAV as the samples in memory, and a recording cut
+    /// short by a crash is saved at the next launch.
+    static func recordingSpool() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-spool-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mic: [Float] = (0..<40_000).map { sin(Float($0) * 0.05) * 0.8 }
+        let system: [Float] = (0..<23_000).map { cos(Float($0) * 0.03) * 1.3 }   // clipped like the real writer
+
+        // Stop: parts appended in uneven pieces become the WAV `AudioFile.write` makes.
+        let reference = folder.appendingPathComponent("reference.wav")
+        try? AudioFile.write(mic: mic, system: system, to: reference)
+        let meeting = folder.appendingPathComponent("schuzka-2026-12-03_15-46.md")
+        if let spool = try? RecordingSpool(transcript: meeting) {
+            spool.append(mic: Array(mic[0..<17_000]), system: Array(system[0..<5_000]))
+            spool.append(mic: Array(mic[17_000...]), system: [])
+            spool.append(mic: [], system: Array(system[5_000...]))
+            spool.close()
+            check(spool.status.mic == mic.count && spool.status.system == system.count && spool.status.failure == nil,
+                  "the spool counts every sample written")
+            check(RecordingSpool.leftovers(in: folder) == [meeting], "an open recording leaves its parts next to the transcript")
+            let frames = try? RecordingSpool.finalize(transcript: meeting)
+            let made = try? Data(contentsOf: Notetaker.audioURL(for: meeting))
+            check(frames == mic.count && made != nil && made == (try? Data(contentsOf: reference)),
+                  "the WAV assembled from the parts is byte for byte the one written from memory")
+            check(RecordingSpool.leftovers(in: folder).isEmpty, "the parts are removed once the WAV is there")
+        } else {
+            check(false, "the spool opens in a writable folder")
+        }
+
+        // Crash: the parts and the live transcript are left; the next launch makes the WAV and keeps the lines.
+        let crashed = folder.appendingPathComponent("schuzka-2026-12-03_16-00 Porada.md")
+        let live = "# Porada · 3. 12. 2026 16:00\n\n**Já** _00:01_: Dobrý den.\n\n"
+        try? live.write(to: crashed, atomically: true, encoding: .utf8)
+        if let spool = try? RecordingSpool(transcript: crashed) {
+            spool.append(mic: mic, system: system)
+            spool.close()
+        }
+        let start = Date(timeIntervalSince1970: 1_796_310_000)
+        let outcome = try? RecordingSpool.recover(crashed, start: start)
+        let text = (try? String(contentsOf: crashed, encoding: .utf8)) ?? ""
+        let audio = try? AudioFile.read(from: Notetaker.audioURL(for: crashed))
+        check(outcome == .assembled(mic.count) && audio?.mic.count == mic.count, "a recording cut short by a crash gets its WAV back")
+        check(text.hasPrefix("# Porada · 3. 12. 2026 16:00\n\n**\(RecordingSpool.recoveredNote)**")
+              && text.contains("**Já** _00:01_: Dobrý den."), "the recovered transcript keeps its lines and says it was recovered")
+        check(AppModel.parse(text).count == 1, "the recovery note is no transcript line (no speaker comes from it)")
+        check(RecordingSpool.leftovers(in: folder).isEmpty, "after the recovery no parts are left, so it runs once")
+        check(RecordingSpool.recoveredTranscript(existing: text, title: nil, start: start) == text, "the note is added once")
+
+        // Crash before the first transcript line was written: a transcript is made, and it is listed.
+        let bare = folder.appendingPathComponent("schuzka-2026-12-03_16-10.md")
+        if let spool = try? RecordingSpool(transcript: bare) {
+            spool.append(mic: [0.1, 0.2], system: [])
+            spool.close()
+        }
+        check((try? RecordingSpool.recover(bare, start: start)) == .assembled(2), "a short recording is recovered too")
+        let made = (try? String(contentsOf: bare, encoding: .utf8)) ?? ""
+        check(made.hasPrefix("# Schůzka · ") && made.contains(RecordingSpool.recoveredNote) && AppModel.hasTranscriptLines(bare),
+              "a missing transcript is created with a heading and the note, and the meeting is listed")
+
+        // The app died after the WAV was complete, before the parts were removed: the WAV stays as it is.
+        let done = folder.appendingPathComponent("schuzka-2026-12-03_16-20.md")
+        try? AudioFile.write(mic: mic, system: system, to: Notetaker.audioURL(for: done))
+        if let spool = try? RecordingSpool(transcript: done) {
+            spool.append(mic: [0.5], system: [0.5])
+            spool.close()
+        }
+        check((try? RecordingSpool.recover(done, start: start)) == .alreadySaved
+              && (try? AudioFile.read(from: Notetaker.audioURL(for: done)))?.mic.count == mic.count,
+              "a complete WAV is kept and the leftover parts go")
+
+        // Parts without audio: removed, nothing made.
+        let empty = folder.appendingPathComponent("schuzka-2026-12-03_16-30.md")
+        if let spool = try? RecordingSpool(transcript: empty) { spool.close() }
+        check((try? RecordingSpool.recover(empty, start: start)) == .empty
+              && !FileManager.default.fileExists(atPath: Notetaker.audioURL(for: empty).path)
+              && RecordingSpool.leftovers(in: folder).isEmpty, "empty parts make no WAV and are removed")
+
+        // A running recording (this or another Dictum process) holds its parts: the crash recovery leaves them alone.
+        let running = folder.appendingPathComponent("schuzka-2026-12-03_16-40.md")
+        if let spool = try? RecordingSpool(transcript: running) {
+            spool.append(mic: [0.1, 0.2, 0.3], system: [0.1])
+            _ = spool.status
+            check(!RecordingSpool.leftovers(in: folder).contains(running), "the parts of a running recording are no leftovers")
+            check((try? RecordingSpool.recover(running, start: start)) == .inUse
+                  && FileManager.default.fileExists(atPath: RecordingSpool.partURLs(for: running).mic.path),
+                  "recovering a running recording touches nothing")
+            check((try? RecordingSpool(transcript: running)) == nil, "a second spool cannot open parts another one writes")
+            spool.close()
+            check(RecordingSpool.leftovers(in: folder).contains(running), "once closed (or crashed) the parts are leftovers again")
+            _ = try? RecordingSpool.finalize(transcript: running)
+        }
+
+        // The WAV cannot be made (here: a read-only folder): the parts stay for the next launch, nothing half-made is left.
+        let locked = folder.appendingPathComponent("readonly", isDirectory: true)
+        try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let stuck = locked.appendingPathComponent("schuzka-2026-12-03_16-50.md")
+        if let spool = try? RecordingSpool(transcript: stuck) {
+            spool.append(mic: mic, system: system)
+            spool.close()
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        let failed = (try? RecordingSpool.finalize(transcript: stuck)) == nil
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        let stuckParts = RecordingSpool.partURLs(for: stuck)
+        check(failed && FileManager.default.fileExists(atPath: stuckParts.mic.path) && FileManager.default.fileExists(atPath: stuckParts.system.path)
+              && RecordingSpool.leftovers(in: locked) == [stuck]
+              && !FileManager.default.fileExists(atPath: Notetaker.audioURL(for: stuck).path + ".tmp"),
+              "a failed assembly keeps both parts and the meeting stays a leftover")
+        check((try? RecordingSpool.recover(stuck, start: start)) == .assembled(mic.count), "the next try (folder writable again) saves it")
+
+        // A WAV of another recording under the same name (two starts in one minute): the parts become a meeting of their own.
+        let shared = folder.appendingPathComponent("schuzka-2026-12-03_17-00 Porada.md")
+        try? AudioFile.write(mic: [0.5, 0.5], system: [], to: Notetaker.audioURL(for: shared))
+        if let spool = try? RecordingSpool(transcript: shared) {
+            spool.append(mic: mic, system: system)
+            spool.close()
+        }
+        if case .assembledAs(let other, let frames)? = try? RecordingSpool.recover(shared, start: start) {
+            check(frames == mic.count && other != shared && AppModel.startDate(of: other) != nil
+                  && MeetingTitles.fileTitle(of: other) == "Porada"
+                  && (try? AudioFile.read(from: Notetaker.audioURL(for: shared)))?.mic.count == 2
+                  && (try? AudioFile.read(from: Notetaker.audioURL(for: other)))?.mic.count == mic.count,
+                  "the shorter WAV of the first recording is kept and the parts get a name of their own (\(other.lastPathComponent))")
+        } else {
+            check(false, "a WAV shorter than the parts is not taken for the finished file")
+        }
+
+        // Names: a second start in the same minute gets seconds in its name, still read as the same start and title.
+        let at = Date(timeIntervalSince1970: 1_796_310_000)
+        let firstName = Notetaker.freeOutputURL(in: folder, startedAt: at, title: "Plán")
+        try? Data().write(to: Notetaker.audioURL(for: firstName))
+        let secondName = Notetaker.freeOutputURL(in: folder, startedAt: at, title: "Plán")
+        check(secondName.lastPathComponent == firstName.lastPathComponent.replacingOccurrences(of: " Plán.md", with: "-00 Plán.md")
+              && AppModel.startDate(of: secondName) == AppModel.startDate(of: firstName) && MeetingTitles.fileTitle(of: secondName) == "Plán",
+              "a taken name (\(firstName.lastPathComponent)) gives \(secondName.lastPathComponent)")
+
+        let flight = InFlight()
+        check(flight.begin() && !flight.begin(), "a second live diarization waits while one still runs")
+        flight.end()
+        check(flight.begin(), "after it finished the next one may run")
+    }
+
+    /// The "[výkon]" line and the process figures behind it.
+    static func performanceLine() {
+        var counters = Perf.Counters()
+        counters.liveAudio = 60
+        counters.liveCompute = 30
+        counters.liveUnits = 9
+        counters.diarizeCalls = 4
+        counters.diarizeSeconds = 12.5
+        counters.diarizeTimeouts = 2
+        let line = Perf.line(cpu: 152.4, interval: 60, resident: 410, footprint: 520, threads: 41, thermal: "normální",
+                             activity: "nahrávání=ano", counters: counters)
+        check(line.contains("CPU 152 % za 60 s") && line.contains("footprint 520 MB") && line.contains("vlákna 41")
+              && line.contains("RTF 0.50") && line.contains("diarizace 4× 12.5 s (nedokončeno 2"),
+              "the performance line has CPU, memory, threads and the speed of each stage (\(line))")
+        check(!line.contains("zpřesnění"), "a stage that did not run is left out")
+        Perf.transcribed(.refine, audio: 10, compute: 5, timedOut: false)
+        Perf.diarizationSkipped()
+        let taken = Perf.take()
+        check(taken.refineUnits == 1 && taken.diarizeSkipped == 1 && Perf.take() == Perf.Counters(), "counters are per interval")
+        check(Perf.cpuSeconds() > 0 && Perf.footprintMegabytes() > 0 && Perf.threadCount() > 0,
+              "CPU time, footprint and threads of the process can be read")
+    }
+
+    /// Timelines of a Teams call with checks every 5 s: when the automatic recording stops.
+    static func callEndTimelines() {
+        typealias Check = AppModel.CallCheck
+        func timeline(until end: TimeInterval, _ state: (TimeInterval) -> (window: Bool, mic: Bool?)) -> [Check] {
+            stride(from: 0, through: end, by: 5).map { at in
+                let now = state(at)
+                return Check(at: at, window: now.window, mic: now.mic)
+            }
+        }
+        // Muted in the call: Teams keeps the microphone, the window stays. Never stops.
+        check(AppModel.simulatedStop(timeline(until: 1_200) { _ in (true, true) }) == nil, "a muted user mid-call is never stopped")
+        // Hang up, Teams shows its screen after the call with the meeting name: stops 15 s after the microphone went.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (true, at < 600) }) == 645,
+              "hang up with the post-call window still open stops after 45 s (the microphone is the only sign)")
+        // The microphone gone for 20 s or 40 s while the call window stays (a headset reconnecting): no stop.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (true, !(600..<620).contains(at)) }) == nil
+              && AppModel.simulatedStop(timeline(until: 900) { at in (true, !(600..<640).contains(at)) }) == nil,
+              "a 20 s or 40 s microphone gap with the call window open does not stop it")
+        check(AppModel.autoStopVerdict(signal: .teamsEnded, endFor: 10, endChecks: 3, armed: true, keepAfterCall: false,
+                                       absent: 0, quiet: 0, windowStays: true) == .keep
+              && AppModel.autoStopVerdict(signal: .teamsEnded, endFor: 40, endChecks: 9, armed: true, keepAfterCall: false,
+                                          absent: 0, quiet: 0, windowStays: true) == .warn(remaining: 5),
+              "with the window open the countdown shows only in the last seconds")
+        // Stopped while the post-call window stays: the next check must not record that window again.
+        let title = "Weekly sync | Microsoft Teams"
+        check(AppModel.callReaction(title: title, confirmed: true, hits: 1, dismissed: title, prompted: title, autoRecord: true) == .ignore
+              && AppModel.callReaction(title: title, confirmed: true, hits: 1, dismissed: title, prompted: title, autoRecord: false) == .ignore,
+              "the call window left after an automatic stop starts no recording and no prompt")
+        check(AppModel.callReaction(title: title, confirmed: true, hits: 1, dismissed: nil, prompted: nil, autoRecord: true) == .start
+              && AppModel.callReaction(title: title, confirmed: true, hits: 1, dismissed: nil, prompted: nil, autoRecord: false) == .offer
+              && AppModel.callReaction(title: title, confirmed: true, hits: 1, dismissed: nil, prompted: title, autoRecord: false) == .show
+              && AppModel.callReaction(title: "Zoom", confirmed: false, hits: 1, dismissed: nil, prompted: nil, autoRecord: true) == .wait,
+              "a call seen again after its window was gone is recorded or offered as before")
+        // Hang up and the window closes: 15 s.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (at < 600, at < 600) }) == 615,
+              "hang up with the window gone stops after 15 s (was 60 s)")
+        // The window goes a little after the microphone: still 15 s from the microphone.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (at < 610, at < 600) }) == 615,
+              "the post-call window closed after a few seconds does not restart the wait")
+        // The microphone drops for 10 s (device switch) and comes back: no stop.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (true, !(600..<610).contains(at)) }) == nil,
+              "a microphone flicker under 15 s does not stop it")
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (at < 600 || at >= 610, !(600..<610).contains(at)) }) == nil,
+              "a 10 s window reload with the microphone off does not stop it")
+        // Joined without computer audio: Teams never used the microphone, so its absence proves nothing.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (at < 600, false) }) == nil,
+              "a call without computer audio is not stopped by the fast rule")
+        // A recording started by hand, not with the call (manual, a phone call next to the Mac): never by this rule.
+        check(AppModel.simulatedStop(timeline(until: 900) { at in (true, at < 600) }, eligible: false) == nil,
+              "a manual recording is not stopped by the call end rule")
+        // The call seen under 30 s (a splash window) does not arm the rule.
+        check(AppModel.simulatedStop(timeline(until: 300) { at in (at < 20, at < 20) }) == nil,
+              "a call window seen for 20 s does not arm the fast stop")
+        check(AppModel.endSignal(window: true, teamsCall: true, teamsRunning: true, fresh: true, mic: false, eligible: true,
+                                 micSeen: true, micBeforeGone: true, endCount: 0) == .present,
+              "a Teams that has just restarted is rejoining, not ending")
+        check(AppModel.endSignal(window: true, teamsCall: true, teamsRunning: true, fresh: false, mic: nil, eligible: true,
+                                 micSeen: true, micBeforeGone: true, endCount: 0) == .present,
+              "without microphone information the open window keeps the recording")
+    }
+
+    /// Outlook free/busy statuses are never meeting names; meetings named by them are repaired.
+    static func placeholderStatuses() {
+        for status in ["Working elsewhere", "Pracuji jinde", "Out of office", "Mimo kancelář", "Free", "Volno", "Busy",
+                       "Obsazeno", "Tentative", "Nezávazně", "Předběžně", " WORKING ELSEWHERE ", "nezavazne", "mimo kancelar"] {
+            check(MeetingTitles.isPlaceholderTitle(status), "\"\(status)\" is a free/busy status, no name")
+        }
+        check(!MeetingTitles.isPlaceholderTitle("Busy Friday sync") && !MeetingTitles.isPlaceholderTitle("Monthly MySkoda campaign update"),
+              "a real subject is a name")
+        let now = Date()
+        let status = CalendarEvent(id: "x", title: "Working elsewhere", start: now.addingTimeInterval(-3_600), end: now.addingTimeInterval(3_600),
+                                   isOnline: false, joinURL: nil)
+        check(MeetingTitles.calendarEvent(forRecordingAt: now, teamsTitle: nil, in: [status]) == nil,
+              "a status event never names a recording")
+
+        typealias Fix = MeetingTitles.PlaceholderFix
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_14-02 Tentative", heading: "Tentative", original: nil)
+              == Fix(heading: "Schůzka", restored: false, base: "schuzka-2026-12-03_14-02"),
+              "a status name without a name before goes back to the time and gets a name from the summary")
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_17-34 Working elsewhere", heading: "Working elsewhere",
+                                           original: "Monthly MySkoda campaign update")
+              == Fix(heading: "Monthly MySkoda campaign update", restored: true, base: "schuzka-2026-12-03_17-34 Monthly MySkoda campaign update"),
+              "a status name gives way to the Teams name it replaced, in the heading and the file name")
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-02_10-00", heading: "Busy", original: "Bílý, Roman")
+              == Fix(heading: "Bílý, Roman", restored: true, base: nil), "only the heading changes when the file name has no status")
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_14-02 Tentative", heading: "Kampaň Vánoce", original: nil)
+              == Fix(heading: nil, restored: false, base: "schuzka-2026-12-03_14-02"), "a name the user typed stays, the file loses the status")
+        check(MeetingTitles.placeholderFix(base: "schuzka-2026-12-03_11-50 Call with 404 Campaigns-chaos", heading: "Call with 404 Campaigns/chaos",
+                                           original: nil) == nil, "a meeting with a real name is left alone")
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dictum-rename-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let base = "schuzka-2026-12-03_14-02 Tentative"
+        for suffix in [".md", ".wav", ".summary.txt", ".md.bak", ".title.json"] {
+            try? Data("x".utf8).write(to: folder.appendingPathComponent(base + suffix))
+        }
+        try? Data("y".utf8).write(to: folder.appendingPathComponent("schuzka-2026-12-03_14-02 Tentative plan.md"))
+        let moved = AppModel.renameMeetingFiles(of: folder.appendingPathComponent(base + ".md"), to: "schuzka-2026-12-03_14-02")
+        let names = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        check(moved?.lastPathComponent == "schuzka-2026-12-03_14-02.md"
+              && names.isSuperset(of: ["schuzka-2026-12-03_14-02.wav", "schuzka-2026-12-03_14-02.summary.txt",
+                                       "schuzka-2026-12-03_14-02.md.bak", "schuzka-2026-12-03_14-02.title.json"])
+              && !names.contains(where: { $0.hasPrefix(base + ".") })
+              && names.contains("schuzka-2026-12-03_14-02 Tentative plan.md"),
+              "all files of the meeting are renamed, another meeting with a similar name is not")
+        try? Data("z".utf8).write(to: folder.appendingPathComponent("schuzka-2026-12-03_15-00 Busy.md"))
+        try? Data("z".utf8).write(to: folder.appendingPathComponent("schuzka-2026-12-03_15-00.md"))
+        check(AppModel.renameMeetingFiles(of: folder.appendingPathComponent("schuzka-2026-12-03_15-00 Busy.md"), to: "schuzka-2026-12-03_15-00") == nil,
+              "a file name already taken is not overwritten")
+        // Only the WAV name is taken: nothing moves, so the meeting is never split between two names.
+        for suffix in [".md", ".wav", ".speakers.json"] {
+            try? Data("a".utf8).write(to: folder.appendingPathComponent("schuzka-2026-12-03_16-00 Free" + suffix))
+        }
+        try? Data("b".utf8).write(to: folder.appendingPathComponent("schuzka-2026-12-03_16-00.wav"))
+        let split = AppModel.renameMeetingFiles(of: folder.appendingPathComponent("schuzka-2026-12-03_16-00 Free.md"), to: "schuzka-2026-12-03_16-00")
+        let after = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        check(split == nil && after.isSuperset(of: ["schuzka-2026-12-03_16-00 Free.md", "schuzka-2026-12-03_16-00 Free.wav",
+                                                     "schuzka-2026-12-03_16-00 Free.speakers.json"])
+              && !after.contains("schuzka-2026-12-03_16-00.md"),
+              "a rename with any target name taken moves no file at all")
+    }
+
+    /// The recording counter and the launcher's dictation label.
+    static func recordingCounter() {
+        check(RecordingClock.format(0) == "00:00" && RecordingClock.format(59) == "00:59" && RecordingClock.format(754) == "12:34"
+              && RecordingClock.format(2_754) == "45:54", "the counter shows mm:ss under an hour")
+        check(RecordingClock.format(3_600) == "1:00:00" && RecordingClock.format(3_725) == "1:02:05", "from an hour it shows h:mm:ss")
+        check(RecordingClock.format(-5) == "00:00", "a clock moved back shows zero")
+        let rightOption = DictationKey(keyCode: 61, modifiers: 0, keyName: nil)
+        let label = LauncherView.dictateLabel([ShortcutBinding(action: .pushToTalk, key: rightOption)])
+        check(label == L10n.f("Diktovat %@", rightOption.label) && !label.contains("fn"),
+              "the launcher names the dictation key set in Settings (\(label)), not fn")
+        check(LauncherView.dictateLabel([]) == L10n.t("Diktovat"), "without a dictation key the launcher says just Diktovat")
+        let echo = Notetaker.echoFlags([(isMe: false, time: 10, text: "Pošleme newsletter zítra ráno všem"),
+                                        (isMe: true, time: 12, text: "pošleme newsletter zítra ráno"),
+                                        (isMe: true, time: 40, text: "pošleme newsletter zítra ráno")])
+        check(echo == [true, false, true], "a microphone line repeating the other side at the same moment is echo, later it is not")
     }
 }

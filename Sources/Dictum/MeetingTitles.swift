@@ -109,15 +109,51 @@ enum MeetingTitles {
             .first
     }
 
-    /// Subjects a calendar shows when it is shared with free/busy only (Outlook "Can view when I'm busy"): no name.
+    /// Subjects a calendar shows when it is shared with free/busy only (Outlook "Can view when I'm busy"), and the
+    /// statuses Outlook shows for them in English and Czech: no name. Compared without case and diacritics.
     static let placeholderTitles: Set<String> = [
         "busy", "free", "tentative", "away", "out of office", "working elsewhere", "private appointment", "private",
-        "obsazeno", "volno", "nezávazně", "predbezne", "předběžně", "mimo kancelář", "soukromá schůzka", "soukrome", "soukromé"
+        "obsazeno", "volno", "nezávazně", "predbezne", "předběžně", "mimo kancelář", "pracuji jinde", "pracuje jinde",
+        "soukromá schůzka", "soukrome", "soukromé"
     ]
 
+    private static let foldedPlaceholders = Set(placeholderTitles.map(foldedStatus))
+
+    private static func foldedStatus(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
     static func isPlaceholderTitle(_ title: String) -> Bool {
-        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return clean.isEmpty || placeholderTitles.contains(clean)
+        let clean = foldedStatus(title)
+        return clean.isEmpty || foldedPlaceholders.contains(clean)
+    }
+
+    /// What to change on a meeting named by a free/busy status. `base`: its file name without ".md"; `heading`: the name in
+    /// its transcript; `original`: the name before it was replaced (origin file). `heading` is the new name of the transcript
+    /// (the original one when there is a real one, `restored`; otherwise the default "Schůzka", so the summary names it);
+    /// `base` the new file name, without the status. Nil when nothing carries a status.
+    struct PlaceholderFix: Equatable {
+        var heading: String?
+        var restored = false
+        var base: String?
+    }
+
+    static func placeholderFix(base: String, heading: String?, original: String?) -> PlaceholderFix? {
+        let fileName = fileTitle(of: URL(fileURLWithPath: base + ".md"))
+        let headingIsStatus = heading.map(isPlaceholderTitle) ?? false
+        let fileIsStatus = fileName.map(isPlaceholderTitle) ?? false
+        guard headingIsStatus || fileIsStatus else { return nil }
+        let real = original.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { isPlaceholderTitle($0) ? nil : $0 }
+        var fix = PlaceholderFix()
+        if headingIsStatus {
+            fix.heading = real ?? "Schůzka"
+            fix.restored = real != nil
+        }
+        if fileIsStatus, let fileName, base.hasSuffix(" " + fileName) {
+            let stamp = String(base.dropLast(fileName.count + 1))
+            fix.base = stamp + (real.map { " " + fileSafe($0) } ?? "")
+        }
+        return fix
     }
 
     // MARK: - Names that are no topic

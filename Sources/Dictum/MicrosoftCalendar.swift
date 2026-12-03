@@ -284,7 +284,12 @@ enum Keychain {
         SecItemAdd(query as CFDictionary, nil)
     }
 
+    /// UI renders never read secrets: a debug build asks for the Keychain password, which stalled the render and put a
+    /// password prompt on the user's screen.
+    private static let isRender = ProcessInfo.processInfo.environment["DICTUM_RENDER_UI"] != nil
+
     static func read(account: String) -> String? {
+        guard !isRender else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

@@ -31,10 +31,24 @@ final class Notetaker {
     private var meetingTitle: String?
     private var entries: [Entry] = []
     private var flushChain: Task<Void, Never>?
+    /// A flush waits in the chain and has not started yet: the next timer tick adds none. A slow model (refine or a
+    /// summary on the same Mac) made the chain grow by one flush every 6 s, each holding audio (2026-12-03).
+    private var flushQueued = false
 
-    /// Full session audio, kept for the final speaker clustering (16 kHz mono).
+    /// Audio of the session (16 kHz mono). While recording, the microphone is kept here only when the spool could not
+    /// be opened; the system audio only as a tail for the loudspeaker check of the microphone (`systemBase` is the
+    /// index of its first sample). The refine pass loads the whole recording here.
     private var sessionMic: [Float] = []
     private var sessionSystem: [Float] = []
+    private var systemBase = 0
+    /// Recording audio on disk while recording (crash-safe), assembled into the WAV at stop.
+    private var spool: RecordingSpool?
+    /// Captured audio not handed to the transcription yet. Capture runs on its own timer, so audio reaches the disk
+    /// even while the transcription lags.
+    private var undigestedMic: [Float] = []
+    private var undigestedSystem: [Float] = []
+    /// When the transcript file was last written; it is written at least once a minute even when no chunk finishes.
+    private var lastTranscriptWrite = Date.distantPast
 
     /// Audio that arrived but is not transcribed yet. A live chunk ends at a pause, never in the
     /// middle of a word; what comes after the pause waits here for the next chunk.
@@ -95,13 +109,65 @@ final class Notetaker {
         meetingLanguage = nil
         sessionMic.removeAll()
         sessionSystem.removeAll()
+        systemBase = 0
+        undigestedMic.removeAll()
+        undigestedSystem.removeAll()
+        flushQueued = false
         liveBleedReference.removeAll()
+        liveDiarizationPausedUntil = nil
+        liveDiarizationTimeouts = 0
+        liveWaitLogged = false
+        lastWrittenMarkdown = nil
         resetPending()
-        outputURL = Self.makeOutputURL(startedAt: now, title: title)
+        let url = Self.freeOutputURL(in: Self.outputDirectory(), startedAt: now, title: title)
+        outputURL = url
+        do {
+            spool = try RecordingSpool(transcript: url)
+        } catch {
+            spool = nil
+            Diagnostics.log("zvuk", "průběžný zápis zvuku nejde otevřít, zvuk zůstane v paměti: \(error.localizedDescription)")
+        }
+        // The file exists from the start, so even a crash in the first minute leaves the meeting behind.
+        writeTranscript(startedAt: now)
 
         timer = Timer.scheduledTimer(withTimeInterval: chunkInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.enqueueFlush(final: false) }
+            Task { @MainActor in
+                guard let self else { return }
+                self.captureLive()
+                self.enqueueFlush(final: false)
+                if let startedAt = self.startedAt, Date().timeIntervalSince(self.lastTranscriptWrite) >= 60 {
+                    self.writeTranscript(startedAt: startedAt)
+                }
+            }
         }
+    }
+
+    /// Takes the audio captured since the last tick from both sources: to the disk, and to the transcription queue.
+    private func captureLive() {
+        capture(mic: mic.drain(), system: system.drain())
+    }
+
+    private func capture(mic mine: [Float], system theirs: [Float]) {
+        if let spool {
+            spool.append(mic: mine, system: theirs)
+        } else {
+            sessionMic.append(contentsOf: mine)
+        }
+        sessionSystem.append(contentsOf: theirs)
+        // The loudspeaker check of a microphone chunk reads the system audio from 1 s before the chunk on, and every
+        // chunk starts at `consumedMic` or later: a minute of margin is plenty. With the spool the rest is on disk.
+        if spool != nil {
+            let keepFrom = consumedMic - 60 * 16_000
+            if keepFrom - systemBase > 30 * 16_000 {
+                // The system stream can lag the microphone by more than the kept window (restarts of the capture):
+                // the base moves by what was really removed, so `sessionSystem[0]` stays sample `systemBase`.
+                let drop = min(sessionSystem.count, keepFrom - systemBase)
+                sessionSystem.removeFirst(drop)
+                systemBase += drop
+            }
+        }
+        undigestedMic.append(contentsOf: mine)
+        undigestedSystem.append(contentsOf: theirs)
     }
 
     /// The system audio stream ended by itself during a meeting: start it again, a few times, so the other side is
@@ -136,6 +202,7 @@ final class Notetaker {
             return true
         }
         stopping = false
+        captureLive()
         enqueueFlush(final: true)
         // A stuck model call must not keep the transcript and the audio from being saved: wait a while, then save what there is.
         _ = await Self.withDeadline(45, "poslední úsek přepisu") { [weak self] in
@@ -143,8 +210,11 @@ final class Notetaker {
             return true
         }
         if let startedAt { writeTranscript(startedAt: startedAt) }
-        saveAudio()
+        await saveAudio()
         startedAt = nil
+        sessionMic = []
+        sessionSystem = []
+        systemBase = 0
         return outputURL
     }
 
@@ -172,18 +242,53 @@ final class Notetaker {
         }
     }
 
+    /// `withDeadline` that also gives up, without a log line, as soon as `abort` is set (checked every second): a refine
+    /// pass interrupted by a recording returns at once instead of waiting out a clustering deadline of up to 15 min.
+    nonisolated static func withDeadline<T: Sendable>(_ seconds: Double, _ label: String, abort: AbortSignal,
+                                          _ work: @escaping @Sendable () async -> T?) async -> T? {
+        await withCheckedContinuation { continuation in
+            let gate = OnceGate()
+            Task.detached {
+                let value = await work()
+                if gate.claim() { continuation.resume(returning: value) }
+            }
+            Task.detached {
+                let end = Date().addingTimeInterval(seconds)
+                while Date() < end {
+                    if abort.isSet {
+                        if gate.claim() { continuation.resume(returning: nil) }
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: UInt64(min(1, max(0.01, end.timeIntervalSinceNow)) * 1_000_000_000))
+                }
+                if gate.claim() {
+                    Diagnostics.log("přepis", "\(label) nedokončen do \(Int(seconds)) s, přeskočeno")
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
     /// Chains flushes so that chunks are transcribed and written in order.
+    /// A regular tick adds no flush while one still waits (it will take all captured audio); the final one always runs.
     private func enqueueFlush(final: Bool) {
+        if !final && flushQueued { return }
+        flushQueued = true
         let previous = flushChain
         flushChain = Task { [weak self] in
             await previous?.value
+            self?.flushQueued = false
             await self?.flush(final: final)
         }
     }
 
     private func flush(final: Bool) async {
         guard let startedAt else { return }
-        await ingest(mic: mic.drain(), system: system.drain(), final: final)
+        let mine = undigestedMic
+        let theirs = undigestedSystem
+        undigestedMic.removeAll()
+        undigestedSystem.removeAll()
+        await ingest(mic: mine, system: theirs, final: final)
         if meetingLanguage == nil,
            let language = MeetingLanguage.decideLive(entries.map(\.text), elapsed: Date().timeIntervalSince(startedAt)) {
             meetingLanguage = language
@@ -204,25 +309,55 @@ final class Notetaker {
     /// Takes newly captured audio of both sources and transcribes everything up to the last pause.
     /// `final`: nothing more will come, so the rest is transcribed as well.
     private func ingest(mic mine: [Float], system theirs: [Float], final: Bool) async {
-        sessionMic.append(contentsOf: mine)
-        sessionSystem.append(contentsOf: theirs)
-
         pendingMic.append(contentsOf: mine)
-        let micCut = final ? pendingMic.count : Self.liveCut(pendingMic)
-        let micChunk = Array(pendingMic.prefix(micCut))
-        pendingMic.removeFirst(micCut)
-        let micOffset = Double(consumedMic) / 16_000
-        consumedMic += micCut
-
         pendingSystem.append(contentsOf: theirs)
-        let systemCut = final ? pendingSystem.count : Self.liveCut(pendingSystem)
-        let systemChunk = Array(pendingSystem.prefix(systemCut))
-        pendingSystem.removeFirst(systemCut)
-        let systemOffset = Double(consumedSystem) / 16_000
-        consumedSystem += systemCut
+        await drain(.mic, final: final)
+        await drain(.system, final: final)
+    }
 
-        await transcribeChunk(micChunk, source: .mic, offset: micOffset)
-        await transcribeChunk(systemChunk, source: .system, offset: systemOffset)
+    /// Transcribes the pending audio of one source in pieces of at most `liveMaxChunk`, each ending at a pause.
+    private func drain(_ source: Source, final: Bool) async {
+        while true {
+            // A live call that missed its deadline still runs inside the model: no second one beside it (they piled up
+            // on a busy Mac). The audio stays pending and goes with the next tick; at stop it runs anyway.
+            if !final, liveTranscribeFlight.isBusy {
+                Perf.liveWaited()
+                if !liveWaitLogged {
+                    liveWaitLogged = true
+                    Diagnostics.log("přepis", "živý přepis čeká na předchozí úsek")
+                }
+                return
+            }
+            let end = Self.liveChunkEnd(source == .mic ? pendingMic : pendingSystem, final: final)
+            guard end > 0 else { return }
+            let chunk: [Float]
+            let offset: TimeInterval
+            if source == .mic {
+                chunk = Array(pendingMic.prefix(end))
+                pendingMic.removeFirst(end)
+                offset = Double(consumedMic) / 16_000
+                consumedMic += end
+            } else {
+                chunk = Array(pendingSystem.prefix(end))
+                pendingSystem.removeFirst(end)
+                offset = Double(consumedSystem) / 16_000
+                consumedSystem += end
+            }
+            await transcribeChunk(chunk, source: source, offset: offset)
+        }
+    }
+
+    /// The longest live piece. A backlog (the transcription lagging on a busy Mac) used to go to Whisper as one chunk of
+    /// a minute or more, which hit the token limit and was decoded again in halves, quarters and eighths: up to 4× the
+    /// work exactly when the Mac was overloaded, and a timeout lost the whole chunk.
+    nonisolated static let liveMaxChunk = 25 * 16_000
+
+    /// End of the next live piece of `buffer`: the last pause in it, or in its first `liveMaxChunk` when it is longer.
+    /// `final`: the rest goes too (in pieces of at most `liveMaxChunk`).
+    static func liveChunkEnd(_ buffer: [Float], final: Bool) -> Int {
+        // liveCut of 25 s always finds a cut (a pause, or after 12 s the quietest point).
+        if buffer.count > liveMaxChunk { return liveCut(Array(buffer.prefix(liveMaxChunk))) }
+        return final ? buffer.count : liveCut(buffer)
     }
 
     /// Where to end the live chunk in `buffer`: the last real pause, so no word is cut in two.
@@ -348,8 +483,10 @@ final class Notetaker {
     private func transcribeChunk(_ chunk: [Float], source: Source, offset: TimeInterval) async {
         var samples = chunk
         // The call heard through the loudspeakers is nobody at the microphone: silenced, so it gives no text and no voice.
-        if source == .mic, !sessionSystem.isEmpty, samples.count >= BleedGate.block {
-            let check = BleedGate.liveMask(chunk: samples, system: sessionSystem, start: Int((offset * 16_000).rounded()),
+        // The system audio is kept as a tail while recording (`systemBase`), so the chunk's start is taken relative to it.
+        let systemStart = Int((offset * 16_000).rounded()) - systemBase
+        if source == .mic, !sessionSystem.isEmpty, samples.count >= BleedGate.block, systemStart >= 0 {
+            let check = BleedGate.liveMask(chunk: samples, system: sessionSystem, start: systemStart,
                                            gainDB: BleedGate.liveGain(liveBleedReference))
             liveBleedReference = Array((liveBleedReference + check.reference).suffix(200))
             if check.mask.contains(true) { samples = BleedGate.silenced(samples, mask: check.mask) }
@@ -402,13 +539,62 @@ final class Notetaker {
     private let liveVoices = LiveVoices()
     /// Label of the last remote speaker whose voice could be judged.
     private var lastRemoteLabel: String?
+    /// Live diarization back-off: consecutive missed deadlines, and until when it is skipped.
+    private var liveDiarizationTimeouts = 0
+    private var liveDiarizationPausedUntil: Date?
+    private let liveDiarizationFlight = InFlight()
+    /// A live Whisper call runs (or one that missed its deadline still runs): the next piece waits for it.
+    private let liveTranscribeFlight = InFlight()
+    /// "Live transcript waits" is logged once per recording.
+    private var liveWaitLogged = false
+    /// The transcript as last written, so an unchanged one is not written again (the open window reloads on every write).
+    private var lastWrittenMarkdown: String?
+    static let liveDiarizationMisses = 2
+    static let liveDiarizationPause: TimeInterval = 5 * 60
+    /// Refine workers only: set when a recording starts. The pass stops at the next piece and writes nothing; AppModel
+    /// runs it again after the recording (the model and the Mac are needed for the live transcript).
+    var abortRefine: Bool {
+        get { abortSignal.isSet }
+        set { abortSignal.set(newValue) }
+    }
+    /// The same flag, readable off the main actor, so a long model call can stop being waited for (`withDeadline`).
+    private let abortSignal = AbortSignal()
+    private(set) var refineAborted = false
 
     private func liveSpeaker(for samples: [Float], source: Source) async -> String {
         // Other side of the call: one label per person, so a live transcript shows who is speaking.
         // Microphone without a voice profile: everything on it is the user (as before voices were told apart).
         if source == .mic, liveProfile == nil { return "Já" }
+        let fallback = source == .system ? (lastRemoteLabel ?? remoteLabel) : "Já"
+        // Back-off: the call that missed its deadline keeps running in the background. Calling again while one runs, or
+        // right after two misses, only piles more work on a busy Mac (2026-12-03: 40 misses in 25 min while a refine ran).
+        let now = Date()
+        if let until = liveDiarizationPausedUntil, now < until {
+            Perf.diarizationSkipped()
+            return fallback
+        }
+        guard liveDiarizationFlight.begin() else {
+            Perf.diarizationSkipped()
+            return fallback
+        }
         let diarizer = self.diarizer
-        guard let result = await Self.withDeadline(20, "diarizace hlasu", { try? await diarizer.diarize(samples) }),
+        let flight = liveDiarizationFlight
+        let outcome: SpeakerDiarizer.Result?? = await Self.withDeadline(20, "diarizace hlasu") { () async -> SpeakerDiarizer.Result?? in
+            defer { flight.end() }
+            return .some(try? await diarizer.diarize(samples))
+        }
+        Perf.diarized(seconds: Date().timeIntervalSince(now), timedOut: outcome == nil)
+        if outcome == nil {
+            liveDiarizationTimeouts += 1
+            if liveDiarizationTimeouts >= Self.liveDiarizationMisses {
+                liveDiarizationTimeouts = 0
+                liveDiarizationPausedUntil = now.addingTimeInterval(Self.liveDiarizationPause)
+                Diagnostics.log("mluvčí", "živá diarizace \(Self.liveDiarizationMisses)× nedokončena, na \(Int(Self.liveDiarizationPause / 60)) min vypnuta (popisky mluvčích zatím odhadem)")
+            }
+        } else {
+            liveDiarizationTimeouts = 0
+        }
+        guard let finished = outcome, let result = finished,
               let dominant = result.seconds.max(by: { $0.value < $1.value }),
               let embedding = result.embeddings[dominant.key] else {
             // Too short to judge (under 1 s): the other side keeps the voice of the last remote speaker,
@@ -449,12 +635,35 @@ final class Notetaker {
         transcript.deletingPathExtension().appendingPathExtension("wav")
     }
 
-    private func saveAudio() {
+    private func saveAudio() async {
         guard let outputURL else {
             Diagnostics.log("zvuk", "uložení wav přeskočeno: není výstupní soubor")
             return
         }
         let target = Self.audioURL(for: outputURL)
+        if let spool {
+            // The audio is on disk already: assemble the WAV from the parts, off the main thread.
+            self.spool = nil
+            let outcome = await Task.detached(priority: .userInitiated) { () -> (frames: Int?, error: String?, status: (mic: Int, system: Int, failure: String?, failing: Bool, unwritten: Int)) in
+                spool.close()
+                let status = spool.status
+                do {
+                    return (try RecordingSpool.finalize(transcript: outputURL), nil, status)
+                } catch {
+                    return (nil, error.localizedDescription, status)
+                }
+            }.value
+            if let frames = outcome.frames {
+                let size = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)??.intValue ?? -1
+                Diagnostics.log("zvuk", "wav uložen: \(target.lastPathComponent) vzorků=\(outcome.status.mic)/\(outcome.status.system) snímků=\(frames) bajtů=\(size)"
+                                + (outcome.status.failure.map { " (zápis během nahrávání selhal: \($0))" } ?? "")
+                                + (outcome.status.unwritten > 0 ? " nezapsáno=\(outcome.status.unwritten)" : ""))
+            } else {
+                // The parts stay on disk when the WAV could not be made: the next launch tries again.
+                Diagnostics.log("zvuk", "složení wav selhalo: \(target.lastPathComponent): \(outcome.error ?? "?")")
+            }
+            return
+        }
         do {
             try AudioFile.write(mic: sessionMic, system: sessionSystem, to: target)
             let size = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)??.intValue ?? -1
@@ -484,10 +693,17 @@ final class Notetaker {
     @discardableResult
     func refine(audio: URL, transcript: URL, title: String?, startedAt: Date, profile: VoiceProfile?, participants names: [String] = []) async -> Bool {
         participants = names
-        guard !isRecording, let loaded = try? AudioFile.read(from: audio) else { return false }
+        guard !isRecording else { return false }
+        if abortRefine { refineAborted = true; return false }
+        // Decoding a long WAV takes seconds: not on the main thread (it stalled the app after every stop).
+        let read = await Task.detached(priority: .utility) { try? AudioFile.read(from: audio) }.value
+        if abortRefine { refineAborted = true; return false }
+        guard let loaded = read else { return false }
         sessionMic = loaded.mic
         sessionSystem = loaded.system
+        systemBase = 0
         outputURL = transcript
+        lastWrittenMarkdown = nil
         meetingTitle = title
         // The language of the meeting from the transcript made while recording. A Czech meeting is decoded with a Czech
         // bias, so short Czech replies no longer come out as English ("Yeah.", "I love you all.").
@@ -502,9 +718,32 @@ final class Notetaker {
         // The other side of the call heard through the loudspeakers (no headphones) is silenced on the microphone before
         // clustering and transcription: it formed fake people ("Osoba N", a mic "Jan Šebek") and doubled every line.
         // The lag map also finds it where the channels drifted apart (2026-11-19: up to 33 s).
-        let bleed = BleedGate.analyse(mic: sessionMic, system: sessionSystem)
-        if bleed.gainDB != nil {
-            BleedGate.silence(&sessionMic, mask: bleed.mask)   // in place: a 90 min channel is 350 MB
+        // A silent system channel: a phone call on speaker next to the Mac or a meeting in the room. Every voice is on the
+        // microphone, so there is no other side to diarize and no loudspeaker copy to look for.
+        // Both passes read the whole recording (a 90 min channel is 350 MB) and took about 20 s on the main thread after a
+        // relaunch (2026-12-03 16:13), long enough to delay the start of a new recording: they run in the background.
+        // The microphone moves into a box and back, so it is silenced in place and never copied.
+        let box = SampleBox(sessionMic)
+        sessionMic = []
+        let systemSamples = sessionSystem
+        let check = await Task.detached(priority: .utility) { () -> (loud: Int, bleed: BleedGate.Analysis?) in
+            let loud = MicVoices.loudBlocks(systemSamples)
+            guard loud > 0 else { return (loud, nil) }
+            let bleed = BleedGate.analyse(mic: box.samples, system: systemSamples)
+            if bleed.gainDB != nil { BleedGate.silence(&box.samples, mask: bleed.mask) }
+            return (loud, bleed)
+        }.value
+        sessionMic = box.samples
+        box.samples = []
+        if abortRefine { refineAborted = true; return false }
+        // The two decisions are apart: voices are told by level only when the system channel is silent, but any sound
+        // on it is diarized and transcribed, so a short remote question in a long presentation is never dropped.
+        let micOnly = check.loud <= MicVoices.silentBlocks
+        let systemHasSound = check.loud > 0
+        if micOnly {
+            Diagnostics.log("mluvčí", "systémový zvuk je tichý (telefon nebo místnost), hlasy rozlišuji jen na mikrofonu")
+        }
+        if let bleed = check.bleed, bleed.gainDB != nil {
             let share = Double(bleed.mask.filter { $0 }.count) / Double(max(1, bleed.mask.count))
             let lags = bleed.lags.map(\.lag)
             Diagnostics.log("mluvčí", String(format: "reproduktory v mikrofonu: %.0f %% záznamu, posun %.1f až %.1f s",
@@ -513,10 +752,13 @@ final class Notetaker {
 
         let named = SpeakerProfile.load()
         // The other side first: its voices tell which microphone voice is only the loudspeakers.
-        let systemPart = await refinedSource(sessionSystem, source: .system, profile: nil, named: named)
+        let systemPart = !systemHasSound ? RefinedSource() : await refinedSource(sessionSystem, source: .system, profile: nil, named: named)
+        if abortRefine { refineAborted = true; return false }
         // A remote voice that is the user (their own voice played back) is no reason to drop the user's turns.
         let micPart = await refinedSource(sessionMic, source: .mic, profile: profile, named: named,
-                                          remote: systemPart.voices.filter { voice in !(profile?.matches(voice) ?? false) })
+                                          remote: systemPart.voices.filter { voice in !(profile?.matches(voice) ?? false) },
+                                          micOnly: micOnly)
+        if abortRefine { refineAborted = true; return false }
         let refined = micPart.entries + systemPart.entries
         guard !refined.isEmpty else { return false }
         entries = refined
@@ -536,6 +778,26 @@ final class Notetaker {
         mergeAdjacent()
         writeTranscript(startedAt: startedAt)
         return true
+    }
+
+    /// What one clustering attempt gave: its result, "no speech in this audio", or an error.
+    private enum Clustered: Sendable {
+        case done(SpeakerDiarizer.Result)
+        case noSpeech
+        case failed(String)
+
+        var result: SpeakerDiarizer.Result? {
+            if case .done(let result) = self { return result }
+            return nil
+        }
+
+        var reason: String? {
+            switch self {
+            case .done: return nil
+            case .noSpeech: return "bez řeči"
+            case .failed(let text): return text
+            }
+        }
     }
 
     private struct RefinedSource {
@@ -566,19 +828,37 @@ final class Notetaker {
     static let confidentSimilarity: Float = 0.7
 
     private func refinedSource(_ samples: [Float], source: Source, profile: VoiceProfile?, named: [SpeakerProfile],
-                               remote: [[Float]] = []) async -> RefinedSource {
+                               remote: [[Float]] = [], micOnly: Bool = false) async -> RefinedSource {
         var output = RefinedSource()
         guard samples.count >= minSamples else { return output }
         let diarizer = self.diarizer
         let deadline = Self.diarizationDeadline(samples: samples.count)
-        var clustering = await Self.withDeadline(deadline, "diarizace schůzky", { try? await diarizer.diarize(samples) })
-        if clustering == nil {
+        let side = source == .mic ? "mikrofonu" : "druhé strany"
+        let attempt: @Sendable () async -> Clustered = {
+            do {
+                return .done(try await diarizer.diarize(samples))
+            } catch {
+                return SpeakerDiarizer.isNoSpeech(error) ? .noSpeech : .failed(error.localizedDescription)
+            }
+        }
+        // A recording that starts meanwhile stops the wait at once (the clustering call itself cannot be cancelled and
+        // finishes in the background); no retry then, so an aborted refine never starts a second whole-channel pass.
+        var outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, attempt)
+        if abortRefine { return output }
+        if case .noSpeech? = outcome {
+            // Not a failure: there is nobody to tell apart, and a second try would find nobody either.
+            Diagnostics.log("mluvčí", "diarizace \(side): bez řeči")
+        } else if outcome?.result == nil {
             // A failed clustering (a GPU timeout while the Mac was busy, 2026-11-30) turned the whole channel into
             // "Osoba 1" / "Ostatní" without a word in the log. One more try, and a line in the log either way.
-            Diagnostics.log("mluvčí", "diarizace \(source == .mic ? "mikrofonu" : "druhé strany") selhala, zkouším znovu")
-            clustering = await Self.withDeadline(deadline, "diarizace schůzky", { try? await diarizer.diarize(samples) })
-            if clustering == nil { Diagnostics.log("mluvčí", "diarizace selhala i podruhé, mluvčí nebudou rozlišeni") }
+            Diagnostics.log("mluvčí", "diarizace \(side) selhala (\(outcome?.reason ?? "časový limit")), zkouším znovu")
+            outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, attempt)
+            if abortRefine { return output }
+            if outcome?.result == nil {
+                Diagnostics.log("mluvčí", "diarizace \(side) selhala i podruhé (\(outcome?.reason ?? "časový limit")), mluvčí na tomto kanálu nebudou rozlišeni")
+            }
         }
+        let clustering = outcome?.result
         let embeddings = clustering?.embeddings ?? [:]
         output.voices = Array(embeddings.values)
 
@@ -612,6 +892,17 @@ final class Notetaker {
         // Without a voice profile, a microphone that heard one voice (besides the loudspeakers) only heard the user.
         let loneVoiceIsMe = source == .mic && profile == nil && embeddings.keys.filter { !clusterBleed.contains($0) }.count == 1
 
+        // Microphone only (phone on speaker, a room): the user's voice and the loudest other voice by their typical level,
+        // for stretches too short for a voice of their own. On the Mac microphone the user is 11–17 dB louder than a phone.
+        let seconds = clustering?.seconds ?? [:]
+        let levels = micOnly && source == .mic ? MicVoices.clusterLevels(samples, turns: clustering?.turns ?? []) : [:]
+        let meCluster = clusterIsMe.filter(\.value).keys.max { (seconds[$0] ?? 0) < (seconds[$1] ?? 0) }
+        let quietest = levels.values.min()
+        if !persistsLearning, !levels.isEmpty {
+            print("EVAL-LEVELS " + levels.sorted { $0.key < $1.key }.map { String(format: "%@=%.1f", $0.key, $0.value) }.joined(separator: " "))
+        }
+        var dropped = 0
+
         // The last participant not recognised by voice is the last unknown remote voice, but only when the clustering
         // heard exactly one unknown voice with real speech. Two unknown voices and one free name mean the participant
         // list is short (the compact call window lists a few tiles, or a name did not parse): naming both is wrong.
@@ -634,17 +925,31 @@ final class Notetaker {
         // loudspeaker-only mic cluster was saved as "Jan Šebek" and could later be merged and learned from.
         var spoke = Set<String>()
         for unit in Self.units(samples, turns: clustering?.turns ?? [], minRMS: minRMS) {
+            // A recording started: every further piece (a voice check is a whole diarizer call) waits for the next run.
+            if abortRefine { break }
             let slice = Array(samples[unit.start..<unit.end])
-            guard slice.count >= minSamples, Self.audible(slice, minRMS: minRMS),
-                  let raw = await transcribeUnit(slice, depth: 0) else { continue }
-            let text = Corrections.apply(raw)
-            guard !text.isEmpty else { continue }
+            guard slice.count >= minSamples, Self.audible(slice, minRMS: minRMS) else { continue }
 
             // The turn's own voice, when it is long enough to judge (1.5 s) and there is something to compare with.
-            var own: [Float]?
-            if source == .mic, profile != nil || !named.isEmpty || !remote.isEmpty, slice.count >= 24_000 {
-                own = await voice(of: slice)
+            let judgeVoice = source == .mic && (profile != nil || !named.isEmpty || !remote.isEmpty) && slice.count >= 24_000
+            // Microphone only, a stretch outside every turn: its voice is taken before transcribing, because one without
+            // speech the diarizer could find and well below the quietest voice is noise. 133 such stretches of the 17:34
+            // call each went through Whisper ("šum"). Elsewhere the voice is taken only for turns that gave text.
+            let gap = micOnly && unit.cluster == nil
+            var own: [Float]? = gap && judgeVoice ? await voice(of: slice) : nil
+            let level = gap ? MicVoices.speechLevel(slice[...]) : nil
+            if gap, judgeVoice, own == nil, MicVoices.isNoise(level: level, quietest: quietest) {
+                dropped += 1
+                if !persistsLearning {
+                    print(String(format: "EVAL-DROP mic %.1f-%.1f level=%@", Double(unit.start) / 16_000, Double(unit.end) / 16_000,
+                                 level.map { String(format: "%.1f", $0) } ?? "-"))
+                }
+                continue
             }
+            guard let raw = await transcribeUnit(slice, depth: 0) else { continue }
+            let text = Corrections.apply(raw)
+            guard !text.isEmpty else { continue }
+            if judgeVoice, !gap, !abortRefine { own = await voice(of: slice) }
             // The loudspeakers, with or without a voice profile: the turn's own voice is a remote voice, or a short turn
             // of a loudspeaker cluster. The user's own turns stay (checked against the profile first).
             let likeness = source == .mic ? (own.map { Self.remoteLikeness($0, remote) } ?? -1) : -1
@@ -664,6 +969,8 @@ final class Notetaker {
             } else if let profile {
                 let similarity = own.map { cosine(profile.embedding, $0) }
                 let isMe = similarity.map { $0 >= VoiceProfile.matchThreshold } ?? (unit.cluster.flatMap { clusterIsMe[$0] } ?? false)
+                // Which rule decided, for the evaluation output.
+                var rule = "profile"
                 if isMe {
                     speaker = "Já"
                     if let own, let similarity, similarity >= Self.confidentSimilarity {
@@ -671,17 +978,54 @@ final class Notetaker {
                     }
                 } else if likeness < Self.remoteLikeSimilarity, let known = own.flatMap({ SpeakerProfile.best(for: $0, in: named) }) {
                     speaker = known.name
+                    rule = "named"
                 } else if let cluster = unit.cluster, !clusterBleed.contains(cluster) {
-                    // A cluster that is mostly the user can still hold another person's turns.
-                    let mixed = clusterIsMe[cluster] == true
-                    speaker = (mixed ? nil : clusterKnown[cluster]) ?? number(mixed ? cluster + "|other" : cluster)
+                    // Microphone only for now: calls with system audio keep the rules measured on them.
+                    if micOnly, clusterIsMe[cluster] == true, let own, let similarity,
+                       MicVoices.staysMine(own: own, similarity: similarity, cluster: cluster, embeddings: embeddings, excluding: clusterBleed) {
+                        // The user's own cluster, a voice a little short of the profile but nearest to the user: still the user.
+                        speaker = "Já"
+                        rule = "mine-cluster"
+                    } else {
+                        // A cluster that is mostly the user can still hold another person's turns.
+                        let mixed = clusterIsMe[cluster] == true
+                        speaker = (mixed ? nil : clusterKnown[cluster]) ?? number(mixed ? cluster + "|other" : cluster)
+                        rule = mixed ? "other" : "cluster"
+                    }
+                } else if micOnly, let own, let nearest = MicVoices.nearestCluster(own, in: embeddings, excluding: clusterBleed),
+                          nearest.similarity >= MicVoices.nearestSimilarity,
+                          clusterIsMe[nearest.cluster] != true || (similarity ?? -1) >= MicVoices.mineFloor {
+                    // Speech the clustering did not cover takes the voice it sounds like, not a shared "Osoba" of its own.
+                    speaker = clusterIsMe[nearest.cluster] == true ? "Já" : (clusterKnown[nearest.cluster] ?? number(nearest.cluster))
+                    spoke.insert(nearest.cluster)
+                    rule = "nearest"
+                } else if micOnly, own == nil, let level,
+                          let pick = MicVoices.pickByLevel(level, from: Double(unit.start) / 16_000, to: Double(unit.end) / 16_000,
+                                                           me: meCluster, turns: clustering?.turns ?? [], levels: levels,
+                                                           excluding: clusterBleed) {
+                    // Too short for a voice of its own: the level tells the user at the Mac from the phone's loudspeaker,
+                    // among the voices that spoke around this stretch.
+                    switch pick {
+                    case .me: speaker = "Já"
+                    case .cluster(let cluster): speaker = clusterKnown[cluster] ?? number(cluster); spoke.insert(cluster)
+                    case .previous: speaker = output.entries.last?.speaker ?? number("?")
+                    case .unknown: speaker = number("?")
+                    }
+                    switch pick {
+                    case .me: rule = "level-me"
+                    case .cluster: rule = "level-other"
+                    case .previous: rule = "level-previous"
+                    case .unknown: rule = "level-unknown"
+                    }
                 } else {
                     speaker = number("?")
+                    rule = "unknown"
                 }
                 if !persistsLearning {
-                    print(String(format: "EVAL-TURN mic %.1f-%.1f cluster=%@ own-similarity=%@ -> %@",
+                    print(String(format: "EVAL-TURN mic %.1f-%.1f cluster=%@ own-similarity=%@ level=%@ rule=%@ -> %@",
                                  Double(unit.start) / 16_000, Double(unit.end) / 16_000, unit.cluster ?? "-",
-                                 similarity.map { String(format: "%.2f", $0) } ?? "-", speaker))
+                                 similarity.map { String(format: "%.2f", $0) } ?? "-",
+                                 level.map { String(format: "%.1f", $0) } ?? "-", rule, speaker))
                 }
             } else if loneVoiceIsMe, unit.cluster.map({ !clusterBleed.contains($0) }) ?? true {
                 speaker = "Já"
@@ -702,6 +1046,7 @@ final class Notetaker {
         }
 
         if bleedTurns > 0 { Diagnostics.log("mluvčí", "vynecháno \(bleedTurns) úseků mikrofonu, které jsou reproduktor") }
+        if dropped > 0 { Diagnostics.log("mluvčí", "vynecháno \(dropped) úseků mikrofonu bez řeči (šum pod nejtišším hlasem)") }
         // The sole remote voice keeps its sample under the participant's name, so the voice can be named later.
         for (cluster, embedding) in embeddings where !clusterBleed.contains(cluster) {
             guard clusterIsMe[cluster] == true || loneVoiceIsMe || spoke.contains(cluster) else { continue }
@@ -765,8 +1110,19 @@ final class Notetaker {
     /// Transcribes one unit. A result long enough to have hit Whisper's output limit is thrown away
     /// and the unit is done again in two halves, split at its quietest point.
     private func transcribeUnit(_ samples: [Float], depth: Int) async -> String? {
+        if abortRefine { return nil }
         let transcriber = self.transcriber
-        guard let transcribed = await Self.withDeadline(60, "přepis úseku", { [meetingLanguage] in try? await transcriber.transcribeSmart(samples, prompt: false, meetingLanguage: meetingLanguage) }) else { return nil }
+        let began = Date()
+        // While recording, the call holds the live flight until the model really returns, also after its deadline.
+        let flight = liveTranscribeFlight
+        let owned = isRecording && flight.begin()
+        let transcribed = await Self.withDeadline(60, "přepis úseku", { [meetingLanguage] in
+            defer { if owned { flight.end() } }
+            return try? await transcriber.transcribeSmart(samples, prompt: false, meetingLanguage: meetingLanguage)
+        })
+        Perf.transcribed(isRecording ? .live : .refine, audio: Double(samples.count) / 16_000,
+                         compute: Date().timeIntervalSince(began), timedOut: transcribed == nil)
+        guard let transcribed else { return nil }
         let tokens = transcribed.segments.reduce(0) { $0 + $1.tokenCount }
         if tokens >= truncationTokens, depth < 3, samples.count >= 6 * 16_000 {
             let middle = Self.quietestPoint(samples, from: samples.count / 3, to: samples.count * 2 / 3)
@@ -859,9 +1215,12 @@ final class Notetaker {
         guard !isRecording, let loaded = try? AudioFile.read(from: audio) else { return }
         liveProfile = profile
         outputURL = transcript
+        lastWrittenMarkdown = nil
         entries.removeAll()
         sessionMic.removeAll()
         sessionSystem.removeAll()
+        systemBase = 0
+        spool = nil
         liveBleedReference.removeAll()
         resetPending()
 
@@ -870,7 +1229,11 @@ final class Notetaker {
         var start = 0
         while start < total {
             let end = min(start + step, total)
-            await ingest(mic: Self.part(loaded.mic, start, end), system: Self.part(loaded.system, start, end), final: end == total)
+            capture(mic: Self.part(loaded.mic, start, end), system: Self.part(loaded.system, start, end))
+            let mine = undigestedMic, theirs = undigestedSystem
+            undigestedMic.removeAll()
+            undigestedSystem.removeAll()
+            await ingest(mic: mine, system: theirs, final: end == total)
             start = end
         }
         writeTranscript(startedAt: Date())
@@ -902,6 +1265,10 @@ final class Notetaker {
             if entryText.isEmpty || TranscriptCleanup.hasNoWords(entryText) { continue }
             markdown += "**\(entry.speaker)** _\(Self.clock(entry.offset))_: \(entryText)\n\n"
         }
+        lastTranscriptWrite = Date()
+        // Silence or inaudible pieces add no line: the file and its date stay, so the open window does not reload it.
+        if markdown == lastWrittenMarkdown, FileManager.default.fileExists(atPath: outputURL.path) { return }
+        lastWrittenMarkdown = markdown
         do {
             try markdown.write(to: outputURL, atomically: true, encoding: .utf8)
         } catch {
@@ -913,13 +1280,17 @@ final class Notetaker {
 
     /// Mic lines that repeat what the other side said at the same moment are the speakers picked up by the
     /// microphone (echo, bleed), not the user's own words. Returns false for those lines.
+    /// Word sets are made once per line: the live transcript is written every 6 s, and building them inside the pair
+    /// loop cost O(n²) sets on the main thread in a long meeting.
     nonisolated static func echoFlags(_ items: [(isMe: Bool, time: TimeInterval, text: String)]) -> [Bool] {
-        items.map { mine in
+        let sets = items.map { wordSet($0.text) }
+        return items.indices.map { index in
+            let mine = items[index]
             guard mine.isMe else { return true }
-            let words = wordSet(mine.text)
+            let words = sets[index]
             guard words.count >= 3 else { return true }
-            let echoed = items.contains { other in
-                !other.isMe && abs(other.time - mine.time) <= 6 && repeats(words, wordSet(other.text))
+            let echoed = items.indices.contains { other in
+                !items[other].isMe && abs(items[other].time - mine.time) <= 6 && repeats(words, sets[other])
             }
             return !echoed
         }
@@ -977,17 +1348,87 @@ final class Notetaker {
         return directory
     }
 
-    private static func makeOutputURL(startedAt: Date, title: String?) -> URL {
+    /// A transcript name that no other meeting uses: "schuzka-yyyy-MM-dd_HH-mm Title", with seconds when that is taken
+    /// (a second start within the minute: "Pokračovat" after a quick auto-stop, a short call), and " 2", " 3", … after that.
+    /// Every variant keeps the stamp `startDate(of:)` and `MeetingTitles.fileTitle` read. Taken means any file of the
+    /// meeting exists (transcript, WAV, audio parts): reusing one overwrote the first part's transcript and audio.
+    nonisolated static func freeOutputURL(in folder: URL, startedAt: Date, title: String?, withSeconds: Bool = false) -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm"
-        var name = "schuzka-\(formatter.string(from: startedAt))"
-        if let title {
-            // Keep the file name safe: no path separators, no colons, bounded length.
-            let safe = MeetingTitles.fileSafe(title)
-            name += " \(safe)"
+        // Keep the file name safe: no path separators, no colons, bounded length.
+        let suffix = title.map { " " + MeetingTitles.fileSafe($0) } ?? ""
+        var candidates: [String] = []
+        if !withSeconds {
+            formatter.dateFormat = "yyyy-MM-dd_HH-mm"
+            candidates.append("schuzka-\(formatter.string(from: startedAt))\(suffix)")
         }
-        return outputDirectory().appendingPathComponent("\(name).md")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let precise = "schuzka-\(formatter.string(from: startedAt))\(suffix)"
+        candidates.append(precise)
+        candidates += (2...99).map { "\(precise) \($0)" }
+        let manager = FileManager.default
+        for name in candidates {
+            let transcript = folder.appendingPathComponent("\(name).md")
+            let parts = RecordingSpool.partURLs(for: transcript)
+            let taken = [transcript, audioURL(for: transcript), parts.mic, parts.system].contains { manager.fileExists(atPath: $0.path) }
+            if !taken { return transcript }
+        }
+        return folder.appendingPathComponent("\(precise) \(UUID().uuidString.prefix(8)).md")
+    }
+}
+
+/// At most one piece of background work at a time: `begin` is false while one still runs.
+final class InFlight: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+
+    /// True while one runs, without taking it.
+    var isBusy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
+    func begin() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if running { return false }
+        running = true
+        return true
+    }
+
+    func end() {
+        lock.lock()
+        running = false
+        lock.unlock()
+    }
+}
+
+/// A flag set on the main actor and read from background tasks.
+final class AbortSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+/// Audio handed to a background task and back without a copy: the box holds the only reference, so it can be changed
+/// in place there.
+final class SampleBox: @unchecked Sendable {
+    var samples: [Float]
+
+    init(_ samples: [Float]) {
+        self.samples = samples
     }
 }
 

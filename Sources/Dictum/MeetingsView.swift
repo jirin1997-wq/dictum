@@ -221,21 +221,25 @@ struct MeetingsView: View {
         .disabled(model.isFinalizing)
     }
 
-    /// Live card while recording: animated bars, like the "Untitled note" card in Flow.
+    /// Live card while recording: animated green bars and the running counter, like the "Untitled note" card in Flow.
+    /// The bars redraw at 12 fps: they are on screen for the whole meeting.
     private var recordingCard: some View {
         HStack(spacing: 12) {
-            Waveform(active: true, height: 34, bars: 26, color: Theme.red, spacing: 7)
-                .frame(maxWidth: .infinity)
             Circle()
                 .fill(Theme.red)
                 .frame(width: 7, height: 7)
+            Waveform(active: true, height: 34, bars: 26, color: Theme.live, spacing: 7, fps: 12)
+                .frame(maxWidth: .infinity)
+            if let start = model.recordingClockStart {
+                RecordingClock(start: start, size: 17)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Theme.red.opacity(0.08))
+                .fill(Theme.live.opacity(0.08))
         )
         .transition(.opacity.combined(with: .move(edge: .top)))
         .animation(.easeOut(duration: 0.2), value: model.isMeetingRecording)
@@ -501,7 +505,8 @@ struct MeetingsView: View {
 
     private func meetingRowButton(_ meeting: AppModel.MeetingFile) -> some View {
         let selected = model.selected == meeting
-        let recording = model.isMeetingRecording && selected
+        // The row of the meeting being recorded, selected or not.
+        let recording = model.recordingFile == meeting.url
         let hovered = layout.hoveredURL == meeting.url
         return Button {
             model.selected = meeting
@@ -509,11 +514,17 @@ struct MeetingsView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+                        .fill(recording ? Theme.live.opacity(0.12) : Color.primary.opacity(0.06))
                         .frame(width: 40, height: 40)
-                    Image(systemName: recording ? "record.circle.fill" : "doc.text")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(recording ? Theme.red : (selected ? Theme.accentDeep : .secondary))
+                    if recording {
+                        // Small live level bars instead of the document icon.
+                        Waveform(active: true, height: 16, bars: 5, color: Theme.live, spacing: 2, fps: 12)
+                            .frame(width: 22)
+                    } else {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(selected ? Theme.accentDeep : .secondary)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(meeting.title)
@@ -543,6 +554,9 @@ struct MeetingsView: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if recording, let start = model.recordingClockStart {
+                    RecordingClock(start: start, size: 14)
+                }
             }
             .padding(.leading, 10)
             // Room on the right for the "..." button, so a long title does not run under it.

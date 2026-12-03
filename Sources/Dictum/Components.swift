@@ -121,3 +121,31 @@ struct PaletteMenu<T: Hashable>: View {
         }
     }
 }
+
+// MARK: - Recording counter
+
+/// How long the running recording has been going, "mm:ss" (from an hour "h:mm:ss"), like a live counter. Redrawn once
+/// a second, and only while it is on screen.
+struct RecordingClock: View {
+    let start: Date
+    var size: CGFloat = 13
+    var color: Color = Theme.live
+
+    var body: some View {
+        TimelineView(.periodic(from: start, by: 1)) { context in
+            Text(Self.format(context.date.timeIntervalSince(start)))
+                .font(.fig(size, .semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .accessibilityLabel(L10n.t("Délka nahrávání"))
+    }
+
+    /// 0:00 to 59:59 as "mm:ss", then "h:mm:ss". Negative times (clock moved back) count as zero.
+    static func format(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let hours = total / 3_600, minutes = total / 60 % 60, rest = total % 60
+        return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%02d:%02d", minutes, rest)
+    }
+}

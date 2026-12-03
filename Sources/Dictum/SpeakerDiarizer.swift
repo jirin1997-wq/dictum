@@ -47,6 +47,13 @@ actor SpeakerDiarizer {
         }
         return Result(turns: turns, embeddings: result.speakerDatabase ?? [:], seconds: seconds)
     }
+
+    /// True for the clustering's "no speech in this audio": an answer, not a failure (a silent system channel during a
+    /// phone call was reported as a failed diarization and run a second time for nothing).
+    nonisolated static func isNoSpeech(_ error: Error) -> Bool {
+        if case OfflineDiarizationError.noSpeechDetected = error { return true }
+        return false
+    }
 }
 
 /// Voice profile of the user: one averaged speaker embedding, refined after each meeting.

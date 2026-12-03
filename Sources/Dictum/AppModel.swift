@@ -209,6 +209,8 @@ final class AppModel: ObservableObject {
         var renamed = 0
         for meeting in candidates {
             let origin = MeetingTitles.origin(of: meeting.url)
+            // A name the user typed stays, even when it is a status word ("Volno", "Private").
+            if origin?.source == .user { continue }
             let heading = Self.headingTitle(of: meeting.url)
             switch origin?.source {
             case .user?, .calendar?: continue
@@ -242,16 +244,17 @@ final class AppModel: ObservableObject {
     }
 
     /// Title of the calendar event running now (or starting within 10 minutes), if any.
+    /// A free/busy status ("Tentative", "Working elsewhere") is no name and is skipped.
     func currentCalendarTitle() -> String? {
         let now = Date()
         return calendarEvents.first { event in
-            event.start.addingTimeInterval(-600) <= now && now <= event.end
+            !MeetingTitles.isPlaceholderTitle(event.title) && event.start.addingTimeInterval(-600) <= now && now <= event.end
         }?.title
     }
 
-    /// Records a calendar entry, named by its subject.
+    /// Records a calendar entry, named by its subject (a free/busy status names nothing).
     func recordCalendarEvent(_ event: CalendarEvent) {
-        startMeeting(title: event.title)
+        startMeeting(title: MeetingTitles.isPlaceholderTitle(event.title) ? nil : event.title)
     }
 
     // MARK: - Account
@@ -562,7 +565,13 @@ final class AppModel: ObservableObject {
     let usage = UsageStore()
     private let panels = FloatingPanels()
     private var cancelledSamples: [Float]?
-    private var meetingStartedAt: Date?
+    /// When the running recording started; nil when none runs.
+    @Published private(set) var meetingStartedAt: Date?
+    /// Where the recording counter counts from: the start of this recording, or after "Pokračovat" the start of the
+    /// meeting it continues, so the counter goes on instead of jumping back to 00:00. Nil when none runs.
+    @Published private(set) var recordingClockStart: Date?
+    /// The counter start of the last stopped recording, for a "Pokračovat" on it.
+    private var lastRecordingClock: (url: URL, start: Date)?
     private let recorder = Recorder()
     /// Hotkeys of the shortcut bindings that are key combinations (Carbon). Modifier-only keys use the event monitor.
     private var shortcutHotKeys: [HotKey] = []
@@ -606,15 +615,22 @@ final class AppModel: ObservableObject {
         absent >= autoStopAbsence && quiet >= autoStopQuiet
     }
 
-    // Fast end of a Teams call. Leaving a call closes its window AND Teams stops capturing from the microphone
-    // in the same 5 s check (seen at every real call end 2026-11-23 to 11-27). Teams keeps the microphone open
-    // while muted, so during a call the window may vanish (view switch, reload) but the microphone stays on.
-    // The longest gap with both signs gone while the call went on was 5 s (logged), 35 s inferred (Teams relaunch).
-    /// The end signs must hold this long and for this many checks (a main-thread stall or sleep skips checks).
-    static let endConfirm: TimeInterval = 60
-    static let endChecksNeeded = 10
+    // Fast end of a Teams call. Leaving a call makes Teams stop capturing from the microphone at once (seen at every
+    // real call end 2026-11-23 to 12-03); Teams keeps the microphone open while the user is muted, so a call without
+    // it has ended. The call window usually closes in the same check, but Teams may keep a window with the meeting
+    // name (the screen after the call), which kept recordings running until stopped by hand (2026-12-03).
+    // The longest gap with both signs gone while the call went on was 5 s (logged); a Teams relaunch is `fresh`.
+    /// The end signs must hold this long and for this many checks (a main-thread stall or sleep skips checks). Was 60 s;
+    /// a false stop costs one click on "Pokračovat", a late one records the next minute of someone else's work.
+    static let endConfirm: TimeInterval = 15
+    static let endChecksNeeded = 3
+    /// The same while the call window stays (the screen after the call): then the microphone is the only sign, and a
+    /// mic gap during a call (a Bluetooth headset reconnecting, a device switch) was never measured, so it must last
+    /// three times as long. Each such stretch is logged with its length ("konec zrušen po N s") for tuning.
+    static let endConfirmWithWindow: TimeInterval = 45
+    static let endChecksWithWindow = 9
     /// From here a toast counts down with "Keep recording".
-    static let endWarn: TimeInterval = 40
+    static let endWarn: TimeInterval = 8
     /// The fast rule needs the call seen this long: a 5 s splash window once looked like a call (2026-11-19).
     static let armAfter: TimeInterval = 30
     /// A Teams process younger than this is rejoining a call (relaunch on 2026-11-26 took 30 s), not ending it.
@@ -642,23 +658,95 @@ final class AppModel: ObservableObject {
         case stop(StopKind)
     }
 
+    /// The detectors' verdict on the call of a running recording, pure so the self-test can run timelines through it.
+    /// `window`: a call window is open. `teamsCall`: that window (or the last one seen) is the Teams call of this
+    /// recording. `fresh`: Teams has just (re)started. `mic`: Teams captures from the microphone (nil: cannot tell).
+    /// `eligible`: the recording belongs to the call (`fastEligible`). `micSeen`: Teams used the microphone during this
+    /// call; a call joined without computer audio never does, and then nothing proves its end. `micBeforeGone`: it did
+    /// so just before the window went. `endCount`: checks the end has held so far.
+    nonisolated static func endSignal(window: Bool, teamsCall: Bool, teamsRunning: Bool, fresh: Bool, mic: Bool?,
+                                      eligible: Bool, micSeen: Bool, micBeforeGone: Bool, endCount: Int) -> EndSignal {
+        if window {
+            // Teams keeps the microphone while muted: a call window without it is the screen after the call.
+            if teamsCall, eligible, micSeen, teamsRunning, !fresh, mic == false { return .teamsEnded }
+            return .present
+        }
+        guard teamsCall, eligible, micBeforeGone else { return .unknown }
+        if !teamsRunning {
+            // Quitting Teams once the end was seen over a few checks continues the countdown. Teams gone
+            // without that (a crash or restart in the call looks the same as leave + quit) waits longer.
+            return endCount >= 2 ? .teamsEnded : .teamsQuit
+        }
+        return !fresh && mic == false ? .teamsEnded : .unknown
+    }
+
+    /// One 5 s check of a call timeline for the self-test: whether the call window is there and whether Teams uses the
+    /// microphone.
+    struct CallCheck {
+        let at: TimeInterval
+        let window: Bool
+        let mic: Bool?
+    }
+
+    /// Runs a timeline of checks of an automatic Teams recording (started with the call at 0 s) through `endSignal` and
+    /// `autoStopVerdict` with the same bookkeeping as `followCall`. Returns the time of the automatic stop, or nil.
+    static func simulatedStop(_ checks: [CallCheck], eligible: Bool = true) -> TimeInterval? {
+        var endSince: TimeInterval?
+        var endCount = 0
+        var lastMicOn: TimeInterval?
+        var goneSince: TimeInterval?
+        var seen: TimeInterval = 0
+        var lastTick: TimeInterval?
+        for check in checks {
+            if check.window {
+                goneSince = nil
+                if check.mic == true { lastMicOn = check.at }
+                seen += min(10, check.at - (lastTick ?? check.at))
+                lastTick = check.at
+            } else {
+                lastTick = nil
+                if goneSince == nil { goneSince = check.at }
+            }
+            let micBeforeGone = lastMicOn.map { (goneSince ?? check.at) - $0 <= micRecent } ?? false
+            let signal = endSignal(window: check.window, teamsCall: true, teamsRunning: true, fresh: false, mic: check.mic,
+                                   eligible: eligible, micSeen: lastMicOn != nil, micBeforeGone: micBeforeGone, endCount: endCount)
+            if signal == .teamsEnded {
+                if endSince == nil { endSince = check.at }
+                endCount += 1
+            } else {
+                endSince = nil
+                endCount = 0
+            }
+            if signal == .present { continue }
+            let verdict = autoStopVerdict(signal: signal, endFor: endSince.map { check.at - $0 } ?? 0, endChecks: endCount,
+                                          armed: seen >= armAfter, keepAfterCall: false,
+                                          absent: goneSince.map { check.at - $0 } ?? 0, quiet: 0, windowStays: check.window)
+            if case .stop = verdict { return check.at }
+        }
+        return nil
+    }
+
     /// The auto-stop rule, pure so the self-test can run it. `endFor`/`endChecks`: how long and over how many
     /// checks `.teamsEnded` has held; `armed`: the Teams call was seen long enough; `keepAfterCall`: the user
     /// chose "Keep recording"; `absent`/`quiet`: for the slow fallback (other apps, microphone unknown).
     /// `quitFor`: how long the Teams process has been gone.
+    /// `windowStays`: the call window is still open, so only the microphone says the call ended.
     static func autoStopVerdict(signal: EndSignal, endFor: TimeInterval, endChecks: Int, armed: Bool,
                                 keepAfterCall: Bool, absent: TimeInterval, quiet: TimeInterval,
-                                quitFor: TimeInterval = 0) -> AutoStopVerdict {
+                                quitFor: TimeInterval = 0, windowStays: Bool = false) -> AutoStopVerdict {
         switch signal {
         case .present:
             return .keep
         case .teamsEnded where armed && !keepAfterCall:
-            // 2 s tolerance: the 5 s timer drifts, the 13th check may land at 59.9 s.
-            if endFor >= endConfirm - 2 && endChecks >= endChecksNeeded { return .stop(.teamsEnded) }
+            let confirm = windowStays ? endConfirmWithWindow : endConfirm
+            let checks = windowStays ? endChecksWithWindow : endChecksNeeded
+            // 2 s tolerance: the 5 s timer drifts, the last check may land at 14.9 s.
+            if endFor >= confirm - 2 && endChecks >= checks { return .stop(.teamsEnded) }
             // After sleep or a stall the time may be up while checks are missing: count those at 5 s each.
-            let byTime = Int((endConfirm - endFor).rounded(.up))
-            let byChecks = (endChecksNeeded - endChecks) * 5
-            if endFor >= endWarn { return .warn(remaining: max(1, byTime, byChecks)) }
+            let byTime = Int((confirm - endFor).rounded(.up))
+            let byChecks = (checks - endChecks) * 5
+            // The countdown toast shows for the same last seconds either way.
+            if endFor >= confirm - (endConfirm - endWarn) { return .warn(remaining: max(1, byTime, byChecks)) }
             return .keep
         case .teamsQuit where armed && !keepAfterCall:
             if quitFor >= teamsQuitStop { return .stop(.teamsQuit) }
@@ -853,6 +941,14 @@ final class AppModel: ObservableObject {
                 + "souhrny=\(self.summarizing.count) model=\(self.modelReady) "
                 + "soubor=\(self.notetaker.currentFile?.lastPathComponent ?? "-") hovor=\(self.lastCallTitle ?? "-")"
         }
+        Perf.activity = { [weak self] in
+            guard let self else { return (false, "") }
+            let busy = self.isMeetingRecording || self.isFinalizing || !self.refining.isEmpty || !self.summarizing.isEmpty
+                || self.isDictating || !self.batchBusy.isEmpty
+            return (busy, "nahrávání=\(self.isMeetingRecording ? "ano" : "ne") zpřesňování=\(self.refining.count) "
+                    + "souhrny=\(self.summarizing.count) diktování=\(self.isDictating ? "ano" : "ne") dávky=\(self.batchBusy.count)")
+        }
+        recoverCrashedRecordings()
         resumeUnfinishedRefines()
         SpeakerDialogState.participantsProvider = { [weak self] in self?.participantsOfSelected() ?? [] }
         SpeakerDialogState.voiceProvider = { [weak self] label in self?.hasVoiceSample(label: label) ?? false }
@@ -1041,32 +1137,96 @@ final class AppModel: ObservableObject {
         loadSelected()
     }
 
-    /// Version 0.4 named meetings after a free/busy Outlook calendar ("Busy", "Tentative", 2026-12-02). Their names
-    /// before that are in the origin file: they come back, and the origin says the name is no longer the calendar's.
+    /// Version 0.4 named meetings after a free/busy Outlook calendar ("Busy", "Tentative", 2026-12-02), and a recording
+    /// started by hand still took such a status as its name and file name until 2026-12-03 ("… Working elsewhere.md").
+    /// Once (V2): the heading gets back the name it had before (the Teams name in the origin file) or the default, so a
+    /// name is made from the summary; a file name with the status loses it, with all files of the meeting. The transcript
+    /// is backed up first (`.md.bak`).
     func repairPlaceholderTitles() {
-        let key = "calendarPlaceholderRepairV1"
+        let key = "calendarPlaceholderRepairV2"
         let env = ProcessInfo.processInfo.environment
         guard !UserDefaults.standard.bool(forKey: key),
               ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
         else { return }
         var repaired = 0
+        var toName: [URL] = []
         for meeting in meetings where !isWorking(meeting.url) {
-            guard let origin = MeetingTitles.origin(of: meeting.url), origin.source == .calendar,
-                  let heading = Self.headingTitle(of: meeting.url), MeetingTitles.isPlaceholderTitle(heading),
-                  let text = try? String(contentsOf: meeting.url, encoding: .utf8) else { continue }
-            if let original = origin.original, !original.isEmpty {
-                try? Self.renamedTranscript(text, to: original, start: meeting.date).write(to: meeting.url, atomically: true, encoding: .utf8)
-                if MeetingTitles.isFileTitle(original, of: meeting.url) {
-                    try? FileManager.default.removeItem(at: MeetingTitles.originURL(for: meeting.url))
-                } else {
-                    MeetingTitles.save(.init(source: .summary, original: nil), for: meeting.url)
-                }
-                Diagnostics.log("název", "\(meeting.url.lastPathComponent): vrácen název \(heading) → \(original)")
-                repaired += 1
+            let origin = MeetingTitles.origin(of: meeting.url)
+            // A name the user typed stays, even when it is a status word ("Volno", "Private").
+            if origin?.source == .user { continue }
+            let heading = Self.headingTitle(of: meeting.url)
+            let base = meeting.url.deletingPathExtension().lastPathComponent
+            guard let fix = MeetingTitles.placeholderFix(base: base, heading: heading, original: origin?.original),
+                  Self.backupBeforeRename(meeting.url) else { continue }
+            var url = meeting.url
+            if let newHeading = fix.heading, let text = try? String(contentsOf: url, encoding: .utf8) {
+                try? Self.renamedTranscript(text, to: newHeading, start: meeting.date).write(to: url, atomically: true, encoding: .utf8)
+                Diagnostics.log("název", "\(url.lastPathComponent): název \(heading ?? "-") → \(fix.restored ? newHeading : "bez názvu")")
             }
+            if let newBase = fix.base {
+                if let moved = Self.renameMeetingFiles(of: url, to: newBase) {
+                    Diagnostics.log("název", "soubor \(url.lastPathComponent) → \(moved.lastPathComponent)")
+                    url = moved
+                } else {
+                    Diagnostics.log("název", "soubor \(url.lastPathComponent) nepřejmenován: název \(newBase) už některý soubor má")
+                }
+            }
+            if fix.heading != nil {
+                if fix.restored {
+                    if MeetingTitles.isFileTitle(fix.heading ?? "", of: url) {
+                        try? FileManager.default.removeItem(at: MeetingTitles.originURL(for: url))
+                    } else {
+                        MeetingTitles.save(.init(source: .summary, original: nil), for: url)
+                    }
+                } else {
+                    // No name of its own: the origin goes, so the summary names the meeting (needsModelTitle).
+                    try? FileManager.default.removeItem(at: MeetingTitles.originURL(for: url))
+                    toName.append(url)
+                }
+            } else if origin?.source == .calendar, heading.map(MeetingTitles.isPlaceholderTitle) ?? true {
+                try? FileManager.default.removeItem(at: MeetingTitles.originURL(for: url))
+            }
+            repaired += 1
         }
         UserDefaults.standard.set(true, forKey: key)
-        if repaired > 0 { refreshMeetings() }
+        guard repaired > 0 else { return }
+        Diagnostics.log("název", "opraveno schůzek pojmenovaných stavem kalendáře: \(repaired)")
+        refreshMeetings()
+        // Meetings left without a name get one from their summary (the language model: not during a recording).
+        for url in toName {
+            whenNotRecording("název ze souhrnu \(url.lastPathComponent)") { [weak self] in
+                guard let self, let summary = try? String(contentsOf: Self.summaryURL(for: url), encoding: .utf8),
+                      !summary.isEmpty, !Self.isRuleSummary(summary) else { return }
+                Task { await self.nameMeeting(at: url, summary: summary) }
+            }
+        }
+    }
+
+    /// Renames every file of a meeting (`<base>.md`, `.wav`, `.summary.txt`, backups, …) to `newBase`, in its folder.
+    /// All or nothing: nil, and nothing renamed, when any target name is taken; a move that fails part way is undone,
+    /// so a meeting is never left split between two names (its transcript under one, its audio under the other).
+    nonisolated static func renameMeetingFiles(of transcript: URL, to newBase: String) -> URL? {
+        let folder = transcript.deletingLastPathComponent()
+        let oldBase = transcript.deletingPathExtension().lastPathComponent
+        let target = folder.appendingPathComponent(newBase + ".md")
+        let manager = FileManager.default
+        guard oldBase != newBase, !manager.fileExists(atPath: target.path) else { return nil }
+        let names = (try? manager.contentsOfDirectory(atPath: folder.path)) ?? []
+        let moves = names.filter { $0.hasPrefix(oldBase + ".") }.map { name in
+            (from: folder.appendingPathComponent(name), to: folder.appendingPathComponent(newBase + name.dropFirst(oldBase.count)))
+        }
+        guard !moves.contains(where: { manager.fileExists(atPath: $0.to.path) }) else { return nil }
+        var done: [(from: URL, to: URL)] = []
+        for move in moves {
+            do {
+                try manager.moveItem(at: move.from, to: move.to)
+                done.append(move)
+            } catch {
+                for back in done.reversed() { try? manager.moveItem(at: back.to, to: back.from) }
+                return nil
+            }
+        }
+        return manager.fileExists(atPath: target.path) ? target : nil
     }
 
     /// Once (2026-12-02): saved voices and summaries use the spelling of a name with diacritics found in the meetings
@@ -1681,8 +1841,82 @@ final class AppModel: ObservableObject {
         // A microphone test or an empty lobby: nothing to summarize, and no error to show for it.
         let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         guard MeetingSummarizer.hasEnoughContent(transcript) else { return }
+        // The language model is heavy: while a meeting records, the summary waits for its end.
+        if recordingBusy {
+            whenNotRecording("souhrn \(url.lastPathComponent)") { [weak self] in self?.autoSummarizeIfNeeded(url) }
+            return
+        }
         autoSummaryTried.insert(url)
         summarize(url: url, auto: true)
+    }
+
+    // MARK: - Heavy work held during a recording
+
+    /// Work Dictum starts on its own (summaries, learning over saved meetings), held while a meeting records, by label.
+    private var deferredWork: [(label: String, run: () -> Void)] = []
+
+    /// Runs `work` now, or after the recording when one starts, runs or is being saved. The same label is queued once.
+    func whenNotRecording(_ label: String, _ work: @escaping () -> Void) {
+        guard recordingBusy else { work(); return }
+        guard !deferredWork.contains(where: { $0.label == label }) else { return }
+        deferredWork.append((label, work))
+        Diagnostics.log("výkon", "odloženo na konec nahrávání: \(label)")
+    }
+
+    private func runDeferredWork() {
+        guard !recordingBusy, !deferredWork.isEmpty else { return }
+        let work = deferredWork
+        deferredWork.removeAll()
+        Diagnostics.log("výkon", "po nahrávání spouštím odložené: \(work.map(\.label).joined(separator: ", "))")
+        for item in work { item.run() }
+    }
+
+    // MARK: - Recordings cut short by a crash
+
+    /// Recordings a crash or a kill cut short: their audio parts are still on disk (RecordingSpool). The WAV is
+    /// assembled from them, the transcript gets a note (or is created), and the usual refine pass is queued.
+    /// Not in test, render or evaluation runs.
+    func recoverCrashedRecordings() {
+        let env = ProcessInfo.processInfo.environment
+        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        let leftovers = RecordingSpool.leftovers(in: Notetaker.outputDirectory())
+            .filter { !((isMeetingRecording || isStartingMeeting || isFinalizing) && $0 == notetaker.currentFile) }
+        guard !leftovers.isEmpty else { return }
+        batchBusy.formUnion(leftovers)
+        Task {
+            for transcript in leftovers {
+                let start = Self.startDate(of: transcript) ?? Date()
+                let outcome = await Task.detached(priority: .userInitiated) { () -> (RecordingSpool.Recovery?, String?) in
+                    do { return (try RecordingSpool.recover(transcript, start: start), nil) } catch { return (nil, error.localizedDescription) }
+                }.value
+                batchBusy.remove(transcript)
+                switch outcome.0 {
+                case .assembled(let frames)?:
+                    Diagnostics.log("zvuk", "nahrávka obnovena po pádu: \(transcript.lastPathComponent), \(frames / 16_000 / 60) min \(frames / 16_000 % 60) s")
+                    refreshMeetings()
+                    refineMeeting(at: transcript)
+                case .alreadySaved?:
+                    Diagnostics.log("zvuk", "po pádu zbyly části zvuku, wav už byl celý: \(transcript.lastPathComponent)")
+                    refreshMeetings()
+                    if !FileManager.default.fileExists(atPath: SpeakerSample.sidecarURL(for: transcript).path) {
+                        refineMeeting(at: transcript)
+                    }
+                case .assembledAs(let other, let frames)?:
+                    // The WAV under this name belongs to another recording: the parts became a meeting of their own.
+                    Diagnostics.log("zvuk", "nahrávka obnovena po pádu jako \(other.lastPathComponent) (\(transcript.lastPathComponent) už měl jiný zvuk), \(frames / 16_000 / 60) min \(frames / 16_000 % 60) s")
+                    refreshMeetings()
+                    refineMeeting(at: other)
+                case .empty?:
+                    Diagnostics.log("zvuk", "po pádu zbyly prázdné části zvuku, smazány: \(transcript.lastPathComponent)")
+                case .inUse?:
+                    // Another Dictum process (a debug build, a second copy) is recording into these parts right now.
+                    Diagnostics.log("zvuk", "části zvuku \(transcript.lastPathComponent) právě nahrává jiný proces, nechávám je")
+                case nil:
+                    Diagnostics.log("zvuk", "obnova nahrávky po pádu selhala: \(transcript.lastPathComponent): \(outcome.1 ?? "?")")
+                }
+            }
+        }
     }
 
     /// The meeting has no name of its own: a generic heading, one the rules made ("Thank · Psala · Samozřejmě"), one
@@ -2215,6 +2449,17 @@ final class AppModel: ObservableObject {
     /// refined or summarized, then refines the joined meeting as a whole (speakers across both parts) and summarizes it.
     private func joinResumed(_ part: URL, into meeting: URL) {
         refining.insert(part)
+        // The first part's own refine would be thrown away (the joined meeting is refined as a whole) and would teach
+        // SpeakerLearning from half a meeting: it is dropped from the queue, or stopped when it already runs.
+        if let index = refineQueue.firstIndex(of: meeting) {
+            refineQueue.remove(at: index)
+            refining.remove(meeting)
+            Diagnostics.log("přepis", "zpřesnění \(meeting.lastPathComponent) vynechávám: zpřesní se celé po připojení pokračování")
+        } else if refineRunning == meeting, let worker = refineWorker {
+            joining.insert(meeting)
+            worker.abortRefine = true
+            Diagnostics.log("přepis", "zpřesnění \(meeting.lastPathComponent) přerušuji: zpřesní se celé po připojení pokračování")
+        }
         Task {
             var waited = 0
             while (refining.contains(meeting) || summarizing.contains(meeting) || batchBusy.contains(meeting)) && waited < 3_600 {
@@ -2251,8 +2496,17 @@ final class AppModel: ObservableObject {
             return
         }
         isStartingMeeting = true
+        // The live transcript needs the model and the Mac: a refine pass of an earlier meeting waits for this one.
+        pauseRefineForRecording()
         Task {
-            defer { isStartingMeeting = false }
+            defer {
+                isStartingMeeting = false
+                // The start failed: the held work goes on.
+                if !isMeetingRecording {
+                    pumpRefines()
+                    runDeferredWork()
+                }
+            }
             do {
                 // Name: Teams window title first, then the calendar event running now.
                 // A start that never returns must not leave the app unable to record: after 20 s it is abandoned.
@@ -2260,8 +2514,10 @@ final class AppModel: ObservableObject {
                 // The calendar event of this moment names the meeting (its subject is the meeting's own name); the
                 // Teams window title only when no event fits (a call of its own, or no calendar connected).
                 let event = MeetingTitles.calendarEvent(forRecordingAt: Date(), teamsTitle: title, in: calendarEvents)
-                let fromCalendar = event?.title ?? (title == nil ? currentCalendarTitle() : nil)
-                let name = fromCalendar ?? title
+                // Never a free/busy status ("Tentative", "Working elsewhere" named two meetings on 2026-12-03).
+                let fromCalendar = (event?.title ?? (title == nil ? currentCalendarTitle() : nil))
+                    .flatMap { MeetingTitles.isPlaceholderTitle($0) ? nil : $0 }
+                let name = fromCalendar ?? title.flatMap { MeetingTitles.isPlaceholderTitle($0) ? nil : $0 }
                 let profile = voiceProfile
                 let outcome: String? = await Notetaker.withDeadline(20, "spuštění nahrávání") { () async -> String? in
                     do {
@@ -2297,7 +2553,14 @@ final class AppModel: ObservableObject {
                 lastCallWasTeams = lastCallWasTeamsAtCheck
                 // Only a Teams call open right now makes the recording the call's; a calendar title does not.
                 fastEligible = lastCallWasTeamsAtCheck
-                meetingStartedAt = Date()
+                let started = Date()
+                meetingStartedAt = started
+                if let resumeOf {
+                    let previous = lastRecordingClock?.url == resumeOf ? lastRecordingClock?.start : nil
+                    recordingClockStart = previous ?? Self.startDate(of: resumeOf) ?? started
+                } else {
+                    recordingClockStart = started
+                }
                 isMeetingRecording = true
                 // A "Notetaker zastaven" banner of the previous recording would hide the recording handle.
                 LauncherState.shared.hideStopped()
@@ -2372,6 +2635,8 @@ final class AppModel: ObservableObject {
             usage.addMeeting(seconds: Int(Date().timeIntervalSince(started)))
             meetingStartedAt = nil
         }
+        if let url = notetaker.currentFile, let clock = recordingClockStart { lastRecordingClock = (url, clock) }
+        recordingClockStart = nil
         isMeetingRecording = false
         isFinalizing = true
         Task {
@@ -2406,6 +2671,9 @@ final class AppModel: ObservableObject {
             } else if let url {
                 refineMeeting(at: url)
             }
+            // Work held during the recording: an interrupted refine pass first, then summaries and the like.
+            pumpRefines()
+            runDeferredWork()
             refreshMeetings()
             if let url, let match = meetings.first(where: { $0.url == url }) {
                 selected = match
@@ -2434,6 +2702,9 @@ final class AppModel: ObservableObject {
                 while isMeetingRecording || isFinalizing || !refining.isEmpty {
                     try? await Task.sleep(for: .seconds(30))
                 }
+                // Refined meanwhile (a recording recovered after a crash is queued at launch): nothing to redo.
+                guard FileManager.default.fileExists(atPath: meeting.url.path),
+                      !FileManager.default.fileExists(atPath: SpeakerSample.sidecarURL(for: meeting.url).path) else { continue }
                 Diagnostics.log("přepis", "zpřesnění nedokončené, spouštím znovu: \(meeting.url.lastPathComponent)")
                 let backup = meeting.url.appendingPathExtension("pre-refine")
                 if !FileManager.default.fileExists(atPath: backup.path) {
@@ -2457,13 +2728,59 @@ final class AppModel: ObservableObject {
     /// Meetings whose accurate second pass is running. Their files must not be edited or moved meanwhile.
     @Published private(set) var refining: Set<URL> = []
 
-    /// Runs the second pass in a separate worker, so a new meeting can start right away.
+    /// Meetings waiting for their refine pass, in order. One pass runs at a time and none while a meeting records: the
+    /// live transcript and the refine share the Whisper model, and on 2026-12-03 a refine running beside a recording
+    /// starved the live transcript (40 missed deadlines in 25 min), stalled the app and ended in a crash.
+    private var refineQueue: [URL] = []
+    /// The meeting whose refine pass runs now, and its worker (so a starting recording can interrupt it).
+    private var refineRunning: URL?
+    private var refineWorker: Notetaker?
+    /// Meetings whose running refine was stopped because a resumed part is being joined to them (`joinResumed`).
+    private var joining: Set<URL> = []
+    /// "Refine waits for the recording" is logged once per recording.
+    private var refineHoldLogged = false
+
+    /// True while a recording starts, runs or is being saved: no refine pass and no other heavy work of Dictum's own.
+    var recordingBusy: Bool { isMeetingRecording || isStartingMeeting || isFinalizing }
+
+    /// Queues the second pass of a meeting; it runs in a separate worker when nothing else refines and nothing records.
     /// Afterwards the meeting gets a name from its content.
     private func refineMeeting(at url: URL) {
         let audio = Notetaker.audioURL(for: url)
         guard !refining.contains(url), FileManager.default.fileExists(atPath: audio.path) else { return }
         refining.insert(url)
+        refineQueue.append(url)
+        pumpRefines()
+    }
+
+    /// Starts the next queued refine pass when none runs and no recording needs the Mac.
+    private func pumpRefines() {
+        guard refineRunning == nil, let next = refineQueue.first else { return }
+        if recordingBusy {
+            if !refineHoldLogged {
+                refineHoldLogged = true
+                Diagnostics.log("přepis", "zpřesnění počká na konec nahrávání: \(refineQueue.map(\.lastPathComponent).joined(separator: ", "))")
+            }
+            return
+        }
+        refineHoldLogged = false
+        refineQueue.removeFirst()
+        runRefine(next)
+    }
+
+    /// A recording starts: the running refine pass stops at its next piece and writes nothing; it runs again from the
+    /// start once the recording is saved (its worker reports `refineAborted`).
+    private func pauseRefineForRecording() {
+        guard let worker = refineWorker, let url = refineRunning, !worker.abortRefine else { return }
+        worker.abortRefine = true
+        Diagnostics.log("přepis", "zpřesnění přerušuji, začíná nahrávání: \(url.lastPathComponent)")
+    }
+
+    private func runRefine(_ url: URL) {
+        let audio = Notetaker.audioURL(for: url)
         let worker = Notetaker(transcriber: transcriber)
+        refineRunning = url
+        refineWorker = worker
         let title = Self.headingTitle(of: url)
         let startedAt = Self.startDate(of: url) ?? Date()
         Task {
@@ -2471,6 +2788,23 @@ final class AppModel: ObservableObject {
             while batchBusy.contains(url) { try? await Task.sleep(nanoseconds: 500_000_000) }
             let refined = await worker.refine(audio: audio, transcript: url, title: title, startedAt: startedAt, profile: VoiceProfile.load(),
                                               participants: TeamsParticipants.load(for: url))
+            if worker.refineAborted, joining.remove(url) != nil {
+                // Stopped because "Pokračovat" joins a new part to it: the joined meeting is refined instead.
+                refining.remove(url)
+                refineRunning = nil
+                refineWorker = nil
+                pumpRefines()
+                return
+            }
+            if worker.refineAborted {
+                // Stopped for a recording before anything was written: first in line once the recording is saved.
+                refineRunning = nil
+                refineWorker = nil
+                refineQueue.insert(url, at: 0)
+                Diagnostics.log("přepis", "zpřesnění přerušeno kvůli nahrávání, spustí se znovu po něm: \(url.lastPathComponent)")
+                pumpRefines()
+                return
+            }
             // Remote lines get the name of the person who was speaking in the Teams call at that moment.
             let named = SpeakerAttribution.apply(transcript: url, owner: NSFullUserName())
             if named > 0 { Diagnostics.log("mluvčí", "podle Teams pojmenováno řádků: \(named)") }
@@ -2483,6 +2817,9 @@ final class AppModel: ObservableObject {
             // Named people heard clearly in this meeting refine their saved voices (gated, see SpeakerLearning).
             if let learned = SpeakerLearning.learn(fromTranscript: url) { speakerProfiles = learned }
             refining.remove(url)
+            refineRunning = nil
+            refineWorker = nil
+            pumpRefines()
             voiceProfile = VoiceProfile.load()
             refreshMeetings()
             if selected?.url == url { loadSelected() }
@@ -2492,11 +2829,16 @@ final class AppModel: ObservableObject {
                 Diagnostics.log("přepis", "bez řeči: \(url.lastPathComponent)")
                 return
             }
-            await nameMeeting(at: url)
-            // The summary is made on its own after the meeting, like the transcript.
-            autoSummarizeIfNeeded(url)
             Notifier.post(title: L10n.t("Přepis schůzky je hotový"),
                           body: Self.headingTitle(of: url) ?? url.deletingPathExtension().lastPathComponent)
+            // Naming asks the language model, and the summary is made on its own after the meeting, like the transcript:
+            // neither runs beside a recording that started meanwhile.
+            whenNotRecording("název a souhrn \(url.lastPathComponent)") { [weak self] in
+                Task { @MainActor in
+                    await self?.nameMeeting(at: url)
+                    self?.autoSummarizeIfNeeded(url)
+                }
+            }
         }
     }
 
@@ -2516,6 +2858,21 @@ final class AppModel: ObservableObject {
     /// No side effects, so views can use it to disable actions.
     func isRecordingFile(_ url: URL) -> Bool {
         (isMeetingRecording || isFinalizing) && url == notetaker.currentFile
+    }
+
+    /// Transcript of the meeting being recorded now, nil when none records.
+    var recordingFile: URL? {
+        if let previewRecordingFile { return previewRecordingFile }
+        return isMeetingRecording ? notetaker.currentFile : nil
+    }
+
+    /// Render harness only: draws views as they look during a recording that started at `startedAt`.
+    private var previewRecordingFile: URL?
+    func previewRecording(startedAt: Date, file: URL?) {
+        isMeetingRecording = true
+        meetingStartedAt = startedAt
+        recordingClockStart = startedAt
+        previewRecordingFile = file
     }
 
     /// True when the file of this meeting is busy: being recorded or refined.
@@ -2550,7 +2907,15 @@ final class AppModel: ObservableObject {
         guard let url = notetaker.currentFile,
               let match = meetings.first(where: { $0.url == url }) else { return }
         if selected?.url == url {
-            if liveTicks % 2 == 0 { loadSelected() }
+            // Only when the file changed (a chunk lands every 6 s or later): re-parsing and redrawing every bubble of a long
+            // transcript every 2 s cost main-thread time for nothing.
+            if liveTicks % 2 == 0 {
+                let stamp = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if stamp != liveLoadedStamp {
+                    liveLoadedStamp = stamp
+                    loadSelected()
+                }
+            }
         } else if !liveShown {
             liveShown = true
             selected = match
@@ -2559,6 +2924,8 @@ final class AppModel: ObservableObject {
 
     /// The recording meeting has been selected for the current recording.
     private var liveShown = false
+    /// Modification date of the recording's transcript when it was last loaded.
+    private var liveLoadedStamp: Date?
     private var liveTicks = 0
     /// Speaker timeline of the Teams call for the current recording.
     private let speakingWatch = SpeakingWatch()
@@ -2603,30 +2970,27 @@ final class AppModel: ObservableObject {
         } else if quitSince == nil {
             quitSince = now
         }
+        // One CoreAudio question per check, for the call window and for its absence alike.
+        let mic = teams == nil ? nil : TeamsAudio.isUsingMicrophone()
+        let launched = teams?.launchDate ?? teamsFirstSeen
+        // A just (re)started Teams is rejoining, not ending. launchDate can be nil: then the first sight of the pid.
+        let fresh = teams != nil && launched.map { now.timeIntervalSince($0) < Self.relaunchGrace } ?? false
+        let signal: EndSignal
         if let call {
             autoStarted = true
             callGoneSince = nil
-            if endSince != nil {
-                Diagnostics.log("hovor", "konec zrušen po \(Int(now.timeIntervalSince(endSince ?? now))) s: okno hovoru je zpět")
-            }
-            endSince = nil
-            endCount = 0
             lastCallWasTeams = call.confirmed && teams != nil
             if lastCallWasTeams {
                 if !fastEligible, let started = meetingStartedAt, now.timeIntervalSince(started) <= Self.callJoinWindow {
                     fastEligible = true
                 }
-                if TeamsAudio.isUsingMicrophone() == true {
+                if mic == true {
                     lastMicOnAt = now
                 }
                 callSeenFor += min(10, now.timeIntervalSince(lastTeamsTick ?? now))
                 lastTeamsTick = now
             } else {
                 lastTeamsTick = nil
-            }
-            if endToastShown {
-                endToastShown = false
-                panels.hideToast()
             }
             // Who is in the call can change during the meeting: keep the list growing while the call lasts.
             if now.timeIntervalSince(lastParticipantScan) >= 30, let url = notetaker.currentFile {
@@ -2638,41 +3002,42 @@ final class AppModel: ObservableObject {
                     notetaker.participants = merged
                 }
             }
-            return
-        }
-        lastTeamsTick = nil
-        guard autoStarted else { return }
-        if callGoneSince == nil {
-            callGoneSince = now
-            if lastCallWasTeams {
-                // Data for tuning: was Teams on the microphone just before the window went?
-                let micAgo = lastMicOnAt.map { "\(Int(now.timeIntervalSince($0))) s" } ?? "nikdy"
-                Diagnostics.log("hovor", "okno pryč: mikrofon naposledy před \(micAgo), náležitá=\(fastEligible)")
+            signal = Self.endSignal(window: true, teamsCall: lastCallWasTeams, teamsRunning: teams != nil, fresh: fresh, mic: mic,
+                                    eligible: fastEligible, micSeen: lastMicOnAt != nil, micBeforeGone: true, endCount: endCount)
+            if signal == .present {
+                if endSince != nil {
+                    Diagnostics.log("hovor", "konec zrušen po \(Int(now.timeIntervalSince(endSince ?? now))) s: hovor pokračuje (okno je tu, mikrofon=\(mic.map { $0 ? "ano" : "ne" } ?? "?"))")
+                }
+                endSince = nil
+                endCount = 0
+                if endToastShown {
+                    endToastShown = false
+                    panels.hideToast()
+                }
+                return
             }
-        }
-        let absent = now.timeIntervalSince(callGoneSince ?? now)
-
-        // A just (re)started Teams is rejoining, not ending. launchDate can be nil: then the first sight of the pid.
-        let started = teams?.launchDate ?? teamsFirstSeen
-        let fresh = teams != nil && started.map { now.timeIntervalSince($0) < Self.relaunchGrace } ?? false
-        let mic = teams == nil ? nil : TeamsAudio.isUsingMicrophone()
-        let signal: EndSignal
-        let micBeforeGone = lastMicOnAt.map { (callGoneSince ?? now).timeIntervalSince($0) <= Self.micRecent } ?? false
-        if !lastCallWasTeams || !fastEligible || !micBeforeGone {
-            signal = .unknown
-        } else if teams == nil {
-            // Quitting Teams once the end was seen over a few checks continues the countdown. Teams gone
-            // without that (a crash or restart in the call looks the same as leave + quit) waits longer.
-            signal = endCount >= 2 ? .teamsEnded : .teamsQuit
-        } else if !fresh && mic == false {
-            signal = .teamsEnded
         } else {
-            signal = .unknown
+            lastTeamsTick = nil
+            guard autoStarted else { return }
+            if callGoneSince == nil {
+                callGoneSince = now
+                if lastCallWasTeams {
+                    // Data for tuning: was Teams on the microphone just before the window went?
+                    let micAgo = lastMicOnAt.map { "\(Int(now.timeIntervalSince($0))) s" } ?? "nikdy"
+                    Diagnostics.log("hovor", "okno pryč: mikrofon naposledy před \(micAgo), náležitá=\(fastEligible)")
+                }
+            }
+            let micBeforeGone = lastMicOnAt.map { (callGoneSince ?? now).timeIntervalSince($0) <= Self.micRecent } ?? false
+            signal = Self.endSignal(window: false, teamsCall: lastCallWasTeams, teamsRunning: teams != nil, fresh: fresh, mic: mic,
+                                    eligible: fastEligible, micSeen: lastMicOnAt != nil, micBeforeGone: micBeforeGone, endCount: endCount)
         }
+        let absent = call == nil ? now.timeIntervalSince(callGoneSince ?? now) : 0
         if signal == .teamsEnded {
             if endSince == nil {
                 endSince = now
-                Diagnostics.log("hovor", "konec hovoru: okno pryč, Teams nepoužívá mikrofon, čekám \(Int(Self.endConfirm)) s")
+                Diagnostics.log("hovor", call == nil
+                    ? "konec hovoru: okno pryč, Teams nepoužívá mikrofon, čekám \(Int(Self.endConfirm)) s"
+                    : "konec hovoru: Teams nepoužívá mikrofon, okno po hovoru zůstalo, čekám \(Int(Self.endConfirmWithWindow)) s")
             }
             endCount += 1
         } else if let since = endSince {
@@ -2694,7 +3059,8 @@ final class AppModel: ObservableObject {
             keepAfterCall: keepAfterCall,
             absent: absent,
             quiet: quiet,
-            quitFor: quitSince.map { now.timeIntervalSince($0) } ?? 0
+            quitFor: quitSince.map { now.timeIntervalSince($0) } ?? 0,
+            windowStays: call != nil
         )
         switch verdict {
         case .keep:
@@ -2725,7 +3091,7 @@ final class AppModel: ObservableObject {
             let message: String
             switch kind {
             case .teamsEnded:
-                reason = "hovor Teams skončil (\(Int(endSince.map { now.timeIntervalSince($0) } ?? 0)) s bez okna i mikrofonu)"
+                reason = "hovor Teams skončil (\(Int(endSince.map { now.timeIntervalSince($0) } ?? 0)) s bez mikrofonu, okno \(call == nil ? "pryč" : "zůstalo"))"
                 message = L10n.t("Hovor skončil.")
             case .teamsQuit:
                 reason = "Teams ukončeny \(Int((quitSince.map { now.timeIntervalSince($0) } ?? 0) / 60)) min po hovoru"
@@ -2735,8 +3101,11 @@ final class AppModel: ObservableObject {
                 message = L10n.t("Okno hovoru zmizelo na dlouho a nikdo nemluvil.")
             }
             autoStarted = false
-            // Rejoining the same call later is offered (or recorded) again.
-            dismissedTitle = nil
+            // The window after the call can still be open, and the detector reports it as a call: without this the
+            // next check started a new, empty recording of it (with auto-recording) or offered one again. Once no
+            // call window is left, checkTeams clears it, so rejoining the same call later is recorded again.
+            dismissedTitle = call?.title
+            promptedTitle = call?.title
             stopMeeting(reason: reason, detail: message, resumable: true)
         }
     }
@@ -2748,7 +3117,9 @@ final class AppModel: ObservableObject {
         guard isMeetingRecording, endToastShown, endSince != nil, !keepAfterCall, !isDictating,
               !DictationKeyRecorder.shared.isRecording else { return false }
         autoStarted = false
-        dismissedTitle = nil
+        // As after an automatic stop: a call window still open is not recorded again.
+        dismissedTitle = lastCallTitle
+        promptedTitle = lastCallTitle
         stopMeeting(reason: "hovor skončil, uživatel diktuje", detail: L10n.t("Hovor skončil. Diktuj znovu, až se schůzka uloží."), resumable: true)
         return true
     }
@@ -2771,18 +3142,20 @@ final class AppModel: ObservableObject {
         // Teams confirms a call itself (Leave button or compact call window at once, the meeting window with
         // the microphone over two checks). Zoom, Webex and Meet titles must show up in two checks in a row (5 s apart).
         callHits = call == nil ? 0 : callHits + 1
-        if let call, !call.confirmed, callHits < 2 { return }
         if let call {
-            guard call.title != dismissedTitle else { return }
-            if autoRecordTeams {
+            switch Self.callReaction(title: call.title, confirmed: call.confirmed, hits: callHits, dismissed: dismissedTitle,
+                                     prompted: promptedTitle, autoRecord: autoRecordTeams) {
+            case .wait, .ignore:
+                break
+            case .start:
                 dismissedTitle = call.title
                 startMeeting(title: call.title)
-                return
-            }
-            detectedMeeting = call.title
-            if promptedTitle != call.title {
+            case .offer:
+                detectedMeeting = call.title
                 promptedTitle = call.title
                 offerRecording(call.title)
+            case .show:
+                detectedMeeting = call.title
             }
             return
         }
@@ -2792,6 +3165,28 @@ final class AppModel: ObservableObject {
         let calendarTitle = activeCalendarTeamsTitle()
         if calendarTitle != dismissedTitle { detectedMeeting = calendarTitle }
         if calendarTitle == nil { dismissedTitle = nil }
+    }
+
+    enum CallReaction: Equatable {
+        /// Not confirmed yet (another app's title must show in two checks in a row).
+        case wait
+        /// Dismissed, recorded already, or the window left after a recording stopped by itself.
+        case ignore
+        /// Auto-recording: start.
+        case start
+        /// Show the "Record?" card (once per call).
+        case offer
+        /// The card was shown already: only keep the call as the detected meeting.
+        case show
+    }
+
+    /// What a check does with an open call window when nothing records. Pure, so the self-test can run it.
+    nonisolated static func callReaction(title: String, confirmed: Bool, hits: Int, dismissed: String?, prompted: String?,
+                                         autoRecord: Bool) -> CallReaction {
+        if !confirmed && hits < 2 { return .wait }
+        if title == dismissed { return .ignore }
+        if autoRecord { return .start }
+        return prompted == title ? .show : .offer
     }
 
     /// Pop-up with "Nahrávat" / "Ne". Shown once per call.
@@ -2813,7 +3208,7 @@ final class AppModel: ObservableObject {
     /// Title of an online (Teams) calendar meeting that is running now.
     func activeCalendarTeamsTitle() -> String? {
         let now = Date()
-        return calendarEvents.first { $0.isOnline && $0.start <= now && now <= $0.end }?.title
+        return calendarEvents.first { $0.isOnline && $0.start <= now && now <= $0.end && !MeetingTitles.isPlaceholderTitle($0.title) }?.title
     }
 
     /// Starts the notetaker for the detected Teams meeting, using its name.

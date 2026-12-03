@@ -28,6 +28,8 @@ enum Theme {
     }
 
     static let red = Color(red: 1.0, green: 0.33, blue: 0.40)
+    /// A recording in progress: its counter and level bars. Readable green on light, Electric Green on dark.
+    static let live = dynamic(light: (0.086, 0.560, 0.318), dark: (0.471, 0.980, 0.682))
 
     // Old names kept as aliases so every view picks up the new palette.
     static let cyan = accent
@@ -613,10 +615,12 @@ struct Waveform: View {
     var color: Color = Theme.accent
     /// Space between bars. nil = default for the bar count.
     var spacing: CGFloat? = nil
+    /// Redraws per second while active. Views shown for a whole recording use fewer: every frame costs main-thread time.
+    var fps: Double = 30
 
     var body: some View {
         // Paused while idle: a 30 fps timeline that redraws a static bar row wastes energy.
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / fps, paused: !active)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             Canvas { ctx, size in
                 let gap: CGFloat = spacing ?? (bars > 20 ? 4 : 3)

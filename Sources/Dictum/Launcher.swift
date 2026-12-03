@@ -265,7 +265,29 @@ struct LauncherView: View {
         // Opening is driven by the pointer position near the handle (LauncherState.checkPointer).
     }
 
+    /// The recording handle with the counter beside it, so how long the recording runs is visible without opening anything.
     private var recordingHandle: some View {
+        HStack(spacing: 6) {
+            if let start = model.recordingClockStart {
+                recordingCounter(start)
+            }
+            recordingCapsule
+        }
+    }
+
+    /// "12:34" in green on the dark recording colour, next to the handle. Clicks pass to the handle's own area only.
+    private func recordingCounter(_ start: Date) -> some View {
+        RecordingClock(start: start, size: 12 * handleScale, color: Theme.accent)
+            .padding(.horizontal, 8 * handleScale)
+            .padding(.vertical, 4 * handleScale)
+            .background(Capsule().fill(Color.black.opacity(0.92)))
+            .overlay(Capsule().stroke(Theme.accent.opacity(0.35), lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 4, x: -1, y: 1)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+
+    private var recordingCapsule: some View {
         // Green ring = recording. Animated waveform on top, stop square below (click the handle to stop).
         Capsule()
             .fill(Color.black.opacity(0.92))
@@ -364,8 +386,8 @@ struct LauncherView: View {
                 id: "dictate",
                 symbol: "mic.fill",
                 active: model.isDictating,
-                label: L10n.t("Diktovat fn"),
-                help: L10n.t("Diktovat (klávesa fn / Shift)")
+                label: Self.dictateLabel(),
+                help: Self.dictateHelp()
             ) { model.toggleDictationTap() }
 
             launcherButton(
@@ -374,7 +396,8 @@ struct LauncherView: View {
                 active: model.isMeetingRecording,
                 label: model.isMeetingRecording ? L10n.t("Ukončit Notetaker") : L10n.t("Spustit Notetaker"),
                 help: L10n.t("Schůzka"),
-                live: model.isMeetingRecording
+                live: model.isMeetingRecording,
+                since: model.isMeetingRecording ? model.recordingClockStart : nil
             ) { model.toggleMeeting() }
 
             launcherButton(
@@ -399,7 +422,20 @@ struct LauncherView: View {
         // Closing is driven by the pointer position (LauncherState.checkPointer), not by hover exit events.
     }
 
-    private func launcherButton(id: String, symbol: String, active: Bool, label: String, help: String, live: Bool = false, action: @escaping () -> Void) -> some View {
+    /// "Diktovat Pravý ⌥": the dictation key set in Settings (the same one the dictation page shows), read each time the
+    /// pill is drawn, so a changed key shows at once. Was "Diktovat fn" whatever the key.
+    static func dictateLabel(_ bindings: [ShortcutBinding] = ShortcutStore.load()) -> String {
+        let keys = DictationView.dictationShortcut(bindings).caps.joined(separator: " ")
+        return keys.isEmpty ? L10n.t("Diktovat") : L10n.f("Diktovat %@", keys)
+    }
+
+    static func dictateHelp(_ bindings: [ShortcutBinding] = ShortcutStore.load()) -> String {
+        let keys = DictationView.dictationShortcut(bindings).caps.joined(separator: " ")
+        return keys.isEmpty ? L10n.t("Diktovat") : L10n.f("Diktovat (klávesa %@)", keys)
+    }
+
+    private func launcherButton(id: String, symbol: String, active: Bool, label: String, help: String, live: Bool = false,
+                                since: Date? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Group {
                 if live {
@@ -432,9 +468,15 @@ struct LauncherView: View {
         // Label bubble to the left of the button, like the Flow launcher.
         .overlay(alignment: .leading) {
             if state.hovered == id {
-                Text(label)
-                    .font(.fig(15, .semibold))
-                    .foregroundStyle(.white)
+                HStack(spacing: 8) {
+                    Text(label)
+                        .font(.fig(15, .semibold))
+                        .foregroundStyle(.white)
+                    // The recording's counter beside "Ukončit Notetaker".
+                    if let since {
+                        RecordingClock(start: since, size: 13, color: Theme.accent)
+                    }
+                }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(Capsule().fill(Color.black))

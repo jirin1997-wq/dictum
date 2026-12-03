@@ -148,6 +148,8 @@ enum Diagnostics {
     private static func heartbeat() {
         writeMarker()
         log("tep", "paměť=\(residentMegabytes()) MB \(status())")
+        // How heavy the app was over the last minute ("[výkon]", docs/VYKON.md).
+        Perf.tick()
     }
 
     private static func checkStall() {
