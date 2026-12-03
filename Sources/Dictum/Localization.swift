@@ -5,10 +5,18 @@ import Foundation
 enum L10n {
     /// Setting "appLanguage": "auto" (follow system), "cs" or "en".
     static var language: String {
+        if let renderLanguage { return renderLanguage }
         let stored = UserDefaults.standard.string(forKey: "appLanguage") ?? "auto"
         if stored != "auto" { return stored }
         return Locale.preferredLanguages.first?.hasPrefix("cs") == true ? "cs" : "en"
     }
+
+    /// Render harness only: DICTUM_RENDER_LANG=cs or en draws in that language without touching the user's setting.
+    private static let renderLanguage: String? = {
+        let env = ProcessInfo.processInfo.environment
+        guard env["DICTUM_RENDER_UI"] != nil, let language = env["DICTUM_RENDER_LANG"], ["cs", "en"].contains(language) else { return nil }
+        return language
+    }()
 
     static func t(_ key: String) -> String {
         guard language == "en" else { return key }
@@ -92,6 +100,42 @@ enum L10n {
         ("Model se stáhne jednou (asi 3,3 GB) a pak běží jen na tomto Macu.", "The model downloads once (about 3.3 GB) and then runs only on this Mac."),
         ("Stažení selhalo: %@", "Download failed: %@"),
         ("stažení se nespustilo", "the download did not start"),
+        // Automatic Ollama install and model download (OllamaInstaller)
+        ("Automaticky nainstalovat Ollamu a stáhnout model", "Install Ollama and download the model automatically"),
+        ("Dictum Ollamu nainstaluje samo pár minut po spuštění, mimo schůzky a ne přes mobilní data.",
+         "Dictum installs Ollama by itself a few minutes after launch, outside meetings and not over mobile data."),
+        ("Model se stáhne sám jednou (asi 3,3 GB) a pak běží jen na tomto Macu.",
+         "The model downloads by itself once (about 3.3 GB) and then runs only on this Mac."),
+        ("Dictum samo nainstaluje Ollamu a stáhne model (asi 3,3 GB). Nebo zapni Claude.",
+         "Dictum installs Ollama and downloads the model (about 3.3 GB) by itself. Or switch on Claude."),
+        ("Stahuji Ollamu: %d %%", "Downloading Ollama: %d %%"),
+        ("Ověřuji podpis Ollamy…", "Checking Ollama's signature…"),
+        ("Instaluji Ollamu…", "Installing Ollama…"),
+        ("Spouštím Ollamu…", "Starting Ollama…"),
+        ("Instalace Ollamy selhala: %@", "Installing Ollama failed: %@"),
+        ("server vrátil HTTP %d", "the server returned HTTP %d"),
+        ("stahování vedlo na nepovolený server %@", "the download led to an untrusted server %@"),
+        ("archiv je větší než 2 GB", "the archive is larger than 2 GB"),
+        ("archiv nejde rozbalit: %@", "the archive cannot be unpacked: %@"),
+        ("v archivu chybí Ollama.app", "the archive has no Ollama.app"),
+        ("archiv obsahuje něco jiného než Ollama.app", "the archive holds something other than Ollama.app"),
+        ("stažená aplikace nemá podpis vývojáře Ollama (%d)", "the download is not signed by Ollama's developer (%d)"),
+        ("Ollama.app už existuje, nepřepisuji ji", "Ollama.app already exists, not overwriting it"),
+        ("Čeká na připojení k internetu.", "Waiting for an internet connection."),
+        ("Čeká na jinou síť než mobilní data.", "Waiting for a network other than mobile data."),
+        ("Na disku je málo místa, model potřebuje asi 8 GB.", "Not enough disk space, the model needs about 8 GB."),
+        ("Zkusí to znovu za pár hodin nebo po dalším spuštění.", "It tries again in a few hours or at the next launch."),
+        ("Ollama tu běží bez aplikace (třeba z Homebrew). Dictum druhou kopii neinstaluje; pro souhrny nainstaluj aplikaci Ollama.",
+         "Ollama runs here without its app (e.g. from Homebrew). Dictum does not install a second copy; for summaries, install the Ollama app."),
+        ("Stahuje se…", "Downloading…"),
+        ("Model %@ se ještě stahuje (Nastavení → Propojení).", "Model %@ is still downloading (Settings → Connections)."),
+        ("Lokální model se nespustil. Dictum to zkusí znovu při dalším souhrnu.", "The local model did not start. Dictum tries again with the next summary."),
+        ("Stahuji model pro souhrny (3,3 GB)", "Downloading the summary model (3.3 GB)"),
+        ("Souhrny a názvy schůzek pak píše model přímo na tomto Macu. Stahuje se jednou, na pozadí.",
+         "Meeting summaries and names are then written by a model on this Mac. It downloads once, in the background."),
+        ("Stahuji model pro souhrny: %d %%", "Downloading the summary model: %d %%"),
+        ("Model pro souhrny je připravený", "The summary model is ready"),
+        ("Souhrny schůzek teď vznikají přímo na tomto Macu.", "Meeting summaries are now written on this Mac."),
         ("Ollama vrátila chybu %d: %@", "Ollama returned error %d: %@"),
         ("Ollama vrátila neznámou odpověď.", "Ollama returned an unknown response."),
         ("Lokální model (Ollama)", "Local model (Ollama)"),

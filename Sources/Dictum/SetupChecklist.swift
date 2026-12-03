@@ -10,6 +10,9 @@ struct SetupChecklistCard: View {
     /// Sidebar version: short titles only (details as tooltips), hidden once every step is done,
     /// and the model download shown while it runs.
     var compact = false
+    /// The automatic Ollama install and model download, shown on the summaries step while they run.
+    @ObservedObject var ollama = OllamaState.shared
+    @ObservedObject var installer = OllamaInstaller.shared
 
     private struct Step: Identifiable {
         let id: String
@@ -52,12 +55,38 @@ struct SetupChecklistCard: View {
             Step(
                 id: "summaries",
                 title: L10n.t("Názvy a souhrny"),
-                detail: L10n.t("Stáhni Ollamu z ollama.com, model pak stáhneš v Nastavení → Propojení jedním tlačítkem. Nebo zapni Claude."),
-                // Either language model writes the titles and summaries; without one the rules do.
-                done: LanguageModel.isAvailable || MeetingSummarizer.unavailableReason() == nil,
+                detail: summariesDetail,
+                // Either language model writes the titles and summaries; without one the rules do. The local model
+                // counts only once downloaded (LanguageModel needs it), and the step stays open while the automatic
+                // setup still works on it, so it never reads "done" next to "downloading 63 %".
+                done: (LanguageModel.isAvailable || MeetingSummarizer.unavailableReason() == nil) && ollamaProgress == nil,
                 action: { Self.openConnections(model) }
             )
         ]
+    }
+
+    /// Installing / downloading NN % while the automatic setup runs; otherwise what the user can do.
+    private var summariesDetail: String {
+        if let progress = ollamaProgress { return progress.text }
+        if OllamaInstaller.autoOn && OllamaConnector.isSwitchedOn, let notice = installer.notice {
+            return notice.label
+        }
+        if OllamaInstaller.autoOn && OllamaConnector.isSwitchedOn {
+            return L10n.t("Dictum samo nainstaluje Ollamu a stáhne model (asi 3,3 GB). Nebo zapni Claude.")
+        }
+        return L10n.t("Stáhni Ollamu z ollama.com, model pak stáhneš v Nastavení → Propojení jedním tlačítkem. Nebo zapni Claude.")
+    }
+
+    /// The running Ollama step: its text and fraction (nil: no bar, a spinner). Nil when nothing runs.
+    private var ollamaProgress: (text: String, fraction: Double?)? {
+        if installer.phase.isActive, let label = installer.phase.label {
+            if case .downloading(let fraction) = installer.phase { return (label, fraction) }
+            return (label, nil)
+        }
+        if ollama.pulling {
+            return (L10n.f("Stahuji model pro souhrny: %d %%", Int(ollama.pullFraction * 100)), ollama.pullFraction)
+        }
+        return nil
     }
 
     var body: some View {
@@ -72,7 +101,7 @@ struct SetupChecklistCard: View {
     private var compactBody: some View {
         let all = steps
         let finished = all.filter(\.done).count
-        if finished < all.count || !model.modelReady {
+        if finished < all.count || !model.modelReady || ollamaProgress != nil {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(L10n.t("Nastavení Notetakeru"))
@@ -103,6 +132,20 @@ struct SetupChecklistCard: View {
                              : L10n.t("Načítám model…"))
                             .font(.fig(12))
                             .foregroundStyle(.secondary)
+                    }
+                }
+                // The summary model downloads in the background: a quiet line, nothing to click.
+                if let progress = ollamaProgress {
+                    HStack(spacing: 8) {
+                        if let fraction = progress.fraction {
+                            ProgressView(value: fraction).frame(width: 40)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(progress.text)
+                            .font(.fig(12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
                 }
                 // Only what is still to do, at most three steps, so the sidebar keeps room for the pages.

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import SwiftUI
 
 /// Summaries, meeting names, questions and transforms with a local language model through Ollama
@@ -29,8 +30,17 @@ enum OllamaConnector {
 
         var errorDescription: String? {
             switch self {
-            case .notRunning: L10n.t("Ollama neběží. Spusť aplikaci Ollama.")
-            case .noModel(let name): L10n.f("Model %@ v Ollama chybí. Stáhni ho v Nastavení → Propojení.", name)
+            // Dictum's own copy runs headless: opening the app would bring its onboarding window and a second server.
+            case .notRunning:
+                if let app = OllamaConnector.appURL, OllamaServerProcess.isDictumsCopy(app) {
+                    L10n.t("Lokální model se nespustil. Dictum to zkusí znovu při dalším souhrnu.")
+                } else {
+                    L10n.t("Ollama neběží. Spusť aplikaci Ollama.")
+                }
+            case .noModel(let name):
+                OllamaInstaller.autoOn
+                    ? L10n.f("Model %@ se ještě stahuje (Nastavení → Propojení).", name)
+                    : L10n.f("Model %@ v Ollama chybí. Stáhni ho v Nastavení → Propojení.", name)
             case .http(let status, let message): L10n.f("Ollama vrátila chybu %d: %@", status, message)
             case .badResponse: L10n.t("Ollama vrátila neznámou odpověď.")
             }
@@ -43,18 +53,46 @@ enum OllamaConnector {
         return stored.isEmpty ? defaultModel : stored
     }
 
-    /// The Ollama app, in /Applications or ~/Applications. Nil when it is not installed.
+    /// The Ollama app, in /Applications or ~/Applications (where OllamaInstaller puts it). Nil when it is not installed.
     static var appURL: URL? {
-        let candidates = [URL(fileURLWithPath: "/Applications/Ollama.app"),
-                          FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Ollama.app")]
+        let candidates = [URL(fileURLWithPath: "/Applications/Ollama.app"), OllamaInstaller.userAppURL]
         return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     static var isInstalled: Bool { appURL != nil }
 
-    /// Ollama is installed and the user did not switch it off (on by default).
+    /// The user did not switch the local model off (on by default), installed or not.
+    static var isSwitchedOn: Bool {
+        UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? true
+    }
+
+    /// Ollama is installed and the user did not switch it off (on by default). Not enough to use it: see `isEnabled`.
+    static var isInstalledAndOn: Bool {
+        isSwitchedOn && isInstalled
+    }
+
+    /// Models the server listed when Settings last asked; covers a models folder Dictum cannot see (OLLAMA_MODELS
+    /// set only for the Ollama app).
+    private static let listedModels = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+    static func rememberListedModels(_ models: [String]) {
+        listedModels.withLock { $0 = models }
+    }
+
+    /// The chosen model is downloaded: its manifest is on disk, or the server listed it.
+    static var hasModel: Bool {
+        if let manifest = OllamaInstaller.manifestURL(for: model, modelsFolder: OllamaInstaller.modelsFolder),
+           FileManager.default.fileExists(atPath: manifest.path) {
+            return true
+        }
+        return OllamaInstaller.hasModel(listedModels.withLock { $0 }, model)
+    }
+
+    /// Dictum uses the local model: installed, switched on and the model downloaded. While the automatic setup has
+    /// installed Ollama but the model is still downloading (or paused for a meeting), summaries keep coming from
+    /// Claude, Apple's model or the rules instead of failing with "model missing".
     static var isEnabled: Bool {
-        (UserDefaults.standard.object(forKey: enabledDefaultsKey) as? Bool ?? true) && isInstalled
+        isInstalledAndOn && hasModel
     }
 
     /// True when the server answers within `timeout` seconds.
@@ -65,18 +103,31 @@ enum OllamaConnector {
         return (response as? HTTPURLResponse)?.statusCode == 200
     }
 
-    /// Starts the Ollama app in the background when the server does not answer, then waits up to 30 s for it.
+    /// Starts Ollama in the background when the server does not answer, then waits up to 30 s for it.
+    /// A copy Dictum installed itself runs as `ollama serve` (no window, no onboarding); any other copy opens hidden.
     static func ensureRunning() async throws {
+        // A cancelled task (a paused automatic download) must not start Ollama: its requests fail at once and
+        // would read as "not running".
+        try Task.checkCancellation()
         if await isRunning() { return }
+        try Task.checkCancellation()
         guard let appURL else { throw Failure.notRunning }
-        Diagnostics.log("ollama", "server neodpovídá, spouštím aplikaci")
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.hides = true
-        _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+        if OllamaServerProcess.isDictumsCopy(appURL), await OllamaServerProcess.shared.start(app: appURL) {
+            // Started headless.
+        } else {
+            Diagnostics.log("ollama", "server neodpovídá, spouštím aplikaci")
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            configuration.hides = true
+            _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
+        }
         for _ in 0..<30 {
-            try? await Task.sleep(for: .seconds(1))
+            try await Task.sleep(for: .seconds(1))
             if await isRunning() { return }
+        }
+        // The headless server writes to its own log; its last lines say why it did not come up.
+        if OllamaServerProcess.isDictumsCopy(appURL) {
+            for line in OllamaServerProcess.logTail() { Diagnostics.log("ollama", "server: \(line)") }
         }
         throw Failure.notRunning
     }
@@ -220,11 +271,13 @@ final class OllamaState: ObservableObject {
     @MainActor
     func refresh() async {
         running = await OllamaConnector.isRunning()
-        if !running, OllamaConnector.isEnabled {
+        // Not `isEnabled`: that needs the model, and this is how the row finds out whether the model is there.
+        if !running, OllamaConnector.isInstalledAndOn {
             try? await OllamaConnector.ensureRunning()
             running = await OllamaConnector.isRunning()
         }
         models = running ? await OllamaConnector.installedModels() : []
+        if running { OllamaConnector.rememberListedModels(models) }
         checked = true
     }
 
@@ -242,39 +295,115 @@ final class OllamaState: ObservableObject {
                 self?.pullStatus = progress.status
             }
         } catch {
-            pullError = error.localizedDescription
+            // A pause of the automatic download (a meeting started) is not a failure; Ollama keeps the downloaded
+            // part and the next pull continues from it.
+            let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            if !cancelled { pullError = error.localizedDescription }
         }
         pulling = false
-        await refresh()
+        // Refreshing from a cancelled task would read "not running" and start Ollama again.
+        if !Task.isCancelled { await refresh() }
     }
 
     /// The chosen model is downloaded. A name without a tag matches its ":latest" download.
     var hasModel: Bool {
-        let name = OllamaConnector.model
-        return models.contains(name) || models.contains(name + ":latest")
+        OllamaInstaller.hasModel(models, OllamaConnector.model)
+    }
+
+    /// Render harness only: shows the row in a given state without asking Ollama.
+    @MainActor
+    func preview(running: Bool, models: [String], pulling: Bool, fraction: Double) {
+        self.running = running
+        self.models = models
+        self.pulling = pulling
+        pullFraction = fraction
+        checked = true
     }
 }
 
 struct OllamaRow: View {
     @ObservedObject private var state = OllamaState.shared
+    @ObservedObject private var installer = OllamaInstaller.shared
     @AppStorage(OllamaConnector.enabledDefaultsKey) private var enabled: Bool = true
     @AppStorage(OllamaConnector.modelDefaultsKey) private var model: String = OllamaConnector.defaultModel
+    @AppStorage(OllamaInstaller.autoDefaultsKey) private var autoSetup: Bool = true
+    /// False in the render harness: the row shows a prepared state and never asks or starts Ollama.
+    var refreshes = true
+
+    init(refreshes: Bool = true) {
+        self.refreshes = refreshes
+    }
 
     var body: some View {
-        Group { content }.task { await state.refresh() }
+        Group { content }
+            .task { if refreshes { await state.refresh() } }
+            // Switching off stops a running automatic download now, not at the next minute's check.
+            .onChange(of: autoSetup) { _, _ in if refreshes { installer.settingsChanged() } }
+            .onChange(of: enabled) { _, _ in if refreshes { installer.settingsChanged() } }
+    }
+
+    /// Why the automatic setup is waiting, when it is on; nil otherwise.
+    private var notice: String? {
+        guard autoSetup && enabled else { return nil }
+        return installer.notice?.label
     }
 
     @ViewBuilder
     private var content: some View {
-        if !OllamaConnector.isInstalled {
-            LabeledContent(L10n.t("Ollama")) {
-                Button(L10n.t("Stáhnout z ollama.com")) {
-                    NSWorkspace.shared.open(URL(string: "https://ollama.com/download")!)
+        if installer.phase.isActive || !OllamaConnector.isInstalled {
+            // While Dictum installs Ollama the app is not there yet, so this branch also shows the progress.
+            // Switching the local model off here also stops the automatic installation.
+            Toggle(L10n.t("Používat lokální model"), isOn: $enabled)
+            Toggle(L10n.t("Automaticky nainstalovat Ollamu a stáhnout model"), isOn: $autoSetup)
+                .disabled(!enabled)
+            if case .downloading(let fraction) = installer.phase {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: fraction)
+                    Text(installer.phase.label ?? "")
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(PaletteButtonStyle(prominent: true))
+            } else if installer.phase.isActive {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(installer.phase.label ?? "")
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent(L10n.t("Ollama")) {
+                    Button(L10n.t("Stáhnout z ollama.com")) {
+                        NSWorkspace.shared.open(URL(string: "https://ollama.com/download")!)
+                    }
+                    .buttonStyle(PaletteButtonStyle(prominent: !autoSetup))
+                }
+            }
+            if case .failed = installer.phase, let label = installer.phase.label {
+                Text(label)
+                    .font(.fig(12))
+                    .foregroundStyle(.orange)
+            }
+            // One line on what happens next: the reason it waits (network, disk, retry after a failure, a server
+            // without the app) or, with nothing in the way, that it installs by itself.
+            if !installer.phase.isActive, autoSetup && enabled {
+                if let notice {
+                    Text(notice)
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                } else if state.running {
+                    Text(OllamaInstaller.Notice.foreignServer.label)
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                } else if installer.phase == .idle {
+                    Text(L10n.t("Dictum Ollamu nainstaluje samo pár minut po spuštění, mimo schůzky a ne přes mobilní data."))
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                }
             }
         } else {
             Toggle(L10n.t("Používat lokální model"), isOn: $enabled)
+            Toggle(L10n.t("Automaticky nainstalovat Ollamu a stáhnout model"), isOn: $autoSetup)
+                .disabled(!enabled)
             LabeledContent(L10n.t("Model")) {
                 TextField("", text: $model, prompt: Text(OllamaConnector.defaultModel))
                     .textFieldStyle(.roundedBorder)
@@ -292,6 +421,8 @@ struct OllamaRow: View {
                         Task { await state.pullModel() }
                     }
                     .buttonStyle(PaletteButtonStyle(prominent: true))
+                } else {
+                    Text(L10n.t("Stahuje se…")).foregroundStyle(.secondary)
                 }
             }
             if state.pulling {
@@ -301,8 +432,14 @@ struct OllamaRow: View {
                         .font(.fig(12))
                         .foregroundStyle(.secondary)
                 }
+            } else if state.running && !state.hasModel && state.checked, let notice {
+                Text(notice)
+                    .font(.fig(12))
+                    .foregroundStyle(.secondary)
             } else if state.running && !state.hasModel && state.checked {
-                Text(L10n.t("Model se stáhne jednou (asi 3,3 GB) a pak běží jen na tomto Macu."))
+                Text(autoSetup && enabled
+                     ? L10n.t("Model se stáhne sám jednou (asi 3,3 GB) a pak běží jen na tomto Macu.")
+                     : L10n.t("Model se stáhne jednou (asi 3,3 GB) a pak běží jen na tomto Macu."))
                     .font(.fig(12))
                     .foregroundStyle(.secondary)
             }

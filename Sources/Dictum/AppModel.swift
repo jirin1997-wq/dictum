@@ -943,6 +943,20 @@ final class AppModel: ObservableObject {
             )
         }
 
+        // Local summaries without a manual step: Ollama and its model install by themselves a couple of minutes after
+        // launch, never while a meeting records or dictation runs, and only once the Whisper model is in (bandwidth).
+        OllamaInstaller.shared.startAutomatic(
+            busy: { [weak self] in
+                guard let self else { return true }
+                return self.isMeetingRecording || self.isFinalizing || self.isDictating
+            },
+            meetingRecording: { [weak self] in self?.isMeetingRecording ?? false },
+            whisperReady: { [weak self] in self?.modelReady ?? false },
+            toast: { [weak self] title, message in
+                self?.panels.showToast(title: title, message: message, primary: nil, secondary: nil)
+            }
+        )
+
         loadModel()
         startTeamsWatch()
         startCalendarTimer()
@@ -950,6 +964,11 @@ final class AppModel: ObservableObject {
             setLauncher(true)
         }
         Task { await refreshCalendar() }
+    }
+
+    /// Render harness only: draws views as they look once the Whisper model is loaded, without loading it.
+    func previewModelReady() {
+        modelReady = true
     }
 
     /// Downloads and loads the model. Safe to call again after a failure (retry button).

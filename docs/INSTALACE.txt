@@ -10,9 +10,12 @@ Dictum – jak nainstalovat
    - Nahrávání obrazovky a systémového zvuku: kvůli zvuku druhé strany hovoru (obraz se nenahrává).
 4. Přepis běží na tomto Macu. Model pro přepis řeči si Dictum stáhne sám při prvním spuštění.
 
-Souhrny a názvy schůzek (volitelné)
-- Stáhni Ollamu z https://ollama.com/download a nainstaluj ji.
-- V Dictu otevři Nastavení → Propojení a klikni na „Stáhnout model gemma3:4b“ (asi 3,3 GB, jednou).
+Souhrny a názvy schůzek
+- Nic nemusíš dělat. Pár minut po prvním spuštění si Dictum samo nainstaluje Ollamu do ~/Applications
+  (ověří, že je podepsaná vývojářem Ollamy) a stáhne model gemma3:4b (asi 3,3 GB, jednou).
+- Nestahuje během schůzky ani diktování, bez internetu ani přes mobilní data (hotspot z iPhonu); počká a zkusí to později.
+  Průběh vidíš v Nastavení → Propojení.
+- Vypnout jde v Nastavení → Propojení → „Automaticky nainstalovat Ollamu a stáhnout model“.
 - Bez Ollamy Dictum funguje dál, souhrny jen skládá jednodušeji.
 
 Kalendář (volitelné)

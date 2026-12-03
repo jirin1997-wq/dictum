@@ -4,6 +4,7 @@ import CoreMedia
 import Carbon.HIToolbox
 import Foundation
 import ObjCExceptions
+import Security
 
 /// Built-in checks of the pure logic. Run with `DICTUM_SELFTEST=1 .build/debug/Dictum`.
 /// Prints one line per check, then exits with status 0 if all pass, 1 otherwise.
@@ -39,6 +40,7 @@ enum SelfTest {
         launcherZone()
         meetingLibrary()
         localModel()
+        ollamaAutoSetup()
         gaugeArc()
         meetTitles()
         ruleSummary()
@@ -1092,6 +1094,132 @@ enum SelfTest {
     /// Changing the dictation key replaces the old one; other actions keep adding keys.
     /// Objective-C exceptions must be caught before they unwind through Swift code (see Recorder.startEngine).
     /// Search snippets, questions across meetings, summary reading time, names made by the rules.
+    /// Automatic Ollama install and model download: when it runs, what it waits for, where the server binary is,
+    /// and that the signing requirement pinning Ollama's team parses and rejects other signers.
+    static func ollamaAutoSetup() {
+        typealias I = OllamaInstaller
+        check(I.shouldAutoInstall(installed: false, running: false, cliPresent: false, enabled: true, autoOn: true),
+              "ollama auto: installs when missing, not running, switched on")
+        check(!I.shouldAutoInstall(installed: true, running: false, cliPresent: false, enabled: true, autoOn: true)
+              && !I.shouldAutoInstall(installed: false, running: true, cliPresent: false, enabled: true, autoOn: true),
+              "ollama auto: no install over an app or a running server (Homebrew)")
+        check(!I.shouldAutoInstall(installed: false, running: false, cliPresent: true, enabled: true, autoOn: true),
+              "ollama auto: no second Ollama next to a Homebrew CLI whose server is not running")
+        check(I.cliPresent(paths: ["/a/ollama", "/b/ollama"], isExecutable: { $0 == "/b/ollama" })
+              && !I.cliPresent(paths: ["/a/ollama"], isExecutable: { _ in false })
+              && I.cliPaths.contains("/opt/homebrew/bin/ollama") && I.cliPaths.contains("/usr/local/bin/ollama"),
+              "ollama auto: Homebrew CLI detected in its usual places")
+        check(!I.shouldAutoInstall(installed: false, running: false, cliPresent: false, enabled: false, autoOn: true)
+              && !I.shouldAutoInstall(installed: false, running: false, cliPresent: false, enabled: true, autoOn: false),
+              "ollama auto: no install when Ollama or the automatic setup is off")
+        func pull(_ models: [String], _ model: String = "gemma3:4b", installed: Bool = true, running: Bool = true,
+                  enabled: Bool = true, autoOn: Bool = true, pulling: Bool = false) -> Bool {
+            I.shouldAutoPull(models: models, model: model, installed: installed, running: running, enabled: enabled,
+                             autoOn: autoOn, pulling: pulling)
+        }
+        check(pull(["llama3:8b"]), "ollama auto: pulls a missing model")
+        check(!pull(["gemma3:4b"]) && !pull(["mistral:latest"], "mistral"),
+              "ollama auto: no pull when the model is there (also as :latest)")
+        check(!pull([], running: false) && !pull([], pulling: true) && !pull([], enabled: false) && !pull([], autoOn: false),
+              "ollama auto: no pull without a server, during a pull or when switched off")
+        check(!pull([], installed: false, running: true),
+              "ollama auto: no pull into a server without the app (Dictum would never use that model)")
+        check(!I.hasModel(["gemma3:4b-it-qat"], "gemma3:4b") && !I.hasModel(["gemma3:latest"], "gemma3:4b"),
+              "ollama auto: a different tag is not the model")
+        let plenty: Int64 = 50_000_000_000
+        func gate(busy: Bool = false, whisper: Bool = true, online: Bool = true, expensive: Bool = false,
+                  constrained: Bool = false, free: Int64? = plenty) -> I.Gate {
+            I.gate(busy: busy, whisperReady: whisper, online: online, expensive: expensive, constrained: constrained, freeBytes: free)
+        }
+        check(gate() == .go, "ollama gate: idle Mac on normal network goes")
+        check(gate(busy: true) == .busy && gate(busy: true, online: false) == .busy,
+              "ollama gate: waits while recording or dictating")
+        check(gate(whisper: false) == .whisperLoading, "ollama gate: waits for the Whisper download")
+        check(gate(online: false) == .offline && gate(online: false, expensive: true) == .offline,
+              "ollama gate: waits offline (a wait, not a failure)")
+        check(gate(expensive: true) == .meteredNetwork && gate(constrained: true) == .meteredNetwork,
+              "ollama gate: waits on a hotspot or Low Data network")
+        check(gate(free: 7_000_000_000) == .lowDisk && gate(free: nil) == .go,
+              "ollama gate: skips under 8 GB free, unknown space allowed")
+        check(I.isTransient(URLError(.notConnectedToInternet)) && I.isTransient(URLError(.networkConnectionLost))
+              && I.isTransient(URLError(.timedOut)) && !I.isTransient(URLError(.badServerResponse))
+              && !I.isTransient(I.InstallError.signature(-1)),
+              "ollama auto: a dropped connection retries next minute, other errors wait")
+        check(I.isAllowedDownloadURL(URL(string: "https://ollama.com/download/Ollama-darwin.zip"))
+              && I.isAllowedDownloadURL(URL(string: "https://github.com/ollama/ollama/releases/download/v1/Ollama-darwin.zip"))
+              && I.isAllowedDownloadURL(URL(string: "https://release-assets.githubusercontent.com/x"))
+              && I.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/x")),
+              "ollama download: ollama.com and GitHub release hosts allowed")
+        check(!I.isAllowedDownloadURL(URL(string: "http://github.com/x")) && !I.isAllowedDownloadURL(URL(string: "https://evil.example/x"))
+              && !I.isAllowedDownloadURL(URL(string: "https://github.com.evil.example/x")) && !I.isAllowedDownloadURL(nil),
+              "ollama download: plain http and other hosts refused")
+        check(I.maximumDownloadBytes <= 2_000_000_000, "ollama download capped at 2 GB")
+        check(I.isExpectedArchive(["Ollama.app"]) && I.isExpectedArchive(["__MACOSX", "Ollama.app"])
+              && !I.isExpectedArchive(["Ollama.app", "other"]) && !I.isExpectedArchive([]),
+              "ollama archive: only Ollama.app accepted")
+        let now = Date()
+        check(I.isRetryDue(now: now, lastFailure: nil)
+              && !I.isRetryDue(now: now, lastFailure: now.addingTimeInterval(-3_600))
+              && I.isRetryDue(now: now, lastFailure: now.addingTimeInterval(-6 * 3_600 - 1))
+              && I.isRetryDue(now: now, lastFailure: now.addingTimeInterval(3_600)),
+              "ollama auto: a failure waits 6 hours, never a tight loop")
+        let app = URL(fileURLWithPath: "/Users/x/Applications/Ollama.app")
+        check(I.serverBinary(in: app, isExecutable: { $0.hasSuffix("Contents/Resources/ollama") })?.path
+              == "/Users/x/Applications/Ollama.app/Contents/Resources/ollama",
+              "ollama server binary found in Contents/Resources")
+        check(I.serverBinary(in: app, candidates: ["a/ollama", "b/ollama"], isExecutable: { $0.hasSuffix("b/ollama") })?.path
+              == "/Users/x/Applications/Ollama.app/b/ollama"
+              && I.serverBinary(in: app, isExecutable: { _ in false }) == nil,
+              "ollama server binary: first executable candidate, nil when none")
+        check(!I.binaryCandidates.contains { $0.lowercased().hasPrefix("contents/macos") },
+              "ollama server binary never taken from Contents/MacOS (the app window)")
+        let models = URL(fileURLWithPath: "/m")
+        check(I.manifestURL(for: "gemma3:4b", modelsFolder: models)?.path == "/m/manifests/registry.ollama.ai/library/gemma3/4b"
+              && I.manifestURL(for: "mistral", modelsFolder: models)?.path == "/m/manifests/registry.ollama.ai/library/mistral/latest"
+              && I.manifestURL(for: "user/model:q4", modelsFolder: models)?.path == "/m/manifests/registry.ollama.ai/user/model/q4"
+              && I.manifestURL(for: "hf.co/a/b:Q4_K_M", modelsFolder: models)?.path == "/m/manifests/hf.co/a/b/Q4_K_M",
+              "ollama model manifest path from the model name")
+        check(I.manifestURL(for: "", modelsFolder: models) == nil && I.manifestURL(for: "../x", modelsFolder: models) == nil,
+              "ollama model manifest: empty or odd names give none")
+        check(I.requirementCompiles() && I.signingRequirement.contains("\"\(I.teamID)\"") && I.teamID == "3MU9H2V9Y9",
+              "ollama signing requirement parses and pins team 3MU9H2V9Y9")
+        check(I.signingRequirement.hasSuffix(" and notarized") && I.signingRequirement.hasPrefix(I.teamRequirement)
+              && I.installFlags.contains(.enforceRevocationChecks) && !I.installFlags.contains(.noNetworkAccess)
+              && I.localFlags.contains(.noNetworkAccess),
+              "ollama download must be notarized and revocation-checked; the start check works offline")
+        let job = OllamaServerProcess.jobDescription(binary: URL(fileURLWithPath: "/u/Applications/Ollama.app/Contents/Resources/ollama"),
+                                                     home: "/u", modelsFolder: nil, log: "/u/log")
+        let jobEnvironment = job["EnvironmentVariables"] as? [String: String] ?? [:]
+        check(job["ProgramArguments"] as? [String] == ["/u/Applications/Ollama.app/Contents/Resources/ollama", "serve"]
+              && jobEnvironment == ["HOME": "/u", "PATH": "/usr/bin:/bin"]
+              && job["KeepAlive"] as? Bool == false && job["Label"] as? String == OllamaServerProcess.label
+              && (try? PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)) != nil,
+              "ollama server runs as its own launchd job with a minimal environment")
+        let jobModels = OllamaServerProcess.jobDescription(binary: URL(fileURLWithPath: "/b"), home: "/u", modelsFolder: "/m", log: "/l")
+        check((jobModels["EnvironmentVariables"] as? [String: String])?["OLLAMA_MODELS"] == "/m",
+              "ollama server job keeps OLLAMA_MODELS")
+        check(I.signatureStatus(URL(fileURLWithPath: "/System/Applications/Calculator.app")) != errSecSuccess
+              && I.signatureStatus(URL(fileURLWithPath: "/nonexistent/Ollama.app")) != errSecSuccess,
+              "ollama signature check rejects another signer and a missing app")
+        check(I.downloadURL.scheme == "https" && I.downloadURL.host == "ollama.com", "ollama download over https from ollama.com")
+        check(I.Phase.downloading(0.5).isActive && I.Phase.verifying.isActive && !I.Phase.idle.isActive
+              && !I.Phase.failed("x").isActive && I.Phase.idle.label == nil,
+              "ollama install phases: active while working, not when idle or failed")
+        let previous = UserDefaults.standard.string(forKey: "appLanguage")
+        UserDefaults.standard.set("en", forKey: "appLanguage")
+        let keys = ["Automaticky nainstalovat Ollamu a stáhnout model", "Stahuji model pro souhrny (3,3 GB)",
+                    "Model pro souhrny je připravený", "Instaluji Ollamu…", "Stahuji Ollamu: %d %%", "Stahuje se…",
+                    "Čeká na připojení k internetu.", "Čeká na jinou síť než mobilní data.",
+                    "Na disku je málo místa, model potřebuje asi 8 GB.", "Zkusí to znovu za pár hodin nebo po dalším spuštění.",
+                    "server vrátil HTTP %d", "v archivu chybí Ollama.app", "stažená aplikace nemá podpis vývojáře Ollama (%d)",
+                    "Model %@ se ještě stahuje (Nastavení → Propojení).",
+                    "Lokální model se nespustil. Dictum to zkusí znovu při dalším souhrnu."]
+        let missing = keys.filter { L10n.t($0) == $0 }
+        if let previous { UserDefaults.standard.set(previous, forKey: "appLanguage") }
+        else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
+        check(missing.isEmpty, "ollama auto setup strings have English \(missing)")
+    }
+
     /// Local model (Ollama): reasoning block removed, long transcripts split to fit the context window.
     static func localModel() {
         check(OllamaConnector.stripThinking("<think>úvaha</think>\nNázev schůzky") == "\nNázev schůzky",

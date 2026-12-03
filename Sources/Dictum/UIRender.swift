@@ -145,6 +145,31 @@ enum UIRender {
                     .fixedSize(horizontal: false, vertical: true)
                     .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .shadow(color: .black.opacity(0.2), radius: 16, y: 6))
+            // Settings → Propojení, the Ollama row in the automatic setup's states. Prepared state only: the row never
+            // asks or starts Ollama here (refreshes: false), and nothing is downloaded.
+            // DICTUM_RENDER_LANG=cs draws them as colleagues see them.
+            case "ollama-installing", "ollama-verifying", "ollama-pulling", "ollama-ready", "ollama-checklist", "ollama-waiting":
+                switch variant {
+                case "ollama-installing": OllamaInstaller.shared.preview(.downloading(0.42))
+                case "ollama-verifying": OllamaInstaller.shared.preview(.verifying)
+                case "ollama-ready": OllamaState.shared.preview(running: true, models: [OllamaConnector.model], pulling: false, fraction: 1)
+                case "ollama-waiting":
+                    OllamaState.shared.preview(running: true, models: [], pulling: false, fraction: 0)
+                    OllamaInstaller.shared.preview(.idle, notice: .meteredNetwork)
+                default: OllamaState.shared.preview(running: true, models: [], pulling: true, fraction: 0.63)
+                }
+                if variant == "ollama-checklist" {
+                    // Whisper is loaded: the gate never downloads the summary model while it is not.
+                    model.previewModelReady()
+                    part = AnyView(SetupChecklistCard(model: model, compact: true).frame(width: 240).padding(20))
+                } else {
+                    part = AnyView(Form {
+                        Section(L10n.t("Lokální model (Ollama)")) { OllamaRow(refreshes: false) }
+                    }
+                    .formStyle(.grouped)
+                    .frame(width: 620)
+                    .fixedSize(horizontal: false, vertical: true))
+                }
             default: part = AnyView(Text("unknown variant"))
             }
             root = AnyView(part.environment(\.font, .custom("Inter", size: 14))

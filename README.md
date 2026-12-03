@@ -18,7 +18,9 @@ rozpoznání mluvčích, a volitelně souhrny přes lokální model v Ollamě. N
 1. Stáhni `Dictum-<verze>.dmg` z [Releases](../../releases/latest) a přetáhni Dictum do Aplikací.
 2. Při prvním spuštění: Nastavení systému → Soukromí a zabezpečení → „Přesto otevřít“ (aplikace není z App Storu).
 3. Povol mikrofon, Zpřístupnění a Nahrávání obrazovky a systémového zvuku.
-4. Volitelně: [Ollama](https://ollama.com/download), pak v Dictu Nastavení → Propojení → „Stáhnout model“.
+4. Souhrny: Dictum pár minut po prvním spuštění samo nainstaluje [Ollamu](https://ollama.com) do `~/Applications`
+   (ověří její podpis) a stáhne model gemma3:4b (asi 3,3 GB). Ne během schůzky ani přes mobilní data.
+   Vypnout jde v Nastavení → Propojení → „Automaticky nainstalovat Ollamu a stáhnout model“.
 
 Podrobně v [docs/INSTALACE.txt](docs/INSTALACE.txt). Aktualizace nabídne Dictum samo (Nastavení → Obecné → Aktualizace).
 
