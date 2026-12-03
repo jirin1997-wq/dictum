@@ -7,9 +7,9 @@
 	<key>CFBundleName</key>
 	<string>Dictum</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>1.1</string>
 	<key>CFBundleVersion</key>
-	<string>1.0</string>
+	<string>1.1</string>
 	<key>DictumFeedbackEndpoint</key>
 	<string>jirin1997-wq/dictum-feedback</string>
 	<key>DictumUpdateRepo</key>
