@@ -18,6 +18,11 @@ enum L10n {
         return language
     }()
 
+    /// Whether a Czech key has an English entry (self test; reads no setting).
+    static func hasEnglish(_ key: String) -> Bool {
+        english[key] != nil
+    }
+
     static func t(_ key: String) -> String {
         guard language == "en" else { return key }
         return english[key] ?? key
@@ -955,5 +960,49 @@ enum L10n {
         ("Odesláno.", "Sent."),
         ("Zpětnou vazbu se nepodařilo uložit", "The feedback could not be saved"),
         ("Zkus to prosím znovu.", "Please try again."),
+        // Dictum account (Supabase sign-in, marketing consent)
+        ("Souhlasím se zasíláním marketingových sdělení o Dictu a souvisejících službách e-mailem.", "I agree to receive marketing messages about Dictum and related services by e-mail."),
+        ("Nepovinné, Dictum funguje i bez souhlasu. Souhlas můžeš kdykoli odvolat v Nastavení → Účet nebo odkazem v každém e-mailu.", "Optional, Dictum works without it. You can withdraw your consent at any time in Settings → Account or through the link in every e-mail."),
+        ("Pro první přihlášení je potřeba internet.", "The first sign-in needs an internet connection."),
+        ("Není připojení k internetu. Zkus to prosím znovu později.", "There is no internet connection. Please try again later."),
+        ("Přihlášení přes %@ zatím není zapnuté. Zkus jinou možnost.", "Signing in with %@ is not switched on yet. Try another option."),
+        ("Přihlášení bylo zrušeno.", "Sign-in was cancelled."),
+        ("Přihlášení vypršelo. Přihlas se prosím znovu.", "Your sign-in has expired. Please sign in again."),
+        ("Nikdo není přihlášený.", "Nobody is signed in."),
+        ("Poskytovatel nesdělil e-mail. Povol sdílení e-mailu nebo zvol jinou možnost.", "The provider did not share your e-mail. Allow sharing the e-mail or choose another option."),
+        ("Smazání účtu selhalo: %@", "Deleting the account failed: %@"),
+        ("Klíčenka není dostupná", "The Keychain is not available"),
+        ("Dictum nemůže načíst tvoje přihlášení z Klíčenky macOS. Odemkni ji nebo povol přístup a zkus to znovu.", "Dictum cannot read your sign-in from the macOS Keychain. Unlock it or allow access and try again."),
+        ("tohoto poskytovatele", "this provider"),
+        ("okno přihlášení se neotevřelo", "the sign-in window did not open"),
+        ("chybí kód přihlášení", "the sign-in code is missing"),
+        ("Změna je uložená v Macu a odešle se, až bude připojení.", "The change is saved on this Mac and will be sent once you are online."),
+        ("Účet je smazaný. Nahrávky a přepisy zůstaly v tomto Macu.", "The account is deleted. Recordings and transcripts stayed on this Mac."),
+        ("Přihlas se do Dicta", "Sign in to Dictum"),
+        ("Stačí jednou. Potom Dictum funguje i bez internetu.", "Only once. After that Dictum works offline too."),
+        ("Nahrávky a přepisy zůstávají v tvém Macu. Ukládáme jen e-mail, jméno a souhlas.", "Recordings and transcripts stay on your Mac. We only store your e-mail, name and consent."),
+        ("Zásady ochrany osobních údajů", "Privacy policy"),
+        ("Pokračovat přes %@", "Continue with %@"),
+        ("Dokonči přihlášení v okně prohlížeče…", "Finish signing in in the browser window…"),
+        ("Vítej v Dictu", "Welcome to Dictum"),
+        ("Účet: %@", "Account: %@"),
+        ("Pokračovat", "Continue"),
+        ("Účet Dicta", "Dictum account"),
+        ("Tato verze Dicta se nepřihlašuje: nemá nastavení účtu (vývojová verze).", "This build of Dictum does not sign in: it has no account settings (development build)."),
+        ("Přihlášení", "Sign-in"),
+        ("E-mail", "E-mail"),
+        ("Jméno", "Name"),
+        ("Přihlášení přes", "Signed in with"),
+        ("Marketingová sdělení", "Marketing messages"),
+        ("Odhlášení a smazání", "Sign out and delete"),
+        ("Odhlásit", "Sign out"),
+        ("Mažu účet…", "Deleting the account…"),
+        ("Smazat účet…", "Delete account…"),
+        ("Smazání účtu odstraní ze Supabase tvůj účet, profil (e-mail, jméno, verze aplikace, časy přihlášení) a historii souhlasů. Nahrávky, přepisy a nastavení zůstanou v tomto Macu.", "Deleting the account removes your account, profile (e-mail, name, app version, sign-in times) and consent history from Supabase. Recordings, transcripts and settings stay on this Mac."),
+        ("Smazat účet Dicta?", "Delete your Dictum account?"),
+        ("Smazat účet", "Delete account"),
+        ("Zrušit", "Cancel"),
+        ("Účet a historie souhlasů se v Supabase smažou natrvalo. Nahrávky a přepisy v Macu zůstanou. Pro další používání Dicta se budeš muset znovu přihlásit.", "The account and the consent history are deleted from Supabase for good. Recordings and transcripts on your Mac stay. To keep using Dictum you will need to sign in again."),
+        ("Přihlásit se do Dicta…", "Sign in to Dictum…"),
     ]
 }

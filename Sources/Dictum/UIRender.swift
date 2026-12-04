@@ -360,6 +360,41 @@ enum UIRender {
                     .frame(width: 620)
                     .fixedSize(horizontal: false, vertical: true))
                 }
+            // The Dictum account with a made-up user: the sign-in screen (also with an error and no network), the
+            // consent screen after the first sign-in, and Settings → Účet. Nothing is read, saved or sent.
+            case "account-gate", "account-gate-error", "account-gate-progress", "account-keychain", "account-consent",
+                 "account-settings":
+                let account = AccountStore.shared
+                // An explicit look either way, so the light render does not follow a dark system.
+                NSApplication.shared.appearance = NSAppearance(named: env["DICTUM_RENDER_DARK"] == "1" ? .darkAqua : .aqua)
+                let user = StoredSession(refreshToken: "-", userID: "00000000-0000-0000-0000-000000000000",
+                                         email: "jana.testova@example.com", provider: "google", fullName: "Jana Testová")
+                switch variant {
+                case "account-gate":
+                    account.preview(stored: nil)
+                    part = AnyView(SignInGateView(account: account))
+                case "account-gate-error":
+                    account.preview(stored: nil, signingIn: nil,
+                                    error: AccountError.providerDisabled(AuthProvider.facebook.title).errorDescription, online: false)
+                    part = AnyView(SignInGateView(account: account))
+                case "account-gate-progress":
+                    account.preview(stored: nil, signingIn: .azure)
+                    part = AnyView(SignInGateView(account: account))
+                case "account-keychain":
+                    account.preview(stored: nil, keychainUnavailable: true)
+                    part = AnyView(KeychainUnavailableView(account: account))
+                case "account-consent":
+                    account.preview(stored: user)
+                    part = AnyView(ConsentView(account: account))
+                default:
+                    account.preview(stored: user, consent: true)
+                    part = AnyView(Form { AccountSettingsSection(account: account) }
+                        .formStyle(.grouped)
+                        .scrollContentBackground(.hidden)
+                        .frame(width: 720)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .background(Theme.canvas))
+                }
             default: part = AnyView(Text("unknown variant"))
             }
             root = AnyView(part.environment(\.font, .custom("Inter", size: 14))

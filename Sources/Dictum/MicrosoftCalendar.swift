@@ -359,6 +359,31 @@ enum Keychain {
         }
     }
 
+    /// A read that tells "nothing stored" apart from a read that failed.
+    enum Lookup: Equatable {
+        case found(String)
+        case notStored
+        /// Locked Keychain, denied or cancelled prompt, or another error: says nothing about what is stored.
+        case failed
+    }
+
+    /// Like `value(account:)`, but a failed read is reported as `.failed` instead of looking like "nothing stored".
+    /// `force`: read again even within `retryAfter` of the last failure (the user asked to try again).
+    static func read(account: String, force: Bool = false) async -> Lookup {
+        if let value = known.withLock({ $0[account] }) { return value.map(Lookup.found) ?? .notStored }
+        if force { failedAt.withLock { $0[account] = nil } }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                if let value = loadOnQueue(account) {
+                    continuation.resume(returning: .found(value))
+                } else {
+                    let stored = known.withLock { $0[account] != nil }
+                    continuation.resume(returning: stored ? .notStored : .failed)
+                }
+            }
+        }
+    }
+
     /// Starts the background reads of these accounts (at launch), so the views find the values in memory.
     static func preload(_ accounts: [String]) {
         queue.async { for account in accounts { _ = loadOnQueue(account) } }

@@ -5,6 +5,9 @@ import SwiftUI
 @main
 struct DictumApp: App {
     @StateObject private var model = AppModel()
+    /// The Dictum account (Supabase): until someone is signed in, the window shows the sign-in screen and the app
+    /// model does not start.
+    @ObservedObject private var account = AccountStore.shared
     @AppStorage("appLanguage") private var appLanguage: String = "auto"
 
     init() {
@@ -178,16 +181,38 @@ struct DictumApp: App {
 
     var body: some Scene {
         WindowGroup("Dictum") {
-            ContentView(model: model)
+            AccountRoot(model: model, account: account)
                 .id(appLanguage) // rebuild the tree when the UI language changes
                 .environment(\.font, .custom("Inter", size: 14))
                 .frame(minWidth: 860, minHeight: 540)
-                .task { model.start() }
         }
         .defaultSize(width: 960, height: 620)
         .windowStyle(.hiddenTitleBar)
 
         MenuBarExtra {
+            if account.allowsUse || model.isMeetingRecording || model.isDictating {
+                menuItems
+            } else {
+                // Nobody signed in: no recording or dictation from the menu, only the way to the sign-in screen.
+                Button(L10n.t("Přihlásit se do Dicta…")) {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+                }
+                Divider()
+                Text(L10n.f("Dictum %@", UpdateChecker.currentVersion))
+                Divider()
+                Button(L10n.t("Ukončit Dictum")) {
+                    NSApp.terminate(nil)
+                }
+                .keyboardShortcut("q")
+            }
+        } label: {
+            Image(systemName: model.isMeetingRecording || model.isDictating ? "record.circle.fill" : "waveform")
+        }
+    }
+
+    @ViewBuilder
+    private var menuItems: some View {
             Button(L10n.t("Zobrazit nadcházející schůzky")) {
                 model.openUpcomingMeetings()
             }
@@ -266,8 +291,5 @@ struct DictumApp: App {
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")
-        } label: {
-            Image(systemName: model.isMeetingRecording || model.isDictating ? "record.circle.fill" : "waveform")
-        }
     }
 }

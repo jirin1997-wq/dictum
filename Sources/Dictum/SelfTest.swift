@@ -96,6 +96,7 @@ enum SelfTest {
         levelBars()
         calendarAgenda()
         lineSplitting()
+        accountRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1299,6 +1300,244 @@ enum SelfTest {
             let mono = (try? AudioImport.samples(from: stereoURL)) ?? []
             check((mono.map { abs($0) }.max() ?? 0) > 0.1, "a voice on the right channel survives the import")
         }
+    }
+
+    /// Dictum account: PKCE, sign-in URLs, the callback, the session, request building, consent payloads and the
+    /// gate. Pure functions only: nothing here talks to Supabase or reads the Keychain.
+    static func accountRules() {
+        // PKCE: the published example of RFC 7636, Appendix B.
+        check(PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+              "account: PKCE S256 challenge matches the RFC 7636 example")
+        let verifier = PKCE.verifier(), other = PKCE.verifier()
+        let challenge = PKCE.challenge(for: verifier)
+        check(PKCE.isValidVerifier(verifier) && verifier.count == 86 && verifier != other,
+              "account: PKCE verifier is random, 86 URL-safe characters")
+        check(challenge.count == 43 && !challenge.contains("=") && !challenge.contains("+") && !challenge.contains("/")
+              && challenge == PKCE.challenge(for: verifier),
+              "account: PKCE challenge is unpadded base64url and deterministic")
+        check(!PKCE.isValidVerifier("short") && !PKCE.isValidVerifier(String(repeating: "a", count: 42) + "+"),
+              "account: PKCE rejects a short verifier or one with + ")
+
+        // Configuration from Info.plist.
+        let config = SupabaseConfig.from(info: ["DictumSupabaseURL": "https://demo.supabase.co/", "DictumSupabaseKey": "sb_publishable_x"])
+        check(config?.url.absoluteString == "https://demo.supabase.co" && config?.key == "sb_publishable_x",
+              "account: configuration read, trailing slash dropped")
+        check(SupabaseConfig.from(info: ["DictumSupabaseURL": "https://demo.supabase.co"]) == nil
+              && SupabaseConfig.from(info: ["DictumSupabaseURL": "http://demo.supabase.co", "DictumSupabaseKey": "k"]) == nil
+              && SupabaseConfig.from(info: nil) == nil,
+              "account: no configuration without a key, without https or without Info.plist")
+        check(SupabaseConfig.current?.url.host == "okyspwqmjqnracovovzb.supabase.co"
+              && SupabaseConfig.current?.key.hasPrefix("sb_publishable_") == true,
+              "account: Info.plist carries the project URL and the publishable key")
+        guard let config else { return }
+
+        // The authorize URL.
+        func query(_ url: URL) -> [String: String] {
+            Dictionary((URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+                       uniquingKeysWith: { first, _ in first })
+        }
+        let azure = SupabaseAuthURL.authorize(config: config, provider: .azure, challenge: "abc")
+        let azureQuery = query(azure)
+        check(azure.host == "demo.supabase.co" && azure.path == "/auth/v1/authorize" && azureQuery["provider"] == "azure"
+              && azureQuery["redirect_to"] == "dictum://auth-callback" && azureQuery["code_challenge"] == "abc"
+              && azureQuery["code_challenge_method"] == "s256" && azureQuery["scopes"] == "email openid profile",
+              "account: Microsoft authorize URL with PKCE, redirect and scopes")
+        check(query(SupabaseAuthURL.authorize(config: config, provider: .facebook, challenge: "abc"))["scopes"] == "email public_profile"
+              && query(SupabaseAuthURL.authorize(config: config, provider: .google, challenge: "abc"))["scopes"] == nil,
+              "account: Facebook asks for e-mail, Google for its defaults")
+        check(!azure.absoluteString.contains(" ") && !azure.absoluteString.contains("+"),
+              "account: scopes are percent-encoded, no raw spaces or plus signs")
+        check(AuthProvider.allCases.map(\.title) == ["Google", "Microsoft", "Facebook"] && AuthProvider.title(of: "azure") == "Microsoft"
+              && AuthProvider.title(of: "github") == "Github" && AuthProvider.title(of: nil) == "-",
+              "account: provider names as people know them")
+
+        // The callback.
+        check(AuthCallback.parse(URL(string: "dictum://auth-callback?code=c0de-1")!) == .code("c0de-1"),
+              "account: callback with a code")
+        check(AuthCallback.parse(URL(string: "dictum://auth-callback?error=access_denied&error_description=User+denied+access")!)
+              == .error("User denied access"), "account: callback with an error description")
+        check(AuthCallback.parse(URL(string: "dictum://auth-callback#error=server_error&error_description=Unsupported%20provider%3A%20provider%20is%20not%20enabled")!)
+              == .error("Unsupported provider: provider is not enabled"), "account: callback error in the fragment")
+        check(AuthCallback.parse(URL(string: "dictum://other?code=x")!) == nil && AuthCallback.parse(URL(string: "https://auth-callback?code=x")!) == nil
+              && AuthCallback.parse(URL(string: "dictum://auth-callback")!) == nil,
+              "account: other links and an empty callback are not a sign-in")
+        check(AccountError.from(message: "Unsupported provider: provider is not enabled", provider: .facebook) == .providerDisabled("Facebook")
+              && AccountError.from(message: "access_denied", provider: .google) == .cancelled
+              && AccountError.from(message: "boom", provider: .google) == .server("boom"),
+              "account: a switched-off provider is told apart from other errors")
+        check(AuthSettings.enabledProviders(Data(#"{"external":{"google":true,"azure":false,"facebook":true,"email":true}}"#.utf8))
+              == ["google", "facebook", "email"] && AuthSettings.enabledProviders(Data("[]".utf8)) == nil,
+              "account: enabled providers read from the project settings")
+
+        // The session.
+        let json = #"""
+        {"access_token":"at","token_type":"bearer","expires_in":3600,"expires_at":1800000000,"refresh_token":"rt",
+         "user":{"id":"11111111-2222-3333-4444-555555555555","email":"jana.testova@example.com",
+                 "user_metadata":{"name":"Jana Testová","avatar_url":"https://example.com/a.png"},
+                 "app_metadata":{"provider":"azure","providers":["azure"]}}}
+        """#
+        let session = SupabaseSession.decode(Data(json.utf8))
+        check(session?.access_token == "at" && session?.refresh_token == "rt" && session?.user.email == "jana.testova@example.com"
+              && session?.fullName == "Jana Testová" && session?.user.app_metadata?.provider == "azure",
+              "account: session decoded, name falls back to user_metadata.name")
+        check(session?.expiry(received: Date(timeIntervalSince1970: 0)) == Date(timeIntervalSince1970: 1_800_000_000),
+              "account: expires_at wins over expires_in")
+        let noExpiresAt = SupabaseSession.decode(Data(#"{"access_token":"a","refresh_token":"r","expires_in":600,"user":{"id":"u"}}"#.utf8))
+        let received = Date(timeIntervalSince1970: 1_000)
+        check(noExpiresAt?.expiry(received: received) == Date(timeIntervalSince1970: 1_600) && noExpiresAt?.fullName == nil,
+              "account: expiry from expires_in when expires_at is missing")
+        check(SupabaseSession.decode(Data(#"{"access_token":"a","user":{"id":"u"}}"#.utf8)) == nil,
+              "account: a session without a refresh token is rejected")
+        let expiry = Date(timeIntervalSince1970: 10_000)
+        check(SupabaseSession.isExpired(expiry: expiry, now: Date(timeIntervalSince1970: 9_970))
+              && !SupabaseSession.isExpired(expiry: expiry, now: Date(timeIntervalSince1970: 9_000))
+              && SupabaseSession.isExpired(expiry: expiry, now: Date(timeIntervalSince1970: 10_001)),
+              "account: the access token is refreshed a minute before it expires")
+        if let session {
+            let stored = StoredSession(session: session)
+            check(stored.userID == "11111111-2222-3333-4444-555555555555" && stored.provider == "azure"
+                  && StoredSession.decode(stored.encoded()) == stored && !(stored.encoded() ?? "").contains("\"at\""),
+                  "account: stored session round-trips and keeps no access token")
+        }
+        check(StoredSession.decode("{}") == nil && StoredSession.decode(nil) == nil
+              && StoredSession.decode(#"{"refreshToken":"","userID":"u"}"#) == nil,
+              "account: an empty or broken Keychain value is no session")
+        check(AccountError.isInvalidRefresh(status: 400, data: Data(#"{"error_code":"refresh_token_not_found","msg":"Invalid Refresh Token: Refresh Token Not Found"}"#.utf8))
+              && AccountError.isInvalidRefresh(status: 400, data: Data(#"{"error":"invalid_grant","error_description":"Invalid Refresh Token: Already Used"}"#.utf8))
+              && !AccountError.isInvalidRefresh(status: 500, data: Data())
+              && !AccountError.isInvalidRefresh(status: 429, data: Data(#"{"error_code":"over_request_rate_limit"}"#.utf8))
+              && !AccountError.isInvalidRefresh(status: 400, data: Data(#"{"error_code":"validation_failed"}"#.utf8)),
+              "account: only a refused refresh token signs out, not a server or rate-limit error")
+        check(AccountError.isOffline(URLError(.notConnectedToInternet)) && !AccountError.isOffline(URLError(.badServerResponse)),
+              "account: no network is recognised")
+
+        // Requests.
+        let exchange = SupabaseRequest.exchangeCode(config: config, code: "c", verifier: "v")
+        let exchangeBody = (try? JSONSerialization.jsonObject(with: exchange.httpBody ?? Data())) as? [String: String]
+        check(exchange.httpMethod == "POST" && exchange.url?.absoluteString == "https://demo.supabase.co/auth/v1/token?grant_type=pkce"
+              && exchangeBody == ["auth_code": "c", "code_verifier": "v"] && exchange.value(forHTTPHeaderField: "apikey") == "sb_publishable_x"
+              && exchange.value(forHTTPHeaderField: "Authorization") == nil,
+              "account: code exchange with the publishable key and no user token")
+        let refresh = SupabaseRequest.refresh(config: config, refreshToken: "rt")
+        check(refresh.url?.query == "grant_type=refresh_token"
+              && (try? JSONSerialization.jsonObject(with: refresh.httpBody ?? Data())) as? [String: String] == ["refresh_token": "rt"],
+              "account: refresh request")
+        let upsert = SupabaseRequest.upsertProfile(config: config, row: ["id": "u"], accessToken: "tok")
+        check(upsert.url?.path == "/rest/v1/profiles" && upsert.url?.query == "on_conflict=id"
+              && upsert.value(forHTTPHeaderField: "Prefer")?.contains("resolution=merge-duplicates") == true
+              && upsert.value(forHTTPHeaderField: "Authorization") == "Bearer tok"
+              && upsert.value(forHTTPHeaderField: "apikey") == "sb_publishable_x"
+              && upsert.value(forHTTPHeaderField: "Content-Type") == "application/json",
+              "account: profile upsert merges on id with the user's token")
+        let fetch = SupabaseRequest.fetchProfile(config: config, userID: "u-1", accessToken: "tok")
+        check(fetch.httpMethod == "GET" && query(fetch.url!)["id"] == "eq.u-1" && query(fetch.url!)["select"]?.contains("consent_text_version") == true,
+              "account: profile read filtered to the own id")
+        check(SupabaseRequest.deleteAccount(config: config, accessToken: "tok").url?.path == "/rest/v1/rpc/delete_my_account"
+              && SupabaseRequest.insertConsentLog(config: config, row: [:], accessToken: "tok").url?.path == "/rest/v1/consent_log"
+              && SupabaseRequest.logout(config: config, accessToken: "tok").url?.query == "scope=local",
+              "account: delete, consent log and sign-out endpoints")
+
+        // Payloads.
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let profile = AccountPayload.profile(userID: "u", fullName: "Jana", appVersion: "1.2", now: now)
+        check(Set(profile.keys) == ["id", "full_name", "app_version", "last_seen_at"]
+              && AccountPayload.profile(userID: "u", fullName: nil, appVersion: "1.2", now: now)["full_name"] == nil,
+              "account: profile payload sends no e-mail or provider (the database fills them)")
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        check(iso.date(from: AccountPayload.timestamp(now)) == now, "account: timestamps are ISO 8601")
+        let pending = PendingConsent(userID: "u", granted: false, at: now, textVersion: ConsentText.version,
+                                     textShown: ConsentText.checkbox + "\n" + ConsentText.info, appVersion: "1.2")
+        let log = AccountPayload.consentLog(pending)
+        check(Set(log.keys) == ["user_id", "granted", "text_version", "text_shown", "app_version", "created_at"]
+              && log["granted"] as? Bool == false && (log["text_shown"] as? String)?.hasPrefix(ConsentText.checkbox) == true,
+              "account: consent log row with the exact text shown, withdrawal as granted false")
+        check(log["created_at"] as? String == AccountPayload.timestamp(now)
+              && log["created_at"] as? String == AccountPayload.consentProfile(pending)["marketing_consent_at"] as? String,
+              "account: consent log keeps the time of the answer, as the profile does")
+        let consentProfile = AccountPayload.consentProfile(pending)
+        check(Set(consentProfile.keys) == ["id", "marketing_consent", "marketing_consent_at", "consent_text_version"]
+              && consentProfile["consent_text_version"] as? String == ConsentText.version,
+              "account: consent on the profile with its time and text version")
+        check(String(data: AccountPayload.json(["b": 1, "a": true]), encoding: .utf8) == #"{"a":true,"b":1}"#,
+              "account: JSON bodies keep booleans and numbers")
+        check(PendingConsent(userID: "u", granted: true, at: now, textVersion: "v", textShown: "t", appVersion: "1")
+              != PendingConsent(userID: "u", granted: false, at: now, textVersion: "v", textShown: "t", appVersion: "1"),
+              "account: pending consent answers are told apart")
+
+        // The queue of unsent answers and the consent shown.
+        let mine = PendingConsent(userID: "u", granted: false, at: now, textVersion: "v", textShown: "t", appVersion: "1")
+        let theirs = PendingConsent(userID: "x", granted: true, at: now, textVersion: "v", textShown: "t", appVersion: "1")
+        check(ConsentSync.pendingAfterSignOut([mine, theirs], userID: "u", deleted: false) == [mine, theirs]
+              && ConsentSync.pendingAfterSignOut([mine, theirs], userID: "u", deleted: true) == [theirs],
+              "account: a sign-out keeps an unsent withdrawal; only a deleted account drops it")
+        func row(_ granted: Bool?, _ version: String?) -> ProfileRow {
+            ProfileRow(marketing_consent: granted, consent_text_version: version, email: nil, provider: nil, full_name: nil)
+        }
+        let localOff = LocalConsent(granted: false, textVersion: ConsentText.version)
+        check(ConsentSync.resolve(local: localOff, server: row(true, ConsentText.version), hasPending: false)
+              == LocalConsent(granted: true, textVersion: ConsentText.version)
+              && ConsentSync.resolve(local: localOff, server: row(true, ConsentText.version), hasPending: true) == localOff
+              && ConsentSync.resolve(local: nil, server: row(false, "old"), hasPending: false) == LocalConsent(granted: false, textVersion: "old")
+              && ConsentSync.resolve(local: localOff, server: row(nil, nil), hasPending: false) == nil
+              && ConsentSync.resolve(local: localOff, server: nil, hasPending: false) == localOff,
+              "account: the server's consent wins unless an answer here is still unsent")
+        check(!ConsentText.isAnswered(nil)
+              && ConsentText.isAnswered(LocalConsent(granted: true, textVersion: ConsentText.version))
+              && !ConsentText.isAnswered(LocalConsent(granted: true, textVersion: "marketing-old"))
+              && ConsentText.isAnswered(LocalConsent(granted: false, textVersion: "marketing-old")),
+              "account: a consent given to an older wording is asked for again, a refusal is not")
+        check(AccountError.from(message: "Error getting user email from external provider", provider: .facebook) == .missingEmail
+              && AccountError.deleteFailed("HTTP 500").errorDescription != AccountError.server("HTTP 500").errorDescription,
+              "account: a missing e-mail and a failed deletion get their own message")
+
+        // The gate.
+        typealias G = AccountGate
+        let none: [String: String] = [:]
+        check(G.decide(configured: false, bundled: true, environment: none, arguments: [], session: .signedOut, busy: false) == .open(required: false),
+              "account gate: no configuration, no sign-in (development build)")
+        check(G.decide(configured: true, bundled: false, environment: none, arguments: [], session: .signedOut, busy: false) == .open(required: false)
+              && !G.isRequired(configured: true, bundled: false, environment: none, arguments: ["Dictum"]),
+              "account gate: the bare swift build binary never signs in (no Keychain, no network)")
+        check(!G.isBundled, "account gate: the self test runs unbundled")
+        for variable in ["DICTUM_SELFTEST", "DICTUM_RENDER_UI", "DICTUM_EVAL", "DICTUM_REPROCESS"] {
+            check(G.decide(configured: true, bundled: true, environment: [variable: "1"], arguments: [], session: .signedOut, busy: false) == .open(required: false),
+                  "account gate: \(variable) never asks to sign in")
+        }
+        check(G.decide(configured: true, bundled: true, environment: none, arguments: ["Dictum", "--mcp"], session: .signedOut, busy: false) == .open(required: false),
+              "account gate: the Claude connector helper never asks to sign in")
+        check(G.decide(configured: true, bundled: true, environment: none, arguments: [], session: .unknown, busy: false) == .loading
+              && G.decide(configured: true, bundled: true, environment: none, arguments: [], session: .signedOut, busy: false) == .signIn
+              && G.decide(configured: true, bundled: true, environment: none, arguments: [], session: .signedIn(consentAnswered: false), busy: false) == .consent
+              && G.decide(configured: true, bundled: true, environment: none, arguments: [], session: .signedIn(consentAnswered: true), busy: false) == .open(required: true),
+              "account gate: loading, sign-in, consent, then the app")
+        check(G.decide(configured: true, bundled: true, environment: none, arguments: [], session: .signedOut, busy: true) == .open(required: true),
+              "account gate: a running recording keeps its window after a sign-out")
+        check(!G.isRequired(configured: true, bundled: true, environment: ["DICTUM_SELFTEST": "1"], arguments: [])
+              && G.isRequired(configured: true, bundled: true, environment: ["HOME": "/u"], arguments: ["Dictum"]),
+              "account gate: required only for the packaged app itself")
+        let store = AccountStore(config: config, bundled: true, environment: ["DICTUM_SELFTEST": "1"], arguments: [])
+        check(!store.isRequired && store.allowsUse, "account: the self test's own store needs no sign-in and reads nothing")
+        let devStore = AccountStore(config: config, bundled: false, environment: none, arguments: ["Dictum"])
+        check(!devStore.isRequired && devStore.allowsUse, "account: the development binary's store needs no sign-in")
+
+        // Wording.
+        check(PrivacyContact.controller == "[SPRÁVCE]" && PrivacyContact.email == "[KONTAKTNÍ E-MAIL]"
+              && PrivacyContact.policyURL.absoluteString.hasSuffix("docs/OCHRANA-UDAJU.md"),
+              "account: privacy placeholders kept in one place")
+        let keys = [ConsentText.checkbox, ConsentText.info, "Přihlas se do Dicta", "Pokračovat přes %@",
+                    "Nahrávky a přepisy zůstávají v tvém Macu. Ukládáme jen e-mail, jméno a souhlas.",
+                    "Pro první přihlášení je potřeba internet.", "Přihlášení přes %@ zatím není zapnuté. Zkus jinou možnost.",
+                    "Zásady ochrany osobních údajů", "Vítej v Dictu", "Účet: %@", "Nikdo není přihlášený.",
+                    "Poskytovatel nesdělil e-mail. Povol sdílení e-mailu nebo zvol jinou možnost.", "Smazání účtu selhalo: %@",
+                    "Klíčenka není dostupná", "Zkusit znovu", "Zrušit",
+                    "Dictum nemůže načíst tvoje přihlášení z Klíčenky macOS. Odemkni ji nebo povol přístup a zkus to znovu.", "Marketingová sdělení",
+                    "Smazat účet…", "Smazat účet Dicta?", "Přihlásit se do Dicta…", "Účet Dicta", "Odhlášení a smazání",
+                    "Přihlášení vypršelo. Přihlas se prosím znovu.", "Účet je smazaný. Nahrávky a přepisy zůstaly v tomto Macu.",
+                    "Změna je uložená v Macu a odešle se, až bude připojení.", "Dokonči přihlášení v okně prohlížeče…",
+                    "Stačí jednou. Potom Dictum funguje i bez internetu."]
+        let missing = keys.filter { !L10n.hasEnglish($0) }
+        check(missing.isEmpty, "account: strings have English \(missing)")
     }
 
     static func localizationCoverage() {

@@ -35,7 +35,7 @@ struct SetupChecklistCard: View {
                 id: "calendar",
                 title: L10n.t("Připojit kalendář"),
                 detail: L10n.t("Schůzky z Teams jsou v Outlook / Microsoft 365 kalendáři. Google kalendář jde také."),
-                done: model.systemCalendarAllowed || model.outlookConnected || model.account != nil,
+                done: model.systemCalendarAllowed || model.outlookConnected,
                 action: { Self.openConnections(model) }
             ),
             Step(

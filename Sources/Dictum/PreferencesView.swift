@@ -18,7 +18,6 @@ struct PreferencesView: View {
     /// Redraws "Klíč API: Uložen" once the key arrives from the background Keychain read.
     @ObservedObject private var keychain = KeychainState.shared
     @AppStorage(ClaudeConnector.enabledDefaultsKey) private var cloudSummaries: Bool = false
-    @AppStorage("googleClientID") private var googleClientID: String = ""
     @AppStorage("hudPosition") private var hudPosition: String = PanelPosition.bottomCenter.rawValue
     @AppStorage("toastPosition") private var toastPosition: String = PanelPosition.topCenter.rawValue
     @AppStorage("launcherEnabled") private var launcherEnabled: Bool = false
@@ -217,30 +216,8 @@ struct PreferencesView: View {
 
     // MARK: - Account
 
-    @ViewBuilder
     private var accountSection: some View {
-        if let account = model.account {
-            Section(L10n.t("Přihlášen")) {
-                LabeledContent(L10n.t("Jméno"), value: account.name)
-                LabeledContent(L10n.t("E-mail"), value: account.email)
-                Button(L10n.t("Odhlásit"), role: .destructive) { model.signOut() }
-            }
-        } else {
-            Section(L10n.t("Google účet")) {
-                Button(model.isSigningIn ? L10n.t("Přihlašuji…") : L10n.t("Přihlásit se přes Google")) {
-                    model.signInWithGoogle(clientID: googleClientID)
-                }
-                .disabled(googleClientID.isEmpty || model.isSigningIn)
-                Button(L10n.t("Vytvořit Google účet")) {
-                    NSWorkspace.shared.open(URL(string: "https://accounts.google.com/signup")!)
-                }
-                TextField(L10n.t("OAuth Client ID (iOS typ)"), text: $googleClientID)
-                    .textFieldStyle(.roundedBorder)
-                Text(L10n.t("Jednorázově: v Google Cloud Console vytvoř OAuth client typu iOS s bundle ID com.jirinovak.dictum a vlož sem jeho Client ID."))
-                    .font(.fig(12))
-                    .foregroundStyle(.secondary)
-            }
-        }
+        AccountSettingsSection(account: AccountStore.shared)
     }
 
     // MARK: - Languages

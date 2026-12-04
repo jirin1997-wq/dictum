@@ -278,36 +278,6 @@ final class AppModel: ObservableObject {
         startMeeting(title: MeetingTitles.isPlaceholderTitle(event.title) ? nil : event.title)
     }
 
-    // MARK: - Account
-
-    @Published private(set) var account: GoogleAccount? = {
-        guard let data = UserDefaults.standard.data(forKey: "googleAccount") else { return nil }
-        return try? JSONDecoder().decode(GoogleAccount.self, from: data)
-    }()
-    @Published private(set) var isSigningIn = false
-    private let googleSignIn = GoogleSignIn()
-
-    func signInWithGoogle(clientID: String) {
-        guard !isSigningIn else { return }
-        isSigningIn = true
-        Task {
-            defer { isSigningIn = false }
-            do {
-                let signedIn = try await googleSignIn.signIn(clientID: clientID)
-                account = signedIn
-                UserDefaults.standard.set(try JSONEncoder().encode(signedIn), forKey: "googleAccount")
-                lastError = nil
-            } catch {
-                lastError = error.localizedDescription
-            }
-        }
-    }
-
-    func signOut() {
-        account = nil
-        UserDefaults.standard.removeObject(forKey: "googleAccount")
-    }
-
     // MARK: - Voice profile (speaker recognition)
 
     @Published private(set) var isEnrolling = false
@@ -1170,6 +1140,11 @@ final class AppModel: ObservableObject {
                     + "souhrny=\(self.summarizing.count) diktování=\(self.isDictating ? "ano" : "ne") dávky=\(self.batchBusy.count)")
         }
         watchKeychain()
+        // The account's once-per-launch profile update waits while a meeting records or dictation runs.
+        AccountStore.shared.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isMeetingRecording || self.isDictating || self.isFinalizing
+        }
         recoverCrashedRecordings()
         resumeUnfinishedRefines()
         SpeakerDialogState.participantsProvider = { [weak self] in self?.participantsOfSelected() ?? [] }
@@ -2422,6 +2397,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Recording and dictation need a signed-in user (when sign-in applies, see `AccountGate`). Without one the
+    /// window comes forward with the sign-in screen instead.
+    private func requireAccount() -> Bool {
+        guard AccountStore.shared.allowsUse else {
+            Diagnostics.log("účet", "nahrávání nespuštěno: nikdo není přihlášen")
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+            return false
+        }
+        return true
+    }
+
     /// Brings the main window forward on the Dictation section.
     func openMainWindow() {
         section = .dictation
@@ -2746,6 +2733,7 @@ final class AppModel: ObservableObject {
 
     private func startMeeting(title: String? = nil, resumeOf: URL? = nil) {
         guard !isMeetingRecording, !isStartingMeeting else { return }
+        guard requireAccount() else { return }
         guard !isDictating, !isFinalizing else {
             lastError = isFinalizing ? L10n.t("Předchozí schůzka se ještě zpracovává.") : L10n.t("Diktování právě běží.")
             return
@@ -3599,6 +3587,7 @@ final class AppModel: ObservableObject {
 
     private func startDictation() {
         if stopEndedCallForDictation() { return }
+        guard requireAccount() else { return }
         // Keys pressed while the user records a new dictation key must not start dictation.
         guard !isDictating, !isMeetingRecording, !DictationKeyRecorder.shared.isRecording else {
             Diagnostics.log("diktát", "start přeskočen: diktuje=\(isDictating) schůzka=\(isMeetingRecording) záznam klávesy=\(DictationKeyRecorder.shared.isRecording)")

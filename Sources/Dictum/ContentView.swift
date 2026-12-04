@@ -311,7 +311,7 @@ struct SetupCard: View {
 
     var body: some View {
         let permissions = model.permissions
-        let calendarOK = model.systemCalendarAllowed || model.outlookConnected || model.account != nil
+        let calendarOK = model.systemCalendarAllowed || model.outlookConnected
         let done = permissions.filter(\.granted).count + (model.modelReady ? 1 : 0) + (calendarOK ? 1 : 0)
         let total = permissions.count + 2
 

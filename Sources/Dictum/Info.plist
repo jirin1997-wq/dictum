@@ -10,8 +10,23 @@
 	<string>1.1</string>
 	<key>CFBundleVersion</key>
 	<string>1.1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.jirinovak.dictum.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>dictum</string>
+			</array>
+		</dict>
+	</array>
 	<key>DictumFeedbackEndpoint</key>
 	<string>jirin1997-wq/dictum-feedback</string>
+	<key>DictumSupabaseKey</key>
+	<string>sb_publishable_QaYb3P-OarsOLTU7Yplvew_Z2useICI</string>
+	<key>DictumSupabaseURL</key>
+	<string>https://okyspwqmjqnracovovzb.supabase.co</string>
 	<key>DictumUpdateRepo</key>
 	<string>jirin1997-wq/dictum</string>
 	<key>LSUIElement</key>
