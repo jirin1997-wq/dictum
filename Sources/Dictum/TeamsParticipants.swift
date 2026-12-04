@@ -40,7 +40,9 @@ enum TeamsParticipants {
 
     /// Names of the other participants of the open call, in the order they are found. Empty when there
     /// is no call window, no Accessibility permission, or Teams exposes nothing.
-    static func names(excluding me: String? = NSFullUserName()) -> [String] {
+    /// `calendarSubjects`: subjects of the calendar events running now, so a scheduled meeting named like a person is
+    /// still taken for the meeting heading.
+    static func names(excluding me: String? = NSFullUserName(), calendarSubjects: [String] = []) -> [String] {
         // The windows TeamsDetector judged to be the call at its last check (5 s): in new Teams the compact view and
         // the meeting's own window "NAME | Org | e-mail" (full gallery), in classic Teams the window with a meeting prefix.
         guard AXIsProcessTrusted() else { return [] }
@@ -51,8 +53,9 @@ enum TeamsParticipants {
             var budget = 4_000
             collect(window, depth: 0, budget: &budget, found: &found, seen: &seen)
         }
-        // A heading with the meeting name ("FoD Teasery") reads like a name; it is not a person.
-        return found.filter { !isSamePerson($0, me) && !isSamePerson($0, meeting) }
+        // A heading with the meeting name ("FoD Teasery") reads like a name; it is not a person. A 1:1 call is named
+        // after the other person, who stays (TeamsCall.personTitle).
+        return TeamsCall.filterNames(found, me: me, meeting: meeting, calendarSubjects: calendarSubjects)
     }
 
     /// Walks the window's accessibility tree, bounded in depth and in the number of elements.

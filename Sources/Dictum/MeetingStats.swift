@@ -26,26 +26,59 @@ struct MeetingRecord: Equatable {
     static let secondsPerWord = 0.4
     /// Longest stretch one line is credited with: a pause before the next line is silence, not speech.
     static let lineCap: TimeInterval = 30
+    /// A line is credited at most this many times the time its words take, plus `slackSeconds`: a two-word "Ostatní"
+    /// fragment between lines 20 s apart was credited 20 s (2026-12-04: short fragments got 3 to 5 times their speech,
+    /// and the credited time ran past the meeting's length).
+    static let wordsFactor = 1.5
+    static let slackSeconds: TimeInterval = 1
 
-    /// A line is credited until the next line starts (at most `lineCap`); the last line by its words.
-    /// The meeting lasts until the end of its latest line. Pure, so the self-test can check it.
+    /// Speaking time per line: until the next line starts, but at most 1.5 × (plus 1 s) the time its words take and
+    /// at most `lineCap`; by its words alone when the next line does not start later or there is none. The total is
+    /// never more than the meeting lasts (the end of its latest line). Pure, so the self-test can check it.
     static func digest(_ markdown: String) -> Digest {
         var lines: [(speaker: String, time: TimeInterval, words: Int)] = []
         for raw in markdown.split(separator: "\n", omittingEmptySubsequences: true) {
             if let line = parseLine(raw) { lines.append(line) }
         }
+        return credited(lines)
+    }
+
+    /// `digest` of lines already parsed: speaker, start in seconds, word count, in transcript order.
+    static func credited(_ lines: [(speaker: String, time: TimeInterval, words: Int)]) -> Digest {
         var result = Digest()
         for (index, line) in lines.enumerated() {
             let spoken = min(Double(line.words) * secondsPerWord, lineCap)
             var seconds = spoken
             if index + 1 < lines.count {
                 let gap = lines[index + 1].time - line.time
-                if gap > 0 { seconds = min(gap, lineCap) }
+                seconds = min(gap > 0 ? gap : spoken, spoken * wordsFactor + slackSeconds, lineCap)
             }
             result.speaking[line.speaker, default: 0] += seconds
             result.duration = max(result.duration, line.time + spoken)
         }
+        // Lines of two channels can overlap: the credited time is scaled down to the meeting's length.
+        let total = result.speaking.values.reduce(0, +)
+        if total > result.duration, total > 0 {
+            let scale = result.duration / total
+            result.speaking = result.speaking.mapValues { $0 * scale }
+        }
         return result
+    }
+
+    /// Share of the speech per speaker (0…1) for transcript lines as the meeting view holds them: speaker, clock
+    /// ("mm:ss" or "h:mm:ss") and text. The same measure as the Overview (`credited`), so the two never disagree.
+    static func speechShares(_ lines: [(speaker: String, clock: String, text: String)]) -> [String: Double] {
+        let parsed = lines.map { line -> (speaker: String, time: TimeInterval, words: Int) in
+            let parts = line.clock.split(separator: ":")
+            let time = parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+                ? parts.reduce(0.0) { $0 * 60 + (Double($1) ?? 0) } : 0
+            let words = line.text.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).count
+            return (line.speaker, time, words)
+        }
+        let speaking = credited(parsed).speaking
+        let total = speaking.values.reduce(0, +)
+        guard total > 0 else { return [:] }
+        return speaking.mapValues { $0 / total }
     }
 
     /// One transcript line without a regex (hundreds of files are read): speaker, start in seconds, word count.
@@ -111,8 +144,6 @@ struct MeetingStats: Equatable {
     /// Most frequent people, at most `peopleLimit`, and how many distinct people there were in all.
     var people: [Person] = []
     var peopleCount = 0
-    /// Meetings per weekday, Monday first.
-    var weekdays: [Int] = Array(repeating: 0, count: 7)
     /// Meetings and recorded seconds per day, keyed yyyy-MM-dd.
     var dayCounts: [String: Int] = [:]
     var daySeconds: [String: TimeInterval] = [:]
@@ -123,10 +154,39 @@ struct MeetingStats: Equatable {
     /// Share of the user's speech in all speech, nil before any line was spoken.
     var myShare: Double? { speakingSeconds > 0 ? mySeconds / speakingSeconds : nil }
 
-    /// Weekday with the most meetings (0 = Monday), nil without meetings.
-    var busiestWeekday: Int? {
-        guard let top = weekdays.max(), top > 0 else { return nil }
-        return weekdays.firstIndex(of: top)
+    /// Meetings, recorded time and days with a meeting on one weekday.
+    struct Weekday: Equatable {
+        var count = 0
+        var seconds: TimeInterval = 0
+        var days = 0
+    }
+
+    /// Totals per weekday (0 = Monday) over the days from `sinceKey` on: the days card passes its grid's first day,
+    /// so both cards cover the same weeks. Built from the Gregorian day keys, so it follows their time zone and not
+    /// the system calendar. Until 2026-12-04 the card counted meetings over all time: a 1-minute fragment weighed as
+    /// much as a 90-minute call, and one day with 9 short recordings made its weekday the "most frequent".
+    func weekdayTotals(since sinceKey: String = "", timeZone: TimeZone = .current) -> [Weekday] {
+        var result = Array(repeating: Weekday(), count: 7)
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = timeZone
+        let formatter = Self.dayKeyFormatter(timeZone: timeZone)
+        for (key, count) in dayCounts where key >= sinceKey {
+            guard let date = formatter.date(from: key) else { continue }
+            let index = (gregorian.component(.weekday, from: date) + 5) % 7
+            result[index].count += count
+            result[index].seconds += daySeconds[key] ?? 0
+            result[index].days += 1
+        }
+        return result
+    }
+
+    /// The weekday with the most recorded time; a tie goes to more meetings, then to the earlier weekday. Nil without
+    /// meetings.
+    static func busiestWeekday(_ totals: [Weekday]) -> Int? {
+        guard let best = totals.indices.max(by: { a, b in
+            (totals[a].seconds, totals[a].count, b) < (totals[b].seconds, totals[b].count, a)
+        }), totals[best].count > 0 else { return nil }
+        return best
     }
 
     static let peopleLimit = 6
@@ -186,7 +246,7 @@ struct MeetingStats: Equatable {
         var stats = MeetingStats()
         let records = records.filter { $0.duration >= minimumSeconds }
         guard !records.isEmpty else { return stats }
-        // `calendar` is kept for the weekday; day keys are always Gregorian.
+        // `calendar` gives the time zone; day keys are always Gregorian.
         let keyFormatter = dayKeyFormatter(timeZone: calendar.timeZone)
         let weekAgo = now.addingTimeInterval(-7 * 86_400)
         let twoWeeksAgo = now.addingTimeInterval(-14 * 86_400)
@@ -227,8 +287,6 @@ struct MeetingStats: Equatable {
             }
             for key in inMeeting { personMeetings[key, default: 0] += 1 }
 
-            let weekday = (calendar.component(.weekday, from: record.start) + 5) % 7
-            stats.weekdays[weekday] += 1
             let key = keyFormatter.string(from: record.start)
             stats.dayCounts[key, default: 0] += 1
             stats.daySeconds[key, default: 0] += record.duration

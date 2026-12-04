@@ -560,7 +560,15 @@ final class Notetaker {
     private(set) var lastSpeechAt: Date?
 
     /// Label of the remote side when no voice is known.
-    private var remoteLabel: String { participants.count == 1 ? participants[0] : "Ostatní" }
+    private var remoteLabel: String { oneToOnePerson ?? (participants.count == 1 ? participants[0] : "Ostatní") }
+
+    /// The other person when this is a 1:1 call (one other participant): every remote voice is then that person unless
+    /// it is clearly another saved person (TeamsCall). The call window's title is not asked here: AppModel.callPeople
+    /// already put a call named after a person into the participants, and `meetingTitle` may be a calendar subject
+    /// (a scheduled group meeting named after someone is no 1:1 call).
+    private var oneToOnePerson: String? {
+        TeamsCall.oneToOnePerson(participants: participants, title: nil, owner: NSFullUserName())
+    }
 
     /// Voices heard so far in this meeting, shared by the microphone and the other side of the call.
     private let liveVoices = LiveVoices()
@@ -648,7 +656,9 @@ final class Notetaker {
         }
         if source == .system {
             let first = participants.count == 1 ? participants[0] : nil
-            let label = liveVoices.label(for: embedding, prefix: "Host", first: first, named: SpeakerProfile.load())
+            // A 1:1 call: no "Host N" numbering, the other person unless a saved person clearly speaks.
+            let label = oneToOnePerson.map { TeamsCall.liveLabel(for: embedding, person: $0, profiles: SpeakerProfile.load()) }
+                ?? liveVoices.label(for: embedding, prefix: "Host", first: first, named: SpeakerProfile.load())
             lastRemoteLabel = label
             if ProcessInfo.processInfo.environment["DICTUM_EVAL"] != nil {
                 let parts = result.seconds.map { String(format: "%@=%.1fs", $0.key, $0.value) }.sorted()
@@ -796,7 +806,8 @@ final class Notetaker {
 
         let named = SpeakerProfile.load()
         // The other side first: its voices tell which microphone voice is only the loudspeakers.
-        let systemPart = !systemHasSound ? RefinedSource() : await refinedSource(sessionSystem, source: .system, profile: nil, named: named)
+        let systemPart = !systemHasSound ? RefinedSource()
+            : await refinedSource(sessionSystem, source: .system, profile: nil, named: named, user: profile)
         if abortRefine { refineAborted = true; return false }
         // A remote voice that is the user (their own voice played back) is no reason to drop the user's turns.
         let micPart = await refinedSource(sessionMic, source: .mic, profile: profile, named: named,
@@ -872,7 +883,7 @@ final class Notetaker {
     static let confidentSimilarity: Float = 0.7
 
     private func refinedSource(_ samples: [Float], source: Source, profile: VoiceProfile?, named: [SpeakerProfile],
-                               remote: [[Float]] = [], micOnly: Bool = false) async -> RefinedSource {
+                               remote: [[Float]] = [], micOnly: Bool = false, user: VoiceProfile? = nil) async -> RefinedSource {
         var output = RefinedSource()
         guard samples.count >= minSamples else { return output }
         let diarizer = self.diarizer
@@ -956,6 +967,16 @@ final class Notetaker {
         // Remote speech the clustering gave to no voice: a person's name only when one remote voice spoke at all.
         let remoteVoices = (clustering?.seconds ?? [:]).values.filter { $0 >= Self.soleVoiceSeconds }.count
         let unassigned = remoteVoices <= 1 ? (sole?.name ?? (participants.count == 1 ? participants[0] : "Ostatní")) : "Ostatní"
+        // A 1:1 call: every remote voice is the other person unless it is clearly another saved person, also the
+        // clusters split off that person's voice and those weakly like somebody else. Remote speech without a voice
+        // stays "Ostatní" here, so the cleanup still drops its junk lines; AppModel names it after the cleanup.
+        var oneToOne: [String: String] = [:]
+        if source == .system, let person = oneToOnePerson {
+            oneToOne = Self.oneToOneClusters(seconds: clustering?.seconds ?? [:], embeddings: embeddings, person: person,
+                                             named: named, user: user)
+            let renamed = oneToOne.filter { $0.value == person }.count
+            Diagnostics.log("mluvčí", "1:1 \(person): shluků \(embeddings.count), z toho přejmenováno \(renamed)")
+        }
 
         var numbered: [String: String] = [:]
         func number(_ key: String) -> String {
@@ -1008,7 +1029,7 @@ final class Notetaker {
             var speaker: String
             if source == .system {
                 speaker = unit.cluster.map { cluster in
-                    clusterKnown[cluster] ?? (cluster == sole?.cluster ? sole?.name : nil) ?? number(cluster)
+                    oneToOne[cluster] ?? clusterKnown[cluster] ?? (cluster == sole?.cluster ? sole?.name : nil) ?? number(cluster)
                 } ?? unassigned
             } else if let profile {
                 let similarity = own.map { cosine(profile.embedding, $0) }
@@ -1097,6 +1118,8 @@ final class Notetaker {
             let label: String
             if clusterIsMe[cluster] == true || loneVoiceIsMe {
                 label = "Já"
+            } else if let name = oneToOne[cluster] {
+                label = name
             } else if let known = clusterKnown[cluster] {
                 label = known
             } else if cluster == sole?.cluster, let name = sole?.name {
@@ -1135,6 +1158,12 @@ final class Notetaker {
         let share = largest.value / unknown.values.reduce(0, +)
         guard unknown.count == 1 || share >= soleDominance else { return nil }
         return (largest.key, free[0])
+    }
+
+    /// Labels of the remote clusters of a 1:1 call (`TeamsCall.oneToOneLabels`), from the clustering's seconds and voices.
+    nonisolated static func oneToOneClusters(seconds: [String: Double], embeddings: [String: [Float]], person: String,
+                                             named: [SpeakerProfile], user: VoiceProfile?) -> [String: String] {
+        TeamsCall.oneToOneLabels(seconds: seconds, embeddings: embeddings, person: person, profiles: named, user: user?.embedding)
     }
 
     /// The cluster with the most speech among `clusters` that is not a known person, or nil when there is none.

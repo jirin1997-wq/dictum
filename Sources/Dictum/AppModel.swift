@@ -359,6 +359,9 @@ final class AppModel: ObservableObject {
     /// Adds a person, or refines the voice of an existing person with the same name (case and diacritics
     /// ignored: Teams writes "Horakova", the user "Horáková"). `meeting` is remembered so it never teaches twice.
     private func addOrUpdateSpeaker(name: String, embedding: [Float], seconds: Double, meeting: String? = nil) {
+        // A generic label ("Host 2") or the user is never a saved person: such a voice blocked the real person's
+        // (2026-12-03, "Host 2" was a copy of a named voice and their margin was 0).
+        guard !Self.isUnsavableName(name) else { return }
         var list = SpeakerProfile.load()
         SpeakerLearning.backup()
         if let index = list.firstIndex(where: { SpeakerLearning.sameName($0.name, name) }) {
@@ -384,6 +387,12 @@ final class AppModel: ObservableObject {
         var others = profiles.filter { !SpeakerLearning.sameName($0.name, name) }.map { cosine($0.embedding, embedding) }
         if let user { others.append(cosine(user.embedding, embedding)) }
         return own >= 0.60 && own - (others.max() ?? -1) >= 0.15
+    }
+
+    /// Names never saved as a voice: generic labels ("Host 2", "Osoba 1", "Ostatní") and the user.
+    nonisolated static func isUnsavableName(_ name: String) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty || SpeakerNaming.isGeneric(clean) || isOwnerName(clean, owner: NSFullUserName())
     }
 
     /// True when a typed or picked name stands for the user: "Já", or the user's full name (`NSFullUserName`).
@@ -418,12 +427,16 @@ final class AppModel: ObservableObject {
         let sidecar = SpeakerSample.sidecarURL(for: url)
         var savedVoice = false
         var voiceMismatch = false
+        // Back to a generic label ("Host 2"): an undo of a name, which changes the transcript only, never a saved voice.
+        let generic = SpeakerNaming.isGeneric(clean)
         if let data = try? Data(contentsOf: sidecar),
            var samples = try? JSONDecoder().decode([SpeakerSample].self, from: data),
            let index = samples.firstIndex(where: { $0.label == label }) {
             let sample = samples[index]
             let meeting = url.deletingPathExtension().lastPathComponent
-            if Self.mayLearnNamedVoice(sample.embedding, name: clean, profiles: SpeakerProfile.load(), user: voiceProfile) {
+            if generic {
+                // Nothing to save.
+            } else if Self.mayLearnNamedVoice(sample.embedding, name: clean, profiles: SpeakerProfile.load(), user: voiceProfile) {
                 addOrUpdateSpeaker(name: clean, embedding: sample.embedding, seconds: sample.seconds, meeting: meeting)
                 savedVoice = true
             } else {
@@ -437,7 +450,7 @@ final class AppModel: ObservableObject {
         // Without a voice sample the name only changes the transcript. Say so instead of failing silently.
         if voiceMismatch {
             lastError = L10n.f("Hlas nezní jako uložený hlas %@, uloží se jen přepis.", clean)
-        } else if !savedVoice {
+        } else if !savedVoice, !generic {
             lastError = L10n.t("U této schůzky není uložený vzorek hlasu. Uloží se jen přepis.")
         }
 
@@ -454,7 +467,7 @@ final class AppModel: ObservableObject {
             let renamed = Self.renamedSpeaker(in: summary, label: label, name: clean)
             if renamed != summary { try? renamed.write(to: summaryURL, atomically: true, encoding: .utf8) }
         }
-        Diagnostics.log("mluvčí", "pojmenován \(label) → \(clean), hlas \(savedVoice ? "uložen" : voiceMismatch ? "neodpovídá, neuložen" : "bez vzorku")")
+        Diagnostics.log("mluvčí", "pojmenován \(label) → \(clean), hlas \(savedVoice ? "uložen" : voiceMismatch ? "neodpovídá, neuložen" : generic ? "obecný štítek, neukládá se" : "bez vzorku")")
         loadSelected()
     }
 
@@ -484,15 +497,15 @@ final class AppModel: ObservableObject {
     }
 
     var unnamedSpeakers: [UnnamedSpeaker] {
-        let total = max(1, entries.reduce(0) { $0 + $1.text.count })
+        // Share of the speaking time, the measure of the named chips and the Overview (MeetingRecord.speechShares).
+        let shares = MeetingRecord.speechShares(entries.map { (speaker: $0.speaker, clock: $0.time, text: $0.text) })
         let groups = Dictionary(grouping: entries.filter { SpeakerNaming.isGeneric($0.speaker) }, by: \.speaker)
         return groups.map { label, lines in
-            let size = lines.reduce(0) { $0 + $1.text.count }
             let sample = lines.map(\.text).filter { !RuleSummarizer.isLooping($0) && !MeetingSummarizer.isFiller($0) }
                 .max { $0.count < $1.count } ?? lines.first?.text ?? ""
-            return UnnamedSpeaker(label: label, lines: lines.count, share: Double(size) / Double(total), sample: sample)
+            return UnnamedSpeaker(label: label, lines: lines.count, share: shares[label] ?? 0, sample: sample)
         }
-        .sorted { $0.share > $1.share }
+        .sorted { ($0.share, $1.label) > ($1.share, $0.label) }
     }
 
     /// Joins two speakers of the open meeting: every line of `label` gets `into`.
@@ -1204,6 +1217,7 @@ final class AppModel: ObservableObject {
         migrateTitleOrigins()
         repairPlaceholderTitles()
         fixNameSpellings()
+        cleanSpeakerProfilesOnce()
         // The cleanup first, then learning and naming read the cleaned files (both change the same files).
         improveAllTranscripts(auto: true) { [weak self] in self?.learnFromSavedMeetings() }
         offerLaunchAtLoginOnce()
@@ -1476,6 +1490,53 @@ final class AppModel: ObservableObject {
         Diagnostics.log("jména", "pravopis jmen: hlasy \(renamed.count), souhrny \(summaries)")
         UserDefaults.standard.set(true, forKey: key)
         if summaries > 0 { loadSelected() }
+    }
+
+    /// The one-time notice about voices kept as copies of one sample under unrelated names ("Táta" and a full name),
+    /// or nil when there are none: they score alike, so neither is recognised until one of them is deleted.
+    nonisolated static func sameSampleNotice(_ groups: [[String]]) -> String? {
+        let names = groups.filter { $0.count > 1 }.map { $0.joined(separator: " = ") }
+        guard !names.isEmpty else { return nil }
+        return L10n.f("Hlasy %@ jsou stejný vzorek, takže se nepoznají. Jeden z nich smaž v Nastavení → Lidé.", names.joined(separator: "; "))
+    }
+
+    /// Once (2026-12-04): saved voices named like a generic label ("Host 2") are removed, and copies of one sample
+    /// under one name written twice ("Jan Šebe", "Jan Šebek") become one (SpeakerLearning.cleanedProfiles). Copies
+    /// under unrelated names are kept and logged for the user. The voices are copied to `zalohy/` first.
+    func cleanSpeakerProfilesOnce() {
+        let key = "speakerProfilesCleanupV1"
+        let env = ProcessInfo.processInfo.environment
+        guard !UserDefaults.standard.bool(forKey: key),
+              ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil })
+        else { return }
+        let list = SpeakerProfile.load()
+        let outcome = SpeakerLearning.cleanedProfiles(list)
+        for names in outcome.unrelated {
+            Diagnostics.log("hlasy", "stejný vzorek pod různými jmény, ponecháno: \(names.joined(separator: " = "))")
+        }
+        // Copies under unrelated names block each other's recognition (margin 0): the user decides which one goes.
+        if let notice = Self.sameSampleNotice(outcome.unrelated) { lastError = notice }
+        if outcome.profiles != list {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd_HH-mm"
+            let folder = Notetaker.outputDirectory().deletingLastPathComponent()
+                .appendingPathComponent("zalohy", isDirectory: true)
+                .appendingPathComponent("\(formatter.string(from: Date()))-pred-cistenim-hlasu", isDirectory: true)
+            let manager = FileManager.default
+            try? manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            let target = folder.appendingPathComponent(SpeakerProfile.fileURL.lastPathComponent)
+            if !manager.fileExists(atPath: target.path) { try? manager.copyItem(at: SpeakerProfile.fileURL, to: target) }
+            // No backup, no change.
+            guard manager.fileExists(atPath: target.path) else {
+                Diagnostics.log("hlasy", "čištění hlasů odloženo: záloha se nepodařila")
+                return
+            }
+            SpeakerProfile.save(outcome.profiles)
+            speakerProfiles = outcome.profiles
+            Diagnostics.log("hlasy", "čištění hlasů: odstraněno \(outcome.removed.count) (\(outcome.removed.joined(separator: ", "))), záloha \(folder.lastPathComponent)")
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     /// Once after the update that keeps who named a meeting (2026-11-30): names typed by the user before are marked so,
@@ -2731,6 +2792,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// People of the open Teams call: the names in the call window, and the person the call is named after (a 1:1
+    /// call's window carries the other person's name, also when the recording was started by hand). A title equal to
+    /// the subject of a calendar event running now is a scheduled meeting, not a person.
+    private func callPeople(now: Date = Date()) -> [String] {
+        let subjects = calendarEvents.filter { $0.start.addingTimeInterval(-600) <= now && now < $0.end }.map(\.title)
+        let found = TeamsParticipants.names(calendarSubjects: subjects)
+        guard let title = TeamsDetector.currentMeeting,
+              let person = TeamsCall.personTitle(title, known: found + SpeakerProfile.load().map(\.name), calendarSubjects: subjects)
+        else { return found }
+        return Self.mergedPeople([person], found)
+    }
+
+    /// `known` followed by the names of `found` that are not in it yet (order, case and diacritics ignored).
+    nonisolated static func mergedPeople(_ known: [String], _ found: [String]) -> [String] {
+        var keys = Set(known.map(MeetingStats.personKey))
+        var result = known
+        for name in found where keys.insert(MeetingStats.personKey(name)).inserted { result.append(name) }
+        return result
+    }
+
     private func startMeeting(title: String? = nil, resumeOf: URL? = nil) {
         guard !isMeetingRecording, !isStartingMeeting else { return }
         guard requireAccount() else { return }
@@ -2787,7 +2868,8 @@ final class AppModel: ObservableObject {
                     MeetingTitles.save(.init(source: .calendar, original: title), for: url)
                 }
                 if let url = notetaker.currentFile {
-                    let people = TeamsParticipants.names()
+                    // Also for a start by hand: a 1:1 call window named after the other person gives that person.
+                    let people = callPeople()
                     TeamsParticipants.save(people, for: url)
                     notetaker.participants = people
                 }
@@ -2865,8 +2947,7 @@ final class AppModel: ObservableObject {
         resumeTarget = nil
         // Participants again at the end: people who joined later are added, the list only grows.
         if let url = notetaker.currentFile {
-            let known = TeamsParticipants.load(for: url)
-            let merged = known + TeamsParticipants.names().filter { !known.contains($0) }
+            let merged = Self.mergedPeople(TeamsParticipants.load(for: url), callPeople())
             TeamsParticipants.save(merged, for: url)
         }
         liveTimer?.invalidate()
@@ -3058,6 +3139,14 @@ final class AppModel: ObservableObject {
             }
             // The same cleanup saved meetings get (stock lines, short loudspeaker echoes); it logs what it changed.
             TranscriptCleanup.improve(url)
+            // A 1:1 call: the remote voices still unnamed ("Host N", "Ostatní") are the other person; a new person's
+            // voice is saved when it is clear enough (SpeakerLearning.newFromOneToOne).
+            // The title only for a meeting without participants, and never a calendar subject (TeamsCall.refineTitle).
+            let callTitle = TeamsCall.refineTitle(heading: title, fileTitle: MeetingTitles.fileTitle(of: url), origin: MeetingTitles.origin(of: url))
+            if let person = TeamsCall.oneToOnePerson(participants: TeamsParticipants.load(for: url), title: callTitle, owner: NSFullUserName()) {
+                Self.applyOneToOne(transcript: url, person: person)
+                if let learned = SpeakerLearning.learnOneToOne(fromTranscript: url, person: person) { speakerProfiles = learned }
+            }
             // Named people heard clearly in this meeting refine their saved voices (gated, see SpeakerLearning).
             if let learned = SpeakerLearning.learn(fromTranscript: url) { speakerProfiles = learned }
             refining.remove(url)
@@ -3083,6 +3172,20 @@ final class AppModel: ObservableObject {
                     self?.autoSummarizeIfNeeded(url)
                 }
             }
+        }
+    }
+
+    /// Names the remote labels of a refined 1:1 meeting after the other person (`TeamsCall.oneToOneRenames`).
+    static func applyOneToOne(transcript url: URL, person: String) {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let samples = (try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)))
+            .flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+        let renames = TeamsCall.oneToOneRenames(present: SpeakerUnify.labels(in: text), samples: samples, person: person,
+                                                profiles: SpeakerProfile.load(), user: VoiceProfile.load()?.embedding)
+        var done = 0
+        for rename in renames where SpeakerUnify.merge(rename.from, into: rename.into, transcript: url) { done += 1 }
+        if done > 0 {
+            Diagnostics.log("mluvčí", "1:1 \(person): přejmenováno štítků \(done) (\(renames.map { "\($0.from) → \($0.into)" }.joined(separator: ", ")))")
         }
     }
 
@@ -3265,7 +3368,7 @@ final class AppModel: ObservableObject {
             if now.timeIntervalSince(lastParticipantScan) >= 30, let url = notetaker.currentFile {
                 lastParticipantScan = now
                 let known = TeamsParticipants.load(for: url)
-                let merged = known + TeamsParticipants.names().filter { !known.contains($0) }
+                let merged = Self.mergedPeople(known, callPeople())
                 if merged.count != known.count {
                     TeamsParticipants.save(merged, for: url)
                     notetaker.participants = merged

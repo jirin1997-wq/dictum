@@ -44,6 +44,13 @@ else
     echo "Feedback token: missing (feedback stays in the outbox)"
 fi
 unset FEEDBACK_TOKEN
+# DICTUM_NO_SIGNIN=1 builds without the Supabase keys, so the sign-in gate stays off (AccountGate: no config).
+# For local builds while the sign-in providers are still being set up; releases always keep the keys.
+if [[ "${DICTUM_NO_SIGNIN:-}" == "1" ]]; then
+    /usr/libexec/PlistBuddy -c "Delete :DictumSupabaseURL" "$APP/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Delete :DictumSupabaseKey" "$APP/Contents/Info.plist" 2>/dev/null || true
+    echo "Sign-in: off (DICTUM_NO_SIGNIN=1)"
+fi
 
 # App icon for Finder and Launchpad: render 1024 px PNG, then build AppIcon.icns.
 ICON_PNG="build/icon-1024.png"

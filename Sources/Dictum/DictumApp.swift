@@ -57,6 +57,51 @@ struct DictumApp: App {
             }
             exit(0)
         }
+        // DICTUM_ONE_TO_ONE_PREVIEW=<meeting.md> prints what the 1:1 relabel of the refine would make of that meeting
+        // (its .orig copies when there are), saving nothing. Names are masked: only the label counts are printed.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_ONE_TO_ONE_PREVIEW"] {
+            let url = URL(fileURLWithPath: path)
+            let manager = FileManager.default
+            let transcript = manager.fileExists(atPath: path + ".orig") ? URL(fileURLWithPath: path + ".orig") : url
+            let sidecar = SpeakerSample.sidecarURL(for: url)
+            let samplesURL = manager.fileExists(atPath: sidecar.path + ".orig") ? URL(fileURLWithPath: sidecar.path + ".orig") : sidecar
+            let samples = (try? Data(contentsOf: samplesURL)).flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+            let text = (try? String(contentsOf: transcript, encoding: .utf8)) ?? ""
+            var counts: [String: Int] = [:]
+            for line in text.split(separator: "\n") {
+                if let match = String(line).firstMatch(of: MeetingMerge.linePattern) { counts[String(match.1), default: 0] += 1 }
+            }
+            let participants = TeamsParticipants.load(for: url)
+            let title = TeamsCall.refineTitle(heading: AppModel.headingTitle(of: url), fileTitle: MeetingTitles.fileTitle(of: url),
+                                              origin: MeetingTitles.origin(of: url))
+            // DICTUM_ONE_TO_ONE_PERSON=<name> treats the meeting as a 1:1 call with that person (a meeting saved before
+            // its participants were kept).
+            let person = ProcessInfo.processInfo.environment["DICTUM_ONE_TO_ONE_PERSON"]
+                ?? TeamsCall.oneToOnePerson(participants: participants, title: title, owner: NSFullUserName())
+            let mask = { (label: String) -> String in
+                if label == "Já" || SpeakerNaming.isGeneric(label) { return label }
+                return person.map { SpeakerLearning.sameName(label, $0) } == true ? "<osoba 1:1>" : "<jiné jméno>"
+            }
+            func masked(_ counts: [String: Int]) -> String {
+                var result: [String: Int] = [:]
+                for (label, count) in counts { result[mask(label), default: 0] += count }
+                return result.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            }
+            print("účastníci: \(participants.count), název je osoba: \(title.flatMap { TeamsCall.personTitle($0) } != nil), 1:1: \(person != nil)")
+            print("před: \(masked(counts))")
+            if let person {
+                let renames = TeamsCall.oneToOneRenames(present: Array(counts.keys), samples: samples, person: person,
+                                                        profiles: SpeakerProfile.load(), user: VoiceProfile.load()?.embedding)
+                var after = counts
+                for rename in renames {
+                    after[rename.into, default: 0] += after[rename.from] ?? 0
+                    after[rename.from] = nil
+                }
+                print("přejmenování: \(renames.map { "\(mask($0.from))→\(mask($0.into))" }.joined(separator: ", "))")
+                print("po: \(masked(after))")
+            }
+            exit(0)
+        }
         if let path = ProcessInfo.processInfo.environment["DICTUM_CLEANUP_PREVIEW"] {
             let url = URL(fileURLWithPath: path)
             let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""

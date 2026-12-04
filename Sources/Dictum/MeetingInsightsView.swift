@@ -230,39 +230,53 @@ struct MeetingInsightsPage: View {
 
     // MARK: - Bottom cards
 
-    /// Meetings per weekday as columns; the busiest day is the darkest.
+    /// Recorded hours per weekday as columns over the days card's twelve weeks; the weekday with the most time is the
+    /// darkest. Each bar says its hours; the meetings and the days with a meeting are in its tooltip.
     private func weekdayCard(_ stats: MeetingStats) -> some View {
         let labels = [L10n.t("Po"), L10n.t("Út"), L10n.t("St"), L10n.t("Čt"), L10n.t("Pá"), L10n.t("So"), L10n.t("Ne")]
         let names = [L10n.t("pondělí"), L10n.t("úterý"), L10n.t("středa"), L10n.t("čtvrtek"), L10n.t("pátek"), L10n.t("sobota"), L10n.t("neděle")]
-        let peak = max(stats.weekdays.max() ?? 1, 1)
-        let order = stats.weekdays.enumerated().sorted { ($0.element, $1.offset) > ($1.element, $0.offset) }.map(\.offset)
+        let sinceKey = HeatCalendar.keyFormatter.string(from: HeatCalendar.gridStart(now: now, weeks: weeks))
+        let totals = stats.weekdayTotals(since: sinceKey)
+        let peak = max(totals.map(\.seconds).max() ?? 0, 1)
+        let order = totals.indices.sorted { (totals[$0].seconds, $1) > (totals[$1].seconds, $0) }
         return OverviewKit.card {
-            OverviewKit.cardHeader(stats.busiestWeekday.map { names[$0].capitalized(with: Self.locale) } ?? "–",
-                                   caption: L10n.t("Nejčastější den"))
+            OverviewKit.cardHeader(MeetingStats.busiestWeekday(totals).map { names[$0].capitalized(with: Self.locale) } ?? "–",
+                                   caption: L10n.f("Nejvíc času na schůzkách · %d týdnů", weeks))
             GeometryReader { geo in
                 let barHeight = max(geo.size.height - 34, 10)
                 HStack(alignment: .bottom, spacing: 8) {
                     ForEach(0..<7, id: \.self) { day in
-                        let value = stats.weekdays[day]
+                        let total = totals[day]
                         let rank = order.firstIndex(of: day) ?? 6
                         VStack(spacing: 5) {
-                            Text(value > 0 ? "\(value)" : "")
+                            Text(total.count > 0 ? Self.barHours(total.seconds) : "")
                                 .font(.fig(11, .semibold))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                                 .frame(height: 12)
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(value > 0 ? OverviewKit.barFill(min(rank, 4)) : Color.secondary.opacity(0.16))
-                                .frame(height: value > 0 ? max(6, barHeight * CGFloat(value) / CGFloat(peak)) : 4)
+                                .fill(total.count > 0 ? OverviewKit.barFill(min(rank, 4)) : Color.secondary.opacity(0.16))
+                                .frame(height: total.count > 0 ? max(6, barHeight * CGFloat(total.seconds / peak)) : 4)
                             Text(labels[day])
                                 .font(.fig(11))
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .help(Self.meetingCount(value))
+                        .help(total.count > 0
+                              ? "\(names[day].capitalized(with: Self.locale)): \(Self.meetingCount(total.count)) · \(Self.duration(total.seconds)) · \(Self.plural(total.days, "den", "dny", "dní")) \(L10n.t("se schůzkou"))"
+                              : names[day].capitalized(with: Self.locale))
                     }
                 }
             }
         }
+    }
+
+    /// Hours on a weekday bar with one decimal: "8,5 h", "0,2 h"; English "8.5 h". Under 6 minutes, which would read
+    /// "0,0 h" or "0,1 h" beside a meeting, the minutes: "2 min".
+    static func barHours(_ seconds: TimeInterval) -> String {
+        if seconds < 360 { return "\(max(1, Int((seconds / 60).rounded()))) min" }
+        return (seconds / 3600).formatted(.number.precision(.fractionLength(1)).locale(locale)) + " h"
     }
 
     private func longestCard(_ stats: MeetingStats) -> some View {

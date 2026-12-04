@@ -895,9 +895,11 @@ struct HeatCalendar: View {
         .frame(minHeight: 170)
     }
 
+    /// Day keys as MeetingStats writes them: Gregorian whatever calendar the Mac is set to.
     static let keyFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter
     }()

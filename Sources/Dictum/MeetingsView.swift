@@ -1066,7 +1066,10 @@ struct MeetingsView: View {
         let labels = Array(Set(model.entries.map(\.speaker)))
             .filter { $0 != "Já" && !SpeakerNaming.isGeneric($0) }
             .sorted()
-        let mine = speechShare(of: "Já")
+        // Speaking time per speaker, the measure of the Overview (MeetingRecord.credited): characters gave long-winded
+        // speakers more than their time, and the two places showed different shares for one meeting.
+        let shares = MeetingRecord.speechShares(model.entries.map { (speaker: $0.speaker, clock: $0.time, text: $0.text) })
+        let mine = shares["Já"] ?? 0
         if (!labels.isEmpty || mine > 0) && !model.isMeetingRecording {
             let people = TeamsParticipants.load(for: meeting.url)
             let suggested = SpeakerNaming.suggestions(
@@ -1085,7 +1088,7 @@ struct MeetingsView: View {
                     ForEach(labels, id: \.self) { label in
                         speakerChip(label: label, people: people, suggestion: suggested[label],
                                     others: labels.filter { $0 != label } + unnamed,
-                                    share: speechShare(of: label))
+                                    share: shares[label] ?? 0)
                     }
                 }
                 // Same voice under two labels: one click joins them.
@@ -1109,13 +1112,6 @@ struct MeetingsView: View {
                 }
             }
         }
-    }
-
-    /// Share of the transcript's text said under `label` (0...1), counted like the unnamed speakers' share.
-    private func speechShare(of label: String) -> Double {
-        let total = model.entries.reduce(0) { $0 + $1.text.count }
-        guard total > 0 else { return 0 }
-        return Double(model.entries.filter { $0.speaker == label }.reduce(0) { $0 + $1.text.count }) / Double(total)
     }
 
     /// "Já" in the strip with the share of the speech; nothing to rename, so no menu.
@@ -1171,7 +1167,7 @@ struct MeetingsView: View {
                         Text(label)
                             .font(.fig(12, .semibold))
                             .foregroundStyle(tint)
-                        // Share of the speech, as on the unnamed chips above.
+                        // Share of the speaking time, as on the unnamed chips above (MeetingRecord.speechShares).
                         Text(L10n.f("%d %%", max(1, Int((share * 100).rounded()))))
                             .font(.fig(11))
                             .foregroundStyle(.secondary)

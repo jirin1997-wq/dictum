@@ -112,6 +112,146 @@ enum SpeakerLearning {
         return outcome.profiles
     }
 
+    // MARK: - The other person of a 1:1 call
+
+    /// A new saved voice from a 1:1 call needs this much speech of the person's main voice, this many lines, and this
+    /// share of the remote speech; it must not sound like anybody saved (`SpeakerProfile.nameThreshold`) or like the
+    /// user (`maxUserSimilarity`).
+    static let oneToOneMinSeconds: Double = 60
+    static let oneToOneMinShare: Double = 0.70
+    static let maxUserSimilarity: Float = 0.50
+
+    /// The voice of the other person of a 1:1 call as a new saved person, or nil when the person is saved already
+    /// (then `learn` refines the voice with its own gates) or a gate fails. `samples` are the meeting's voices after the
+    /// remote labels became the person's name; the remote speech is the person's and every "Host N".
+    static func newFromOneToOne(meeting: String, person: String, samples: [SpeakerSample], lines: [String: Int],
+                                profiles: [SpeakerProfile], user: VoiceProfile?) -> SpeakerProfile? {
+        guard !SpeakerNaming.isGeneric(person), person != "Já",
+              !profiles.contains(where: { sameName($0.name, person) }) else { return nil }
+        let own = samples.filter { sameName($0.label, person) }
+        guard let main = own.max(by: { $0.seconds < $1.seconds }), main.seconds >= oneToOneMinSeconds,
+              (lines.first { sameName($0.key, person) }?.value ?? 0) >= minLines else { return nil }
+        let remote = samples.filter { sameName($0.label, person) || $0.label.hasPrefix("Host ") }.reduce(0) { $0 + $1.seconds }
+        guard remote > 0, main.seconds / remote >= oneToOneMinShare else { return nil }
+        if profiles.contains(where: { $0.embedding.count == main.embedding.count && cosine($0.embedding, main.embedding) >= SpeakerProfile.nameThreshold }) {
+            return nil
+        }
+        if let user, user.embedding.count == main.embedding.count, cosine(user.embedding, main.embedding) >= maxUserSimilarity { return nil }
+        return SpeakerProfile(name: person, embedding: main.embedding, seconds: main.seconds, learnedFrom: [meeting])
+    }
+
+    /// Runs `newFromOneToOne` for a refined meeting on disk and saves the new voice (after a backup). Returns the new
+    /// profile list when a voice was added.
+    @discardableResult
+    static func learnOneToOne(fromTranscript url: URL, person: String) -> [SpeakerProfile]? {
+        guard let data = try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)),
+              let samples = try? JSONDecoder().decode([SpeakerSample].self, from: data),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var lines: [String: Int] = [:]
+        for line in text.split(separator: "\n") {
+            if let match = String(line).firstMatch(of: MeetingMerge.linePattern) { lines[String(match.1), default: 0] += 1 }
+        }
+        let meeting = url.deletingPathExtension().lastPathComponent
+        var profiles = SpeakerProfile.load()
+        guard let profile = newFromOneToOne(meeting: meeting, person: person, samples: samples, lines: lines,
+                                            profiles: profiles, user: VoiceProfile.load()) else { return nil }
+        backup()
+        profiles.append(profile)
+        SpeakerProfile.save(profiles)
+        Diagnostics.log("učení", "\(meeting) 1:1 nový hlas \(person), \(Int(profile.seconds)) s")
+        return profiles
+    }
+
+    // MARK: - Cleaning the saved voices
+
+    /// Two saved voices this alike with the same seconds were made from one sample (a person renamed after a typo
+    /// saved a second profile; "Host 2" was saved as a person on 2026-12-03). Such copies block each other: the margin
+    /// between them is 0, so neither is recognised any more.
+    static let copySimilarity: Float = 0.999
+
+    struct Cleanup: Equatable {
+        var profiles: [SpeakerProfile]
+        /// Names removed: generic labels, and copies folded into another name.
+        var removed: [String] = []
+        /// Copies of one sample under unrelated names ("Táta" and a full name): kept, for the user to decide.
+        var unrelated: [[String]] = []
+    }
+
+    /// The saved voices without generic names ("Host 2", "Osoba 1", "Ostatní"), with copies of one sample collapsed when
+    /// their names are one name (same, a prefix, a typo): the longer name stays, with the voice of the copy used last
+    /// (newest meeting it learned from, then most speech). Copies with unrelated names are all kept and reported.
+    static func cleanedProfiles(_ list: [SpeakerProfile]) -> Cleanup {
+        var result = Cleanup(profiles: [])
+        let named = list.filter { profile in
+            if SpeakerNaming.isGeneric(profile.name) { result.removed.append(profile.name); return false }
+            return true
+        }
+        // Groups of copies, in the order of the list.
+        var group = Array(named.indices)
+        func root(_ i: Int) -> Int { group[i] == i ? i : root(group[i]) }
+        for i in named.indices {
+            for j in named.indices where j > i {
+                let a = named[i], b = named[j]
+                guard a.embedding.count == b.embedding.count, abs(a.seconds - b.seconds) < 0.01,
+                      cosine(a.embedding, b.embedding) >= copySimilarity else { continue }
+                group[root(j)] = root(i)
+            }
+        }
+        var done = Set<Int>()
+        for i in named.indices where !done.contains(root(i)) {
+            done.insert(root(i))
+            let members = named.indices.filter { root($0) == root(i) }.map { named[$0] }
+            // The copy used last first: it carries the voice that stays.
+            let ordered = members.sorted { a, b in
+                ((a.learnedFrom ?? []).max() ?? "", a.seconds) > ((b.learnedFrom ?? []).max() ?? "", b.seconds)
+            }
+            var kept: [SpeakerProfile] = []
+            for profile in ordered {
+                if let index = kept.firstIndex(where: { sameOrTypo($0.name, profile.name) }) {
+                    let previous = kept[index].name
+                    if profile.name.count > previous.count {
+                        kept[index].name = profile.name
+                        result.removed.append(previous)
+                    } else {
+                        result.removed.append(profile.name)
+                    }
+                    let learned = Array(Set((kept[index].learnedFrom ?? []) + (profile.learnedFrom ?? []))).sorted()
+                    kept[index].learnedFrom = learned.isEmpty ? nil : learned
+                } else {
+                    kept.append(profile)
+                }
+            }
+            if kept.count > 1 { result.unrelated.append(kept.map(\.name)) }
+            // Back in the order of the list, so the Settings → Lidé list does not jump.
+            result.profiles += kept
+        }
+        let order = Dictionary(named.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        result.profiles.sort { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
+        return result
+    }
+
+    /// One name written twice: the same without case and diacritics, one the start of the other ("Jan Šebe",
+    /// "Jan Šebek"), or a typo of at most two letters in names of six letters and more.
+    static func sameOrTypo(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).trimmingCharacters(in: .whitespaces))
+        let y = Array(b.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).trimmingCharacters(in: .whitespaces))
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        if x == y { return true }
+        let (short, long) = x.count <= y.count ? (x, y) : (y, x)
+        if short.count >= 3, Array(long.prefix(short.count)) == short { return true }
+        guard short.count >= 6, long.count - short.count <= 2 else { return false }
+        // Edit distance, one row at a time.
+        var previous = Array(0...long.count)
+        for (i, c) in short.enumerated() {
+            var current = [i + 1]
+            for (j, d) in long.enumerated() {
+                current.append(min(previous[j + 1] + 1, current[j] + 1, previous[j] + (c == d ? 0 : 1)))
+            }
+            previous = current
+        }
+        return previous[long.count] <= 2
+    }
+
     // MARK: - Naming older meetings
 
     /// Voices of the other side left as "Host N" in a saved meeting that are clearly a saved person, with the same

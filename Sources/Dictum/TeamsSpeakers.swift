@@ -139,7 +139,11 @@ enum TeamsSpeakers {
             result.callFound = true
             var budget = 2_500
             let tree = node(window, depth: 0, budget: &budget)
-            let found = tiles(in: tree).filter { !TeamsParticipants.isSamePerson($0.name, meeting) }
+            let all = tiles(in: tree)
+            // A 1:1 call is named after the other person: that tile is a person, not the meeting heading. The tiles
+            // are the known people ("Krejčí, Tomáš" is a person when such a tile is there).
+            let titleIsPerson = meeting.flatMap { TeamsCall.personTitle($0, known: all.map(\.name)) } != nil
+            let found = all.filter { titleIsPerson || !TeamsParticipants.isSamePerson($0.name, meeting) }
             names += found.map(\.name)
             speaking += found.filter(\.speaking).map(\.name)
             // Dump only once the call tiles are on screen: the pre-join screen tells nothing about speakers.

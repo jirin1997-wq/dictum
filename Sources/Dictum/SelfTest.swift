@@ -84,6 +84,8 @@ enum SelfTest {
         cleanupRules()
         feedbackRules()
         meetingStatsRules()
+        oneToOneCalls()
+        profileCleanup()
         recordingSpool()
         performanceLine()
         callEndTimelines()
@@ -2740,14 +2742,34 @@ enum SelfTest {
         **Osoba 2** _01:00_: Jo.
         """
         let digest = MeetingRecord.digest(md)
-        check(near(digest.speaking["Já"] ?? 0, 40) && near(digest.speaking["Roman Bílý"] ?? 0, 5),
-              "a line is credited until the next one starts, at most 30 s")
+        // Já: 3 words (1.2 s) before a 10 s gap get 2.8 s, 4 words before a 45 s gap 3.4 s; Roman: 1 word, 1.6 s.
+        check(near(digest.speaking["Já"] ?? 0, 6.2) && near(digest.speaking["Roman Bílý"] ?? 0, 1.6),
+              "a line is credited until the next one starts, at most 1.5 × its words plus 1 s")
         check(near(digest.speaking["Osoba 2"] ?? 0, 0.4) && near(digest.duration, 60.4),
               "the last line counts by its words and ends the meeting")
         check(MeetingRecord.parseLine("**Já** _123:05_: Dlouhá schůzka.")?.time == 7385, "minutes over 99 are read")
         check(MeetingRecord.parseLine("# Weekly · 1. 12. 2026") == nil && MeetingRecord.parseLine("**tučně** v textu") == nil,
               "a heading or bold text is not a transcript line")
         check(MeetingRecord.digest("").duration == 0, "an empty transcript has no length")
+        // Microphone and call lines interleave out of order: the credited time never runs past the meeting.
+        let words = Array(repeating: "slovo", count: 30).joined(separator: " ")
+        let interleaved = (0..<20).map { i in
+            "**\(i % 2 == 0 ? "Já" : "Petra Malá")** _00:\(String(format: "%02d", i % 2 == 0 ? i : i - 3))_: \(words)"
+        }.joined(separator: "\n\n")
+        let mixed = MeetingRecord.digest(interleaved)
+        check(mixed.speaking.values.reduce(0, +) <= mixed.duration + 1e-6, "interleaved channels never credit more than the meeting lasts")
+        let fragment = MeetingRecord.digest("""
+        **Roman Bílý** _00:00_: \(Array(repeating: "slovo", count: 50).joined(separator: " "))
+
+        **Ostatní** _00:20_: Jo jo.
+
+        **Já** _00:40_: Dobře, díky.
+        """)
+        check((fragment.speaking["Ostatní"] ?? 0) <= 2.2 + 1e-6 && near(fragment.speaking["Roman Bílý"] ?? 0, 20),
+              "a two-word fragment between lines 20 s apart is not inflated to 20 s")
+        let shares = MeetingRecord.speechShares([(speaker: "Já", clock: "00:00", text: "a b c d"), (speaker: "Roman Bílý", clock: "00:10", text: "x y")])
+        check(near(shares["Já"] ?? 0, 3.4 / 4.2) && near(shares.values.reduce(0, +), 1),
+              "the speaker chips use the same speaking time as the Overview")
 
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
@@ -2782,7 +2804,33 @@ enum SelfTest {
         check(stats.people.first?.meetings == 2 && near(stats.people.first?.seconds ?? 0, 1300),
               "a participant and a speaker of the same name are one person in one meeting")
         check(stats.people.dropFirst().first?.meetings == 2, "spellings with and without diacritics are one person")
-        check(stats.weekdays == [1, 2, 1, 0, 0, 0, 0] && stats.busiestWeekday == 1, "meetings per weekday, Monday first")
+        let weekdays = stats.weekdayTotals(timeZone: utc.timeZone)
+        check(weekdays.map(\.count) == [1, 2, 1, 0, 0, 0, 0] && weekdays.map(\.seconds) == [3600, 7200, 600, 0, 0, 0, 0]
+              && weekdays.map(\.days) == [1, 2, 1, 0, 0, 0, 0] && MeetingStats.busiestWeekday(weekdays) == 1,
+              "meetings, recorded time and meeting days per weekday, Monday first")
+        let recent = stats.weekdayTotals(since: "2026-11-23", timeZone: utc.timeZone)
+        check(recent[1].count == 1 && near(recent[1].seconds, 1800) && MeetingStats.busiestWeekday(recent) == 0,
+              "the weekday card covers the days card's window only")
+        let timeOverCount = MeetingStats.compute(from: [
+            MeetingRecord(url: url("t1"), title: nil, start: at(30, 11, 9), duration: 3600, speaking: [:]),
+            MeetingRecord(url: url("t2"), title: nil, start: at(3, 12, 9), duration: 300, speaking: [:]),
+            MeetingRecord(url: url("t3"), title: nil, start: at(3, 12, 10), duration: 300, speaking: [:]),
+            MeetingRecord(url: url("t4"), title: nil, start: at(26, 11, 11), duration: 300, speaking: [:])
+        ], owner: "", now: at(4, 12, 12), calendar: utc).weekdayTotals(timeZone: utc.timeZone)
+        check(timeOverCount[3].count == 3 && timeOverCount[3].days == 2 && MeetingStats.busiestWeekday(timeOverCount) == 0,
+              "the busiest weekday has the most time, not the most meetings")
+        var tie = Array(repeating: MeetingStats.Weekday(), count: 7)
+        tie[2] = .init(count: 1, seconds: 600, days: 1)
+        tie[4] = .init(count: 2, seconds: 600, days: 1)
+        check(MeetingStats.busiestWeekday(tie) == 4, "equal time: more meetings win")
+        tie[4].count = 1
+        check(MeetingStats.busiestWeekday(tie) == 2, "equal everything: the earlier weekday wins")
+        var prague = Calendar(identifier: .gregorian)
+        prague.timeZone = TimeZone(identifier: "Europe/Prague")!
+        let lateMonday = utc.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 23, minute: 30))!
+        let night = MeetingStats.compute(from: [MeetingRecord(url: url("n"), title: nil, start: lateMonday, duration: 600, speaking: [:])],
+                                         owner: "", now: at(4, 12, 12), calendar: prague)
+        check(night.weekdayTotals(timeZone: prague.timeZone)[1].count == 1, "the weekday follows the time zone of the day keys")
         check(stats.busiestDay?.key == "2026-11-17", "the busiest day breaks a tie by recorded time")
         check(stats.longest?.url == url("c"), "the longest meeting")
         check(stats.series?.count == 2 && stats.series?.latest == url("b") && near(stats.series?.averageSeconds ?? 0, 2700),
@@ -2791,7 +2839,8 @@ enum SelfTest {
               "name order, diacritics and a guest suffix do not split a person")
 
         let empty = MeetingStats.compute(from: [], owner: "Jiří Novák")
-        check(empty.count == 0 && empty.myShare == nil && empty.people.isEmpty && empty.series == nil && empty.busiestWeekday == nil,
+        check(empty.count == 0 && empty.myShare == nil && empty.people.isEmpty && empty.series == nil
+              && MeetingStats.busiestWeekday(empty.weekdayTotals()) == nil && empty.weekdayTotals().allSatisfy { $0.count == 0 },
               "no meetings give an empty overview")
         let quiet = MeetingStats.compute(from: [records[2]].map {
             MeetingRecord(url: $0.url, title: "Jednou", start: $0.start, duration: $0.duration, speaking: [:])
@@ -2801,7 +2850,7 @@ enum SelfTest {
         // A test start of one line and no length is not a meeting: it changes no number.
         let stub = MeetingRecord(url: url("stub"), title: "Weekly CRM", start: at(2, 12, 9), duration: 0, speaking: ["Já": 0.4])
         let withStub = MeetingStats.compute(from: records + [stub], owner: "Jiří Novák", now: at(3, 12, 12), calendar: utc)
-        check(withStub.count == 4 && near(withStub.averageSeconds, 2850) && withStub.weekdays == stats.weekdays
+        check(withStub.count == 4 && near(withStub.averageSeconds, 2850) && withStub.weekdayTotals(timeZone: utc.timeZone) == weekdays
               && withStub.lastWeekCount == 2 && withStub.series?.count == 2,
               "a recording under a minute is left out of the count, the average, the weekdays and the series")
         check(MeetingStats.compute(from: [stub], owner: "").count == 0, "only stub recordings give the empty overview")
@@ -2822,7 +2871,7 @@ enum SelfTest {
         var buddhist = Calendar(identifier: .buddhist)
         buddhist.timeZone = utc.timeZone
         let buddhistStats = MeetingStats.compute(from: records, owner: "Jiří Novák", now: at(3, 12, 12), calendar: buddhist)
-        check(buddhistStats.dayCounts.keys.sorted() == stats.dayCounts.keys.sorted() && buddhistStats.weekdays == stats.weekdays,
+        check(buddhistStats.dayCounts.keys.sorted() == stats.dayCounts.keys.sorted() && buddhistStats.weekdayTotals(timeZone: utc.timeZone) == weekdays,
               "day keys are Gregorian whatever the system calendar")
 
         check(MeetingInsightsPage.duration(5400) == "1 h 30 min" && MeetingInsightsPage.duration(2400) == "40 min"
@@ -2830,6 +2879,12 @@ enum SelfTest {
               "meeting time reads as hours and minutes")
         let previous = UserDefaults.standard.string(forKey: "appLanguage")
         UserDefaults.standard.set("cs", forKey: "appLanguage")
+        check(MeetingInsightsPage.barHours(720) == "0,2 h" && MeetingInsightsPage.barHours(30_600) == "8,5 h", "weekday bars in hours, Czech")
+        check(MeetingInsightsPage.barHours(60) == "1 min" && MeetingInsightsPage.barHours(150) == "3 min" && MeetingInsightsPage.barHours(360) == "0,1 h",
+              "a weekday with only a short meeting shows minutes, not 0,0 h")
+        check(HeatCalendar.keyFormatter.calendar.identifier == .gregorian
+              && HeatCalendar.keyFormatter.string(from: Date(timeIntervalSince1970: 1_796_342_400)).hasPrefix("2026-"),
+              "the grid's day keys are Gregorian like the meeting days")
         check(MeetingInsightsPage.meetingCount(1) == "1 schůzka" && MeetingInsightsPage.meetingCount(3) == "3 schůzky"
               && MeetingInsightsPage.meetingCount(5) == "5 schůzek", "Czech plural of meetings")
         check(MeetingInsightsPage.pluralWord(1, "schůzka", "schůzky", "schůzek") == "schůzka"
@@ -2838,6 +2893,7 @@ enum SelfTest {
         UserDefaults.standard.set("en", forKey: "appLanguage")
         check(MeetingInsightsPage.pluralWord(1, "schůzka", "schůzky", "schůzek") == "meeting"
               && MeetingInsightsPage.pluralWord(3, "schůzka", "schůzky", "schůzek") == "meetings", "English caption under the count")
+        check(MeetingInsightsPage.barHours(30_600) == "8.5 h", "weekday bars in hours, English")
         if let previous { UserDefaults.standard.set(previous, forKey: "appLanguage") }
         else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
 
@@ -3509,5 +3565,175 @@ extension SelfTest {
                                     speaker: "Tomáš Krejčí", time: "00:10", text: line) == transcript,
                   "split line: undo of a whole line marked moves it back")
         }
+    }
+}
+
+extension SelfTest {
+    /// 1:1 Teams calls: the call window's title is the other person, every remote voice is that person unless it is
+    /// clearly another saved person, and a new voice is saved only when it is clear.
+    static func oneToOneCalls() {
+        // Titles: a person, or a meeting.
+        check(TeamsCall.personTitle("Petra Malá") == "Petra Malá", "a call window named after a person is that person")
+        check(TeamsCall.personTitle("Krejčí, Tomáš", known: ["Tomáš Krejčí"]) == "Tomáš Krejčí", "Surname, Firstname is turned around")
+        check(TeamsCall.personTitle("Krejčí, Tomáš (AB1)") == "Tomáš Krejčí",
+              "Surname, Firstname with the organisation code of this tenant (a digit in the bracket)")
+        check(TeamsCall.filterNames(["Roman Bílý", "Tomáš Krejčí"], me: "Roman Bílý", meeting: "Krejčí, Tomáš (AB1)") == ["Tomáš Krejčí"]
+              && TeamsCall.filterNames(["Tomáš Krejčí"], me: nil, meeting: "Krejčí, Tomáš") == ["Tomáš Krejčí"],
+              "the sole participant of a 1:1 call with a colleague is kept")
+        check(TeamsCall.personTitle("Simona Horáková-Bílá") == "Simona Horáková-Bílá" && TeamsCall.personTitle("Petra O'Neill") == "Petra O'Neill"
+              && TeamsCall.personTitle("FoD Teasery") == nil, "a double surname is a name, a mixed-case acronym is not")
+        check(TeamsCall.personTitle("Roman, Simona", known: ["Roman Bílý", "Simona Horáková"]) == nil
+              && TeamsCall.personTitle("Roman, Simona") == nil && TeamsCall.personTitle("Krejčí, Tomáš") == nil,
+              "a group chat named after first names is no person (the comma form needs the bracket or a known person)")
+        check(TeamsCall.personTitle("Jan ŠEBEK") == "Jan ŠEBEK", "a surname in capitals is still a name")
+        check(TeamsCall.personTitle("Jan ŠEBEK (External unfamiliar)") == "Jan ŠEBEK", "a person from another organisation")
+        check(TeamsCall.personTitle("Petra Malá | Acme Group | petra@example.com") == "Petra Malá", "organisation and e-mail are dropped")
+        check(TeamsCall.personTitle("Simona Horakova", known: ["Simona Horáková"]) == "Simona Horáková", "a known spelling wins")
+        let meetings = ["Meeting in Campaigns", "Call with 404 Campaigns-chaos", "404 Campaigns/chaos", "Marketing team meeting",
+                        "One.CRM - Marketing - weekly meeting", "Final příprava před Governance", "FoD Teasery",
+                        "Bílý, Roman, Jan Šebek, Horakova, Simona", "Wednesday Nov", "Sync", "Weekly Sync", "Town Hall",
+                        "Revize Newsletteru – Roman Bílý", "Roman Bílý, Jan Šebek", "Q4 Plan", "Schůzka Týmu",
+                        "EV ROADSHOW", "SKODA AUTO", "Nový Rok (2027)", "Kampaň Jaro (2/3)"]
+        let accepted = meetings.filter { TeamsCall.personTitle($0) != nil }
+        check(accepted.isEmpty, "meeting subjects, groups and dates are no person \(accepted)")
+        check(TeamsCall.personTitle("Roman Bílý", calendarSubjects: ["Roman Bílý"]) == nil,
+              "a title equal to a running calendar event is a scheduled meeting")
+
+        // The participants keep the only other person even though the call is named after them.
+        check(TeamsCall.filterNames(["Roman Bílý", "Petra Malá"], me: "Roman Bílý", meeting: "Petra Malá") == ["Petra Malá"],
+              "the sole participant of a 1:1 call is kept")
+        check(TeamsCall.filterNames(["FoD Teasery", "Jan Šebek"], me: "Roman Bílý", meeting: "FoD Teasery") == ["Jan Šebek"],
+              "a meeting heading is still dropped")
+        check(TeamsCall.filterNames(["Petra Malá"], me: nil, meeting: "Petra Malá | Acme | petra@example.com") == ["Petra Malá"],
+              "a call title with organisation keeps the person")
+
+        // Which meeting is 1:1.
+        check(TeamsCall.oneToOnePerson(participants: ["Petra Malá"], title: nil, owner: "Roman Bílý") == "Petra Malá", "one participant")
+        check(TeamsCall.oneToOnePerson(participants: ["Petra Malá", "Malá Petra", "Roman Bílý"], title: nil, owner: "Roman Bílý") == "Petra Malá",
+              "the same person twice and the user are one participant")
+        check(TeamsCall.oneToOnePerson(participants: ["Petra Malá", "Jan Šebek"], title: "Petra Malá", owner: "") == nil, "two people are no 1:1")
+        check(TeamsCall.oneToOnePerson(participants: [], title: "Petra Malá", owner: "") == "Petra Malá"
+              && TeamsCall.oneToOnePerson(participants: [], title: "FoD Teasery", owner: "") == nil,
+              "without participants the call title decides")
+        // The refine's fallback title: the Teams window title, never a calendar subject named after a person.
+        let calendarTitle = TeamsCall.refineTitle(heading: "Tomáš Krejčí", fileTitle: "Tomáš Krejčí",
+                                                  origin: MeetingTitles.Origin(source: .calendar, original: nil))
+        check(calendarTitle == nil && TeamsCall.oneToOnePerson(participants: [], title: calendarTitle, owner: "") == nil,
+              "a calendar meeting named after a person, without participants, is no 1:1 call")
+        check(TeamsCall.refineTitle(heading: "Petra Malá", fileTitle: "Petra Malá", origin: nil) == "Petra Malá"
+              && TeamsCall.refineTitle(heading: "Rozpočet Q1", fileTitle: "Petra Malá",
+                                       origin: MeetingTitles.Origin(source: .summary, original: "Petra Malá")) == "Petra Malá",
+              "a call named after a person keeps that person after a summary renamed it")
+
+        // Voices. Unit vectors: e(i) is one voice; mixtures give exact similarities.
+        func e(_ i: Int) -> [Float] { (0..<10).map { $0 == i ? 1 : 0 } }
+        func mix(_ parts: [(Int, Float)]) -> [Float] {
+            var v = [Float](repeating: 0, count: 10)
+            for (i, w) in parts { v[i] = w }
+            return v
+        }
+        let simona = SpeakerProfile(name: "Simona Horáková", embedding: e(5), seconds: 300)
+        let tomas = SpeakerProfile(name: "Tomáš Krejčí", embedding: e(6), seconds: 300)
+        let jan = SpeakerProfile(name: "Jan Šebek", embedding: e(3), seconds: 300)
+        let profiles = [simona, tomas, jan]
+        let person = "Petra Malá"
+        let near60 = mix([(5, 0.6), (1, 0.8)])
+        let small = TeamsCall.oneToOneLabels(seconds: ["A": 356, "B": 24, "C": 8], embeddings: ["A": near60, "B": e(2), "C": e(7)],
+                                             person: person, profiles: profiles, user: e(0))
+        check(small == ["A": person, "B": person, "C": person], "a 1:1 call of three clusters is all the other person (0.60 to a saved voice is no match)")
+        let big = TeamsCall.oneToOneLabels(seconds: ["A": 965, "B": 64, "C": 5], embeddings: ["A": e(1), "B": e(2), "C": e(7)],
+                                           person: person, profiles: profiles, user: nil)
+        check(Set(big.values) == [person] && big.count == 3, "a dominant voice and its split-off clusters are the other person")
+        let strong = TeamsCall.oneToOneLabels(seconds: ["A": 300, "D": 50], embeddings: ["A": e(1), "D": mix([(3, 0.9), (4, 0.4359)])],
+                                              person: person, profiles: profiles, user: nil)
+        check(strong["D"] == "Jan Šebek" && strong["A"] == person, "a strong match to another saved person keeps that name")
+        let weak = TeamsCall.oneToOneLabels(seconds: ["A": 300, "W": 40], embeddings: ["A": e(1), "W": mix([(5, 0.64), (6, 0.44), (7, 0.63)])],
+                                            person: person, profiles: profiles, user: nil)
+        check(weak["W"] == person, "a weak match to another saved person (0.64, margin 0.2) is still the other person")
+        let two = TeamsCall.oneToOneLabels(seconds: ["A": 300, "B": 250], embeddings: ["A": e(1), "B": e(2)],
+                                           person: person, profiles: [], user: nil)
+        check(two == ["A": person], "a second voice with real weight keeps its own label")
+        let mine = TeamsCall.oneToOneLabels(seconds: ["A": 300, "M": 30], embeddings: ["A": e(1), "M": e(0)],
+                                            person: person, profiles: [], user: e(0))
+        check(mine == ["A": person], "a voice like the user's own keeps its label")
+        let copy = SpeakerProfile(name: "Jan Šebek kopie", embedding: e(3), seconds: 300)
+        check(TeamsCall.strongProfile(for: mix([(3, 0.85), (6, 0.5268)]), in: [jan, copy, tomas])?.embedding == e(3),
+              "a copy of a saved voice does not block the margin")
+        // A nickname saved beside the full name (the same sample) does not take the other person's voice.
+        let nickname = SpeakerProfile(name: "Táta", embedding: e(4), seconds: 315)
+        let petra = SpeakerProfile(name: person, embedding: e(4), seconds: 315)
+        check(TeamsCall.oneToOneLabels(seconds: ["A": 300], embeddings: ["A": e(4)], person: person, profiles: [nickname, petra, simona], user: nil)
+              == ["A": person] && TeamsCall.liveLabel(for: e(4), person: person, profiles: [nickname, petra, simona]) == person,
+              "of two copies of one voice the other person's name wins")
+        check(TeamsCall.liveLabel(for: e(4), person: "Jan Šebek", profiles: [nickname, petra, simona]) == "Táta",
+              "copies of a voice that is not the other person still name it")
+
+        // Live: every unknown remote voice is the person, a saved person by a strong match.
+        check(TeamsCall.liveLabel(for: e(1), person: person, profiles: profiles) == person
+              && TeamsCall.liveLabel(for: e(2), person: person, profiles: profiles) == person,
+              "live: different remote voices of a 1:1 call are all the other person")
+        check(TeamsCall.liveLabel(for: e(3), person: person, profiles: profiles) == "Jan Šebek", "live: a strong match keeps the saved name")
+
+        // After the refine: "Host N" and "Ostatní" become the person, the microphone stays.
+        let samples = [SpeakerSample(label: "Host 1", embedding: e(1), seconds: 356), SpeakerSample(label: "Host 2", embedding: e(2), seconds: 24),
+                       SpeakerSample(label: "Já", embedding: e(0), seconds: 300)]
+        let renames = TeamsCall.oneToOneRenames(present: ["Já", "Host 1", "Host 2", "Host 3", "Ostatní", "Osoba 1"], samples: samples,
+                                                person: person, profiles: profiles, user: e(0))
+        check(Set(renames.map { "\($0.from)>\($0.into)" }) == ["Host 1>Petra Malá", "Host 2>Petra Malá", "Host 3>Petra Malá", "Ostatní>Petra Malá"],
+              "a refined 1:1 meeting names its remote labels after the person, not the microphone")
+
+        // A new voice from a 1:1 call, only when it is clear.
+        let voice = [SpeakerSample(label: person, embedding: near60, seconds: 356), SpeakerSample(label: person, embedding: e(2), seconds: 24)]
+        let created = SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice, lines: [person: 40],
+                                                      profiles: profiles, user: VoiceProfile(embedding: e(0), seconds: 300))
+        check(created?.name == person && created?.seconds == 356 && created?.learnedFrom == ["m"], "a clear 1:1 voice is saved as the person")
+        let close = SpeakerProfile(name: "Tomáš Krejčí", embedding: mix([(1, 0.875), (8, 0.4841)]), seconds: 300)
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice, lines: [person: 40],
+                                              profiles: [simona, close], user: nil) == nil, "not when it sounds like a saved person (0.70)")
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: [SpeakerSample(label: person, embedding: e(1), seconds: 30)],
+                                              lines: [person: 40], profiles: profiles, user: nil) == nil, "not from 30 s")
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice + [SpeakerSample(label: "Host 2", embedding: e(7), seconds: 200)],
+                                              lines: [person: 40], profiles: profiles, user: nil) == nil, "not when another remote voice speaks a lot")
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice, lines: [person: 40],
+                                              profiles: profiles + [SpeakerProfile(name: "Petra Mala", embedding: e(9), seconds: 60)], user: nil) == nil,
+              "a saved person is refined by learning, not saved again")
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice, lines: [person: 3], profiles: profiles, user: nil) == nil,
+              "not from a few lines")
+        check(SpeakerLearning.newFromOneToOne(meeting: "m", person: person, samples: voice, lines: [person: 40], profiles: profiles,
+                                              user: VoiceProfile(embedding: near60, seconds: 300)) == nil, "not when it sounds like the user")
+    }
+
+    /// Saved voices: generic labels are never saved, copies of one sample are cleaned once.
+    static func profileCleanup() {
+        check(AppModel.isUnsavableName("Host 2") && AppModel.isUnsavableName("Osoba 1") && AppModel.isUnsavableName("Ostatní")
+              && AppModel.isUnsavableName("Já") && !AppModel.isUnsavableName("Petra Malá"), "generic labels and the user are never saved as a voice")
+        func e(_ i: Int) -> [Float] { (0..<6).map { $0 == i ? 1 : 0 } }
+        let list = [
+            SpeakerProfile(name: "Host 2", embedding: e(1), seconds: 19, learnedFrom: ["schuzka-2026-12-03_21-38"]),
+            SpeakerProfile(name: "Petra Malá", embedding: e(1), seconds: 19, learnedFrom: ["schuzka-2026-12-03_21-38"]),
+            SpeakerProfile(name: "Táta", embedding: e(2), seconds: 315.77, learnedFrom: ["schuzka-2026-12-03_12-33"]),
+            SpeakerProfile(name: "Jan Šebek", embedding: e(2), seconds: 315.77, learnedFrom: ["schuzka-2026-12-03_12-33"]),
+            SpeakerProfile(name: "Jan Šebe", embedding: e(2), seconds: 315.77, learnedFrom: ["schuzka-2026-12-03_12-33"]),
+            SpeakerProfile(name: "Tomáš Krejčí", embedding: e(3), seconds: 100),
+            // Same voice, different length: not a copy of one sample.
+            SpeakerProfile(name: "Simona Horáková", embedding: e(4), seconds: 200),
+            SpeakerProfile(name: "Simona Horakova", embedding: e(4), seconds: 80)
+        ]
+        let cleaned = SpeakerLearning.cleanedProfiles(list)
+        let names = cleaned.profiles.map(\.name)
+        check(!names.contains("Host 2") && names.contains("Petra Malá"), "a generic name is removed, the named copy stays")
+        check(names.contains("Jan Šebek") && !names.contains("Jan Šebe") && names.filter { $0 == "Jan Šebek" }.count == 1,
+              "a copy under a shortened name is folded into the longer name")
+        check(names.contains("Táta") && cleaned.unrelated.count == 1 && Set(cleaned.unrelated.first ?? []) == ["Táta", "Jan Šebek"],
+              "copies under unrelated names are kept and reported")
+        check(names.contains("Simona Horáková") && names.contains("Simona Horakova") && names.contains("Tomáš Krejčí") && names.count == 6,
+              "voices that are no copies of one sample stay")
+        check(names == ["Petra Malá", "Táta", "Jan Šebek", "Tomáš Krejčí", "Simona Horáková", "Simona Horakova"], "the list keeps its order")
+        check(SpeakerLearning.cleanedProfiles(cleaned.profiles).removed.isEmpty, "cleaning twice changes nothing more")
+        check(AppModel.sameSampleNotice([]) == nil && AppModel.sameSampleNotice(cleaned.unrelated)?.contains("Táta") == true,
+              "the user is told once about copies kept under unrelated names")
+        check(SpeakerLearning.sameOrTypo("Simona Horakova", "Simona Horáková") && SpeakerLearning.sameOrTypo("Petra Malá", "Petra Malé")
+              && !SpeakerLearning.sameOrTypo("Táta", "Jan Šebek") && !SpeakerLearning.sameOrTypo("Roman Bílý", "Tomáš Krejčí"),
+              "one name written twice is told from two names")
     }
 }
