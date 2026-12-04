@@ -128,6 +128,20 @@ enum MeetingTitles {
         return clean.isEmpty || foldedPlaceholders.contains(clean)
     }
 
+    /// Events for "Dnes v kalendáři": meetings only. A free/busy status ("Working elsewhere 09:00") is not a meeting to
+    /// record, so it is left out. All-day events never get here: every calendar source drops them by its own flag
+    /// (EventKit `isAllDay`, ICS `VALUE=DATE`, Graph `isAllDay`), which is reliable where guessing from times is not.
+    static func agenda(_ events: [CalendarEvent]) -> [CalendarEvent] {
+        events.filter { !isPlaceholderTitle($0.title) }
+    }
+
+    /// The line under the name of the running recording: what it hears. "Teams · Já + druhá strana" once the other
+    /// side of a call has been heard on the system audio, "Mikrofon" while only the microphone carries sound.
+    static func recordingSource(teams: Bool, otherSide: Bool) -> String {
+        let heard = otherSide ? L10n.t("Já + druhá strana") : L10n.t("Mikrofon")
+        return teams ? L10n.f("Teams · %@", heard) : heard
+    }
+
     /// A name marked as typed by the user that is really the calendar status a recording started by hand took
     /// ("schuzka-2026-12-03_17-34 Working elsewhere.md" with {"source":"user","original":"Working elsewhere"}): the name
     /// is a status and the same as the one it "replaced", so the user never typed it. A status the user typed over

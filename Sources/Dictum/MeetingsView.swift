@@ -15,6 +15,7 @@ struct MeetingsView: View {
     @ObservedObject private var detailTab = MeetingDetailTab.shared
     @ObservedObject private var nameDrafts = SpeakerNameDrafts.shared
     @ObservedObject private var libraryDraft = LibraryAskDraft.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
@@ -221,18 +222,57 @@ struct MeetingsView: View {
         .disabled(model.isFinalizing)
     }
 
-    /// Live card while recording: animated green bars and the running counter, like the "Untitled note" card in Flow.
-    /// The bars redraw at 12 fps: they are on screen for the whole meeting.
+    /// Live card while recording: a pulsing red dot, the meeting's name and what it hears, the running counter, and
+    /// level bars that follow the real loudness of the microphone and the call. There is no stop button here: "Ukončit
+    /// Notetaker" sits right above the card, and a second one next to it would only be a bigger target to hit by mistake.
+    /// The bars redraw at most 15 times a second, and only while this card is on screen.
     private var recordingCard: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(Theme.red)
-                .frame(width: 7, height: 7)
-            Waveform(active: true, height: 34, bars: 26, color: Theme.live, spacing: 7, fps: 12)
-                .frame(maxWidth: .infinity)
-            if let start = model.recordingClockStart {
-                RecordingClock(start: start, size: 17)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                // A solid red dot in a soft halo, with a ring that grows out of the dot and fades, every 1.6 s
+                // (a PhaseAnimator: no @State needed). With Reduce Motion only the still dot and halo remain.
+                ZStack {
+                    Circle()
+                        .fill(Theme.red.opacity(0.2))
+                        .frame(width: 16, height: 16)
+                    if !reduceMotion {
+                        Circle()
+                            .fill(Theme.red)
+                            .frame(width: 20, height: 20)
+                            .phaseAnimator([false, true]) { ring, grown in
+                                ring.scaleEffect(grown ? 1 : 0.4).opacity(grown ? 0 : 0.5)
+                            } animation: { grown in
+                                grown ? .easeOut(duration: 1.6) : .linear(duration: 0.01)
+                            }
+                    }
+                    Circle()
+                        .fill(Theme.red)
+                        .frame(width: 8, height: 8)
+                }
+                .frame(width: 18, height: 18)
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.recordingTitle ?? L10n.t("Nahrávám schůzku"))
+                        .font(.fig(14, .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        // The full name on hover: the card leaves room for about 15 characters next to the counter.
+                        .help(model.recordingTitle ?? L10n.t("Nahrávám schůzku"))
+                    Text(model.recordingSourceLine)
+                        .font(.fig(11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 6)
+                if let start = model.recordingClockStart {
+                    RecordingClock(start: start, size: 17)
+                }
             }
+            LevelBars(bars: 24, color: Theme.live, barToGap: 1.0) { model.recordingLevel() }
+                .frame(height: 26)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel(L10n.t("Hlasitost nahrávání"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -244,6 +284,9 @@ struct MeetingsView: View {
         .transition(.opacity.combined(with: .move(edge: .top)))
         .animation(.easeOut(duration: 0.2), value: model.isMeetingRecording)
     }
+
+    /// Today's meetings from the calendar, without free/busy statuses (MeetingTitles.agenda; the sources drop all-day events).
+    private var agenda: [CalendarEvent] { MeetingTitles.agenda(model.calendarEvents) }
 
     /// Today's Outlook events. Tap one to record it under its subject.
     private var calendarCard: some View {
@@ -266,12 +309,12 @@ struct MeetingsView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
-            } else if model.calendarEvents.isEmpty {
+            } else if agenda.isEmpty {
                 Text(L10n.t("Dnes žádné schůzky."))
                     .font(.fig(12))
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(model.calendarEvents.prefix(3)) { event in
+                ForEach(agenda.prefix(3)) { event in
                     Button {
                         model.recordCalendarEvent(event)
                     } label: {
@@ -518,8 +561,8 @@ struct MeetingsView: View {
                         .frame(width: 40, height: 40)
                     if recording {
                         // Small live level bars instead of the document icon.
-                        Waveform(active: true, height: 16, bars: 5, color: Theme.live, spacing: 2, fps: 12)
-                            .frame(width: 22)
+                        LevelBars(bars: 5, color: Theme.live, barToGap: 1.5) { model.recordingLevel() }
+                            .frame(width: 22, height: 16)
                     } else {
                         Image(systemName: "doc.text")
                             .font(.system(size: 15, weight: .medium))

@@ -93,6 +93,8 @@ enum SelfTest {
         micOnlyVoices()
         mergeIntoMe()
         micUnitLabels()
+        levelBars()
+        calendarAgenda()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -2949,6 +2951,102 @@ extension SelfTest {
                                                      "schuzka-2026-12-03_16-00 Free.speakers.json"])
               && !after.contains("schuzka-2026-12-03_16-00.md"),
               "a rename with any target name taken moves no file at all")
+    }
+
+    /// Live level bars of a recording: samples -> level -> bar heights, silence -> the idle shimmer.
+    static func levelBars() {
+        let silence = [Float](repeating: 0, count: 1_600)
+        let hum = [Float](repeating: 0.002, count: 1_600) // −54 dB: room noise under the floor
+        let speech = (0..<1_600).map { Float(sin(Double($0) * 0.2)) * 0.1 } // RMS 0.071, −23 dB
+        let shout = (0..<1_600).map { Float(sin(Double($0) * 0.2)) * 0.9 }
+        check(LevelMeter.rms([]) == 0 && LevelMeter.level(of: []) == 0 && LevelMeter.level(of: silence) == 0,
+              "no samples and digital silence give level 0")
+        check(near(Double(LevelMeter.rms(speech)), 0.1 / 2.0.squareRoot(), 0.002), "rms of a sine is amplitude / √2")
+        check(LevelMeter.level(of: hum) < LevelMeter.silence, "room noise under −50 dB counts as silence")
+        let speaking = LevelMeter.level(of: speech)
+        check(speaking > 0.6 && speaking < 0.9, "normal speech fills most of a bar (\(speaking))")
+        check(LevelMeter.level(of: shout) == 1, "loud sound is capped at a full bar")
+        check(LevelMeter.normalized(rms: .nan) == 0 && LevelMeter.normalized(rms: -1) == 0, "a broken value draws as silence")
+        check(LevelMeter.current(level: 0.8, at: 100, now: 100.2) == 0.8 && LevelMeter.current(level: 0.8, at: 100, now: 101) == 0,
+              "a source that stopped delivering drops to silence instead of freezing high")
+        // Silence: every bar in the low idle band, and it moves over time (shimmer) unless Reduce Motion.
+        let idleA = LevelMeter.barHeights(history: [0, 0, 0], count: 20, time: 1, animated: true)
+        let idleB = LevelMeter.barHeights(history: [0, 0, 0], count: 20, time: 1.3, animated: true)
+        check(idleA.allSatisfy { $0 >= LevelMeter.idleHeight && $0 <= LevelMeter.idleHeight + LevelMeter.idleShimmer + 0.001 }, "silence shows only the low shimmer")
+        check(idleA != idleB, "the idle shimmer moves")
+        let still = LevelMeter.barHeights(history: [0], count: 20, time: 1, animated: false)
+        check(still.allSatisfy { $0 == LevelMeter.idleHeight }
+              && still == LevelMeter.barHeights(history: [0], count: 20, time: 7, animated: false),
+              "with Reduce Motion the silent bars stand still")
+        // Speech: the newest level in the middle, higher than the idle row, lower towards the ends.
+        let loud = LevelMeter.barHeights(history: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+                                         count: 20, time: 1, animated: false)
+        check(loud[9] > 0.85 && loud[0] < loud[9] && loud[19] < loud[10] && loud.allSatisfy { $0 <= 1 },
+              "a loud level fills the middle bars and tapers to the ends")
+        check(LevelMeter.age(index: 9, count: 20) == 0 && LevelMeter.age(index: 10, count: 20) == 0
+              && LevelMeter.age(index: 0, count: 20) == 9 && LevelMeter.age(index: 2, count: 5) == 0,
+              "the newest level is in the middle, older ones towards the ends")
+        let ripple = LevelMeter.barHeights(history: [0.9, 0, 0], count: 5, time: 1, animated: false)
+        check(ripple[2] > 0.5 && ripple[0] == LevelMeter.idleHeight && ripple[4] == LevelMeter.idleHeight,
+              "a new sound shows in the middle first")
+        // Drawn size: a short row rests on upright pills (not "•••"), a long one on round dots; full fills the area.
+        let restSmall = LevelMeter.drawnHeight(LevelMeter.idleHeight, barWidth: 3, area: 16, idleAspect: 2.2)
+        let restLong = LevelMeter.drawnHeight(LevelMeter.idleHeight, barWidth: 6, area: 26, idleAspect: 1)
+        let shimmer = LevelMeter.drawnHeight(LevelMeter.idleHeight + LevelMeter.idleShimmer, barWidth: 3, area: 16,
+                                             idleAspect: 2.2)
+        check(abs(restSmall - 6.6) < 0.01 && abs(restLong - 6) < 0.01 && shimmer > restSmall + 1
+              && LevelMeter.drawnHeight(1, barWidth: 3, area: 16, idleAspect: 2.2) == 16
+              && LevelMeter.drawnHeight(0, barWidth: 10, area: 8, idleAspect: 2.2) == 8,
+              "idle bars keep their resting shape and the shimmer shows above it; a full bar fills the row")
+        // Smoothing: a fast rise, a slower fall, and it settles.
+        let up = LevelMeter.smooth(0, toward: 1), down = LevelMeter.smooth(1, toward: 0)
+        check(up > 0.5 && down > 0.5 && down < 1, "the level rises fast and falls slowly")
+        let history = LevelHistory(depth: 3)
+        history.tick(at: 10, level: 1, interval: 1.0 / 15)
+        history.tick(at: 10.01, level: 1, interval: 1.0 / 15) // within the same frame: ignored
+        let first = history.level(age: 0)
+        history.tick(at: 10.07, level: 1, interval: 1.0 / 15)
+        check(first > 0 && history.level(age: 1) == first && history.level(age: 0) > first && history.level(age: 2) == 0,
+              "the history keeps one value per frame, newest first")
+        check(history.level(age: 5) == 0 && history.level(age: -1) == 0, "ages outside the history are silent")
+    }
+
+    /// "Dnes v kalendáři" lists meetings only: no free/busy statuses, no all-day events; the recording's source line.
+    static func calendarAgenda() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Prague")!
+        let day = calendar.date(from: DateComponents(year: 2026, month: 12, day: 4))!
+        func event(_ title: String, _ from: Double, _ hours: Double) -> CalendarEvent {
+            let start = day.addingTimeInterval(from * 3_600)
+            return CalendarEvent(id: title, title: title, start: start, end: start.addingTimeInterval(hours * 3_600),
+                                 isOnline: false, joinURL: nil)
+        }
+        let events = [event("Working elsewhere", 9, 8), event("Plánování Q1", 10, 1), event("Tentative", 13, 1),
+                      event("Stand-up e-shop", 0, 0.5), event("Obsazeno", 15, 1), event("Celodenní workshop", 0, 24)]
+        let agenda = MeetingTitles.agenda(events).map(\.title)
+        check(agenda == ["Plánování Q1", "Stand-up e-shop", "Celodenní workshop"],
+              "today's calendar hides free/busy statuses, keeps meetings at midnight and long ones (\(agenda))")
+        check(MeetingTitles.agenda([]).isEmpty, "no events, an empty agenda")
+        // Graph: an all-day event is floating midnight ("2026-12-04T00:00:00", read as UTC = 01:00 in Prague), so only
+        // its isAllDay flag tells it apart; it and a cancelled meeting are dropped, a timed meeting is kept.
+        let graph = """
+        {"value":[
+         {"id":"a","subject":"Státní svátek","start":{"dateTime":"2026-12-04T00:00:00.0000000"},
+          "end":{"dateTime":"2026-12-05T00:00:00.0000000"},"isAllDay":true},
+         {"id":"b","subject":"Plánování Q1","start":{"dateTime":"2026-12-04T09:00:00.0000000"},
+          "end":{"dateTime":"2026-12-04T10:00:00.0000000"},"isAllDay":false,"isOnlineMeeting":true},
+         {"id":"c","subject":"Zrušeno","start":{"dateTime":"2026-12-04T11:00:00.0000000"},
+          "end":{"dateTime":"2026-12-04T12:00:00.0000000"},"isCancelled":true},
+         {"id":"d","subject":"Revize","start":{"dateTime":"2026-12-04T13:00:00.0000000"},
+          "end":{"dateTime":"2026-12-04T13:30:00.0000000"}}
+        ]}
+        """
+        let parsed = (try? MicrosoftCalendar.events(fromGraph: Data(graph.utf8)))?.map(\.title)
+        check(parsed == ["Plánování Q1", "Revize"], "Graph drops all-day (by its flag) and cancelled events (\(parsed ?? []))")
+        check(MeetingTitles.recordingSource(teams: true, otherSide: true) == L10n.f("Teams · %@", L10n.t("Já + druhá strana"))
+              && MeetingTitles.recordingSource(teams: false, otherSide: false) == L10n.t("Mikrofon")
+              && MeetingTitles.recordingSource(teams: true, otherSide: false) == L10n.f("Teams · %@", L10n.t("Mikrofon")),
+              "the recording card says what it hears")
     }
 
     /// The recording counter and the launcher's dictation label.

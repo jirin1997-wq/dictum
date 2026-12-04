@@ -117,7 +117,7 @@ final class MicrosoftCalendar: NSObject, ASWebAuthenticationPresentationContextP
         components.queryItems = [
             URLQueryItem(name: "startDateTime", value: isoFormatter.string(from: start)),
             URLQueryItem(name: "endDateTime", value: isoFormatter.string(from: end)),
-            URLQueryItem(name: "$select", value: "id,subject,start,end,isOnlineMeeting,onlineMeeting,isCancelled"),
+            URLQueryItem(name: "$select", value: "id,subject,start,end,isOnlineMeeting,onlineMeeting,isCancelled,isAllDay"),
             URLQueryItem(name: "$orderby", value: "start/dateTime"),
             URLQueryItem(name: "$top", value: "50")
         ]
@@ -129,9 +129,15 @@ final class MicrosoftCalendar: NSObject, ASWebAuthenticationPresentationContextP
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw CalendarError.badResponse(String(data: data, encoding: .utf8)?.prefix(200).description ?? "HTTP error")
         }
+        return try Self.events(fromGraph: data)
+    }
+
+    /// Calendar events from a Graph calendarView response. Cancelled and all-day events are left out by Graph's own
+    /// flags: an all-day event comes back as floating midnight, which the UTC parsing below would put at 01:00 here.
+    static func events(fromGraph data: Data) throws -> [CalendarEvent] {
         let decoded = try JSONDecoder().decode(GraphEvents.self, from: data)
         return decoded.value.compactMap { item in
-            guard item.isCancelled != true,
+            guard item.isCancelled != true, item.isAllDay != true,
                   let start = Self.graphDate(item.start.dateTime),
                   let end = Self.graphDate(item.end.dateTime) else { return nil }
             return CalendarEvent(
@@ -268,6 +274,7 @@ private struct GraphEvents: Decodable {
         let end: Point
         let isOnlineMeeting: Bool?
         let isCancelled: Bool?
+        let isAllDay: Bool?
         let onlineMeeting: OnlineMeeting?
     }
     struct OnlineMeeting: Decodable {

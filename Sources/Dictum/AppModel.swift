@@ -752,7 +752,14 @@ final class AppModel: ObservableObject {
         guard let flag = DictationKey.modifierFlag(forKeyCode: held) else { return false }
         return NSEvent.ModifierFlags(rawValue: handsFreeKey.modifiers).contains(flag)
     }
-    private lazy var notetaker = Notetaker(transcriber: transcriber)
+    private lazy var notetaker: Notetaker = {
+        let notetaker = Notetaker(transcriber: transcriber)
+        notetaker.onHearsOtherSideChange = { [weak self] hears in
+            guard let self, self.recordingHearsOtherSide != hears else { return }
+            self.recordingHearsOtherSide = hears
+        }
+        return notetaker
+    }()
     private var started = false
     private var liveTimer: Timer?
     private var teamsTimer: Timer?
@@ -921,7 +928,13 @@ final class AppModel: ObservableObject {
     private var callSeenFor: TimeInterval = 0
     private var lastTeamsTick: Date?
     /// The last call window seen during this recording was Teams.
-    private var lastCallWasTeams = false
+    private var lastCallWasTeams = false {
+        didSet { if recordingViaTeams != lastCallWasTeams { recordingViaTeams = lastCallWasTeams } }
+    }
+    /// Published mirrors for the live card's source line ("Teams · Já + druhá strana"). Each changes a few times per
+    /// meeting at most, so the card shows a change at once without redrawing more often.
+    @Published private(set) var recordingViaTeams = false
+    @Published private(set) var recordingHearsOtherSide = false
     /// The user chose "Keep recording" after the call ended: no automatic stop for this recording.
     private var keepAfterCall = false
     /// The countdown toast is showing (so only that toast is hidden when the call comes back).
@@ -1224,6 +1237,12 @@ final class AppModel: ObservableObject {
     /// Render harness only: draws views as they look once the Whisper model is loaded, without loading it.
     func previewModelReady() {
         modelReady = true
+    }
+
+    /// Renders only: made-up calendar events in memory, drawn as a connected calendar. Nothing is read.
+    func previewCalendar(_ events: [CalendarEvent]) {
+        systemCalendarAllowed = true
+        calendarEvents = events
     }
 
     /// Renders only: made-up saved voices in memory, so a picture never shows the user's saved people. Nothing is written.
@@ -2795,6 +2814,7 @@ final class AppModel: ObservableObject {
         liveTimer?.invalidate()
         liveTimer = nil
         resetAutoStopState()
+        recordingHearsOtherSide = false
         speakingWatch.finish(transcript: notetaker.currentFile)
         Self.logMeeting("stop důvod=\(reason) délka=\(Int(meetingStartedAt.map { Date().timeIntervalSince($0) } ?? 0)) s soubor=\(notetaker.currentFile?.lastPathComponent ?? "-")")
         if let started = meetingStartedAt {
@@ -3034,11 +3054,36 @@ final class AppModel: ObservableObject {
 
     /// Render harness only: draws views as they look during a recording that started at `startedAt`.
     private var previewRecordingFile: URL?
-    func previewRecording(startedAt: Date, file: URL?) {
+    /// Render harness only: a recording is drawn, nothing records (no audio source is read).
+    private var previewRecordingSource: (teams: Bool, otherSide: Bool)?
+    func previewRecording(startedAt: Date, file: URL?, teams: Bool = true, otherSide: Bool = true) {
         isMeetingRecording = true
         meetingStartedAt = startedAt
         recordingClockStart = startedAt
         previewRecordingFile = file
+        previewRecordingSource = (teams, otherSide)
+    }
+
+    /// Loudness of the running recording (0...1) for the live level bars. Not published: the bars read it on their own
+    /// timeline, so a level change redraws only them.
+    func recordingLevel() -> Float {
+        guard isMeetingRecording, previewRecordingSource == nil else { return 0 }
+        return notetaker.liveLevel
+    }
+
+    /// Name of the meeting being recorded: the transcript's heading, or the calendar/Teams name it started with.
+    /// Never a free/busy status ("Working elsewhere"). Nil for an untitled recording.
+    var recordingTitle: String? {
+        guard let url = recordingFile else { return nil }
+        let heading = meetings.first { $0.url == url }?.heading
+        let raw = heading ?? (previewRecordingSource == nil ? notetaker.title : nil)
+        return raw.flatMap { MeetingTitles.isPlaceholderTitle($0) ? nil : $0 }
+    }
+
+    /// What the running recording hears, for the line under its name: "Teams · Já + druhá strana", "Mikrofon".
+    var recordingSourceLine: String {
+        let source = previewRecordingSource ?? (recordingViaTeams, recordingHearsOtherSide)
+        return MeetingTitles.recordingSource(teams: source.teams, otherSide: source.otherSide)
     }
 
     /// True when the file of this meeting is busy: being recorded or refined.

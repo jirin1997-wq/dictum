@@ -20,6 +20,16 @@ final class Recorder {
         var format = "-"
     }
     private var current = Stats()
+    /// RMS of the last buffer and when it arrived (system uptime), for the live level bars.
+    private var lastRMS: Float = 0
+    private var lastRMSAt: TimeInterval = 0
+
+    /// Level of the microphone right now (0...1), from the buffer that arrived last; silence when none came lately.
+    var level: Float {
+        lock.lock(); defer { lock.unlock() }
+        return LevelMeter.current(level: LevelMeter.normalized(rms: lastRMS), at: lastRMSAt,
+                                  now: ProcessInfo.processInfo.systemUptime)
+    }
 
     /// Delivery statistics of the recording started last.
     var stats: Stats {
@@ -98,6 +108,8 @@ final class Recorder {
 
     private func append(_ buffer: AVAudioPCMBuffer) {
         let chunk = resampler.convert(buffer)
+        // One pass over samples already in hand (about 1,400 per buffer): the level for the bars.
+        let rms = LevelMeter.rms(chunk)
         lock.lock(); defer { lock.unlock() }
         current.buffers += 1
         if current.firstBufferAfter == nil {
@@ -108,5 +120,7 @@ final class Recorder {
         }
         guard !chunk.isEmpty else { current.emptyChunks += 1; return }
         samples.append(contentsOf: chunk)
+        lastRMS = rms
+        lastRMSAt = ProcessInfo.processInfo.systemUptime
     }
 }

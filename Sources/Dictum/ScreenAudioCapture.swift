@@ -16,6 +16,16 @@ final class ScreenAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// or the restart after it stopped by itself); the lost time becomes silence, so the system channel keeps the
     /// microphone's timeline. 2026-11-19: 33 s went missing in a 22 min call and every later line was shifted.
     private var expectedTime: CMTime?
+    /// RMS of the last buffer and when it arrived (system uptime), for the live level bars.
+    private var lastRMS: Float = 0
+    private var lastRMSAt: TimeInterval = 0
+
+    /// Level of the system audio right now (0...1); silence when no buffer came lately.
+    var level: Float {
+        lock.lock(); defer { lock.unlock() }
+        return LevelMeter.current(level: LevelMeter.normalized(rms: lastRMS), at: lastRMSAt,
+                                  now: ProcessInfo.processInfo.systemUptime)
+    }
 
     /// `continuing`: a restart within the same meeting, so the time lost since the last buffer is filled.
     func start(continuing: Bool = false) async throws {
@@ -63,9 +73,12 @@ final class ScreenAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let chunk = resampler.convert(pcm)
         guard !chunk.isEmpty || gap > 0 else { return }
         if gap > 0 { Diagnostics.log("zvuk", String(format: "systémový zvuk vynechal %.2f s, doplněno ticho", Double(gap) / 16_000)) }
+        let rms = LevelMeter.rms(chunk)
         lock.lock()
         if gap > 0 { samples.append(contentsOf: repeatElement(0, count: gap)) }
         samples.append(contentsOf: chunk)
+        lastRMS = rms
+        lastRMSAt = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 

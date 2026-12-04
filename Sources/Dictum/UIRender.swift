@@ -142,8 +142,9 @@ enum UIRender {
             case "meetings-recording":
                 let folder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
                 let now = Date()
+                // DICTUM_RENDER_LIVE_TITLE names the recording (fictional); without it the card shows the fallback.
                 let live = AppModel.MeetingFile(url: folder.appendingPathComponent("schuzka-render-live.md"),
-                                                date: now.addingTimeInterval(-2_754), heading: nil)
+                                                date: now.addingTimeInterval(-2_754), heading: env["DICTUM_RENDER_LIVE_TITLE"])
                 let older = [("Plánování Q1", -26_000.0), ("Stand-up e-shop", -90_000.0), ("Revize newsletteru", -180_000.0)]
                     .enumerated().map { index, item in
                         AppModel.MeetingFile(url: folder.appendingPathComponent("schuzka-render-\(index).md"),
@@ -153,8 +154,27 @@ enum UIRender {
                 // Drawn on white: in light mode unless dark is asked for (a dark system drew white text on the white page).
                 if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
                 model.previewModelReady()
-                model.previewRecording(startedAt: live.date, file: live.url)
-                part = AnyView(MeetingsView(model: model))
+                // DICTUM_RENDER_SOURCE=mic: a recording that hears only the microphone (no Teams, silent system audio).
+                let micOnly = env["DICTUM_RENDER_SOURCE"] == "mic"
+                model.previewRecording(startedAt: live.date, file: live.url, teams: !micOnly, otherSide: !micOnly)
+                // Level bars frozen at a moment of speech (newest first); DICTUM_RENDER_LEVELS=silent shows the idle row.
+                // DICTUM_RENDER_LEVELS=live leaves them running (idle shimmer, nothing records), for DICTUM_RENDER_MEASURE.
+                switch env["DICTUM_RENDER_LEVELS"] {
+                case "silent": LevelBars.previewHistory = [0]
+                case "live": LevelBars.previewHistory = nil
+                default: LevelBars.previewHistory = [0.82, 0.95, 0.7, 0.4, 0.62, 0.88, 0.5, 0.2, 0.05, 0.3, 0.55, 0.35, 0.1]
+                }
+                // Today's calendar with free/busy statuses, which the card leaves out (all-day events never reach it).
+                let today = Calendar.current.startOfDay(for: now)
+                func event(_ title: String, _ hour: Double, _ hours: Double, online: Bool = false) -> CalendarEvent {
+                    let start = today.addingTimeInterval(hour * 3_600)
+                    return CalendarEvent(id: title, title: title, start: start, end: start.addingTimeInterval(hours * 3_600),
+                                         isOnline: online, joinURL: nil)
+                }
+                model.previewCalendar([event("Working elsewhere", 9, 8),
+                                       event("Plánování Q1", 10, 1, online: true), event("Tentative", 13, 1),
+                                       event("Revize newsletteru", 15, 0.5)])
+                part = AnyView(MeetingsView(model: model).background(Theme.canvas))
             // A transcript with fictional people: the name above "Osoba 2" open as a field with the people to pick
             // from under it (the second row marked, as after one ↓). Nothing is read or written.
             case "speaker-rename":
@@ -308,6 +328,19 @@ enum UIRender {
         window.orderFrontRegardless()
 
         try? await Task.sleep(for: .seconds(3))
+        // DICTUM_RENDER_MEASURE=1: CPU time this process used over 10 s with the window up (animations included).
+        if env["DICTUM_RENDER_MEASURE"] == "1" {
+            func cpu() -> Double {
+                var usage = rusage()
+                getrusage(RUSAGE_SELF, &usage)
+                return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                    + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+            }
+            let before = cpu(), ticks = LevelHistory.ticks
+            try? await Task.sleep(for: .seconds(10))
+            print(String(format: "DICTUM_RENDER_CPU %.1f %% of one core over 10 s, %d level-bar frames", (cpu() - before) * 10,
+                         LevelHistory.ticks - ticks))
+        }
         print("DICTUM_RENDER_WINDOW \(window.windowNumber)")
         fflush(stdout)
         if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {

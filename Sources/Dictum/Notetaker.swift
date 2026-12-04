@@ -86,6 +86,20 @@ final class Notetaker {
 
     var isRecording: Bool { startedAt != nil }
 
+    /// Name the recording was started with (calendar event or Teams call), nil for an untitled one.
+    var title: String? { meetingTitle }
+
+    /// Loudness of the recording right now (0...1): the louder of the microphone and the system audio, from the
+    /// buffers that arrived last. Cheap (two locked reads), for the live level bars.
+    var liveLevel: Float { max(mic.level, system.level) }
+
+    /// The system channel has carried sound in this recording: the other side of a call is being recorded too.
+    var hearsOtherSide: Bool { liveSystemHasSound }
+
+    /// Called on the main actor when `hearsOtherSide` changes: once when the call is first heard, and back to false
+    /// when a recording starts or stops. A few calls per meeting, so the owner can publish it for the live card.
+    var onHearsOtherSideChange: ((Bool) -> Void)?
+
     func start(title: String? = nil, profile: VoiceProfile? = nil) async throws {
         guard !isRecording else { return }
         system.onStoppedByItself = { [weak self] in
@@ -552,7 +566,12 @@ final class Notetaker {
     private let liveVoices = LiveVoices()
     /// 0.5 s blocks with sound on the system channel so far (counted up to a few). Up to `MicVoices.silentBlocks` the
     /// meeting is a phone call or a room, and the microphone is labelled stretch by stretch (`MicOnlyLabels`).
-    private var liveSystemLoudBlocks = 0
+    private var liveSystemLoudBlocks = 0 {
+        didSet {
+            let hears = liveSystemHasSound
+            if hears != (oldValue > MicVoices.silentBlocks) { onHearsOtherSideChange?(hears) }
+        }
+    }
     private var liveSystemHasSound: Bool { liveSystemLoudBlocks > MicVoices.silentBlocks }
     private var micOnlyLabels = MicOnlyLabels()
     /// Label of the last remote speaker whose voice could be judged.
