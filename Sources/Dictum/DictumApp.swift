@@ -253,6 +253,11 @@ struct DictumApp: App {
             }
         } label: {
             Image(systemName: model.isMeetingRecording || model.isDictating ? "record.circle.fill" : "waveform")
+                // The menu bar icon exists from launch even when the main window does not open (closed before quitting,
+                // login item). Starting here keeps the hotkeys, launcher and meeting detection running without it
+                // (2026-12-04: a build that started only from the window left dictation dead).
+                .task { account.activate() }
+                .task(id: account.allowsUse) { if account.allowsUse { model.start() } }
         }
     }
 
