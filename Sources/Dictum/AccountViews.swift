@@ -158,7 +158,8 @@ struct KeychainUnavailableView: View {
     }
 }
 
-/// Shown before anything else when nobody is signed in: three providers, the error, a line about what is stored.
+/// Shown before anything else when nobody is signed in: the providers switched on in Supabase, the error, a line
+/// about what is stored.
 struct SignInGateView: View {
     @ObservedObject var account: AccountStore
 
@@ -177,8 +178,13 @@ struct SignInGateView: View {
                     .padding(.bottom, 24)
 
                 VStack(spacing: 10) {
-                    ForEach(AuthProvider.allCases) { provider in
-                        providerButton(provider)
+                    if let providers = account.shownProviders {
+                        ForEach(providers) { provider in
+                            providerButton(provider)
+                        }
+                    } else {
+                        ProgressView().controlSize(.small)
+                            .frame(minHeight: 42)
                     }
                 }
 
@@ -201,7 +207,10 @@ struct SignInGateView: View {
             .frame(width: 360)
             .modifier(AccountCard())
         }
-        .onAppear { account.bringWindowForward() }
+        .onAppear {
+            account.bringWindowForward()
+            account.refreshProviders()
+        }
     }
 
     private func providerButton(_ provider: AuthProvider) -> some View {

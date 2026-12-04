@@ -487,6 +487,14 @@ enum AuthSettings {
               let external = json["external"] as? [String: Any] else { return nil }
         return Set(external.compactMap { key, value in (value as? Bool) == true ? key : nil })
     }
+
+    /// The sign-in buttons: the providers switched on in Supabase, in the fixed order. Unknown settings (offline, an
+    /// unreadable answer) or none of ours switched on show all three; a click then says what is wrong.
+    static func shownProviders(enabled: Set<String>?) -> [AuthProvider] {
+        guard let enabled else { return AuthProvider.allCases }
+        let shown = AuthProvider.allCases.filter { enabled.contains($0.rawValue) }
+        return shown.isEmpty ? AuthProvider.allCases : shown
+    }
 }
 
 // MARK: - Gate

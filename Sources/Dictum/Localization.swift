@@ -258,6 +258,8 @@ enum L10n {
         ("Upravit repliku", "Edit line"),
         ("Naučit se opravená slova pro příště", "Learn the corrected words for next time"),
         ("Opravit v celém přepisu", "Fix in the whole transcript"),
+        ("Naučit se opravu?", "Learn this fix?"),
+        ("Naučit se", "Learn"),
         ("Zpřesňuji přepis…", "Refining transcript…"),
         ("Přepis se ještě zpřesňuje. Zkus to za chvíli.", "The transcript is still being refined. Try again in a moment."),
         ("Replika se mezitím změnila. Zkus to znovu.", "The line changed in the meantime. Try again."),

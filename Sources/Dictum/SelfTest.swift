@@ -915,11 +915,50 @@ enum SelfTest {
         let words = LearnedVocabulary.specialWords(in: "Dneska s Honzou řešíme SFMC a nový iPhone. Prostě Q4 bude těžký, nevím.")
         check(words == ["Honzou", "SFMC", "iPhone", "Q4"], "only names and jargon are learned, not ordinary or sentence-initial words")
 
-        check(Corrections.replaceWholeWord("skruszka", with: "zkouška", in: "Zítra je Skruszka, ne skruszkadlo.") == "Zítra je zkouška, ne skruszkadlo.",
+        check(Corrections.replaceWholeWord("skruszka", with: "zkouška", in: "Zítra je skruszka, ne skruszkadlo.") == "Zítra je zkouška, ne skruszkadlo.",
               "corrections replace whole words only")
+        check(Corrections.replaceWholeWord("skruszka", with: "zkouška", in: "Skruszka. Pak skruszka.") == "Zkouška. Pak zkouška."
+              && Corrections.replaceWholeWord("Jirko", with: "Jiří", in: "ahoj jirko") == "ahoj Jiří",
+              "a capital at the start of a match is kept, a name keeps its own")
         let pairs = Corrections.learn(original: "pošli to Honzovy do pátku", edited: "pošli to Honzovi do pátku")
         check(pairs.count == 1 && pairs[0].from == "Honzovy" && pairs[0].to == "Honzovi", "an edit teaches the changed word")
         check(Corrections.learn(original: "jedna dva", edited: "úplně jiná věta tady").isEmpty, "a reworded sentence teaches nothing")
+        check(Corrections.learn(original: "dnes přijde Petr", edited: "Petr přijde dnes").isEmpty
+              && Corrections.learn(original: "takže to uděláme zítra", edited: "to uděláme zítra ráno").isEmpty,
+              "a moved word teaches nothing")
+        let twice = Corrections.learn(original: "Skruszka a skruszka", edited: "Zkouška a zkouška")
+        check(twice.count == 1 && twice[0].to == "zkouška", "the same fix twice in one line is one pair, in lowercase")
+        let start = Corrections.learn(original: "Skruszka začne v pět.", edited: "Zkouška začne v pět.")
+        check(start.count == 1 && start[0].from == "skruszka" && start[0].to == "zkouška",
+              "a fix at a sentence start is learned with a small first letter")
+        check(Corrections.learn(original: "pošli mail zítra", edited: "pošli e-mail zítra").isEmpty,
+              "a right word that holds the wrong one is not learned")
+        check(Corrections.learn(original: "skruszka a skruszka", edited: "zkouška a zkoušky").isEmpty,
+              "one wrong word fixed two ways teaches nothing")
+        check(!Corrections.mayLearnQuietly(("Ollamy", "Ollamu"), isWord: { _ in false })
+              && !Corrections.mayLearnQuietly(("skruszka", "zkouška"), isWord: { _ in false })
+              && Corrections.mayLearnQuietly(("skruszka", "zkouška"), isWord: { $0 == "zkouška" }),
+              "quietly only from a non-word to a word, never between forms of one word")
+        let knownWords: Set<String> = ["byl", "byla", "to", "tom", "zkouška"]
+        let isWord = { (word: String) in knownWords.contains(word.lowercased()) }
+        var fixCounts: [String: Int] = [:]
+        check(Corrections.noteRepeats([("skruszka", "zkouška"), ("skruszka", "zkouška"), ("byl", "byla")], in: &fixCounts,
+                                      isWord: isWord).isEmpty && fixCounts.count == 2,
+              "a first fix is only counted, once per save")
+        let learnedNow = Corrections.noteRepeats([("Skruszka", "zkouška"), ("byl", "byla")], in: &fixCounts, isWord: isWord)
+        check(learnedNow.count == 1 && learnedNow[0].to == "zkouška" && fixCounts.count == 1,
+              "a misheard non-word is learned when the fix comes back; a grammar fix of a real word never quietly")
+        fixCounts[Corrections.key(from: "skruszka", to: "zkouška")] = Corrections.refused
+        check(Corrections.noteRepeats([("skruszka", "zkouška")], in: &fixCounts, isWord: isWord).isEmpty
+              && Corrections.noteRepeats([("skruszka", "zkouška")], in: &fixCounts, isWord: isWord).isEmpty
+              && fixCounts[Corrections.key(from: "skruszka", to: "zkouška")] == Corrections.refused,
+              "a fix removed from Slovník is not learned again quietly")
+        check(Corrections.isDictionaryWord("byla") && !Corrections.isDictionaryWord("skruszka"),
+              "the system dictionaries tell words from misheard non-words")
+        check(Corrections.isKnown(("SKRUSZKA", "Zkouška"), in: ["skruszka": "zkouška"])
+              && !Corrections.isKnown(("skruszka", "zkoušká"), in: ["skruszka": "zkouška"]), "known fixes are not offered again")
+        check(Corrections.adding([("Jana", "Jan")], to: ["jana": "Janka", "jan": "Jana", "x": "y"]) == ["Jana": "Jan", "x": "y"],
+              "a learned fix replaces older entries for the word and drops the one that would undo it")
 
         check(Notetaker.isHallucination("Titulky vytvořil JohnyX"), "subtitle credits invented on silence are dropped")
         check(!Notetaker.isHallucination("Titulky k videu doplníme zítra"), "real sentences about subtitles are kept")
@@ -1370,6 +1409,11 @@ enum SelfTest {
         check(AuthSettings.enabledProviders(Data(#"{"external":{"google":true,"azure":false,"facebook":true,"email":true}}"#.utf8))
               == ["google", "facebook", "email"] && AuthSettings.enabledProviders(Data("[]".utf8)) == nil,
               "account: enabled providers read from the project settings")
+        check(AuthSettings.shownProviders(enabled: ["google", "email"]) == [.google]
+              && AuthSettings.shownProviders(enabled: ["facebook", "google"]) == [.google, .facebook]
+              && AuthSettings.shownProviders(enabled: ["email"]) == AuthProvider.allCases
+              && AuthSettings.shownProviders(enabled: nil) == AuthProvider.allCases,
+              "account: only switched-on providers get a button, unknown settings show all")
 
         // The session.
         let json = #"""

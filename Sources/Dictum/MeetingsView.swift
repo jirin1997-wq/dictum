@@ -2289,7 +2289,7 @@ final class EditDialogState: ObservableObject {
     static let shared = EditDialogState()
     @Published var show = false
     @Published var text = ""
-    /// Off by default: a fix teaches the dictionary only when the user asks for it.
+    /// Off by default: the fix is then learned when it comes back, or from the toast's "Naučit se".
     @Published var learn = false
     var entry: AppModel.TranscriptEntry?
     /// The meeting the line belongs to, so a save lands in that file even if the selection moved.

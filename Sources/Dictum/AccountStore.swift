@@ -65,6 +65,9 @@ final class AccountStore: ObservableObject {
     @Published private(set) var stored: StoredSession?
     /// The provider whose sign-in is under way (its button shows progress, the others wait).
     @Published private(set) var signingIn: AuthProvider?
+    /// The sign-in buttons: the providers switched on in Supabase. nil while the first answer is awaited (the screen
+    /// waits briefly instead of showing buttons that then vanish); later launches start from the last answer.
+    @Published private(set) var shownProviders: [AuthProvider]?
     @Published var errorMessage: String?
     /// A neutral note on the sign-in screen, e.g. after the account was deleted.
     @Published var notice: String?
@@ -104,9 +107,13 @@ final class AccountStore: ObservableObject {
     private var isLoading = false
     private var retryScheduled = false
     private var idleFlushWaiting = false
+    private var providersTask: Task<Void, Never>?
+    /// Render harness: no network.
+    private var isPreview = false
 
     private static let consentDefaultsKey = "accountConsent"
     private static let pendingDefaultsKey = "accountPendingConsent"
+    private static let providersDefaultsKey = "accountProviders"
 
     private let bundled: Bool
 
@@ -120,6 +127,9 @@ final class AccountStore: ObservableObject {
         self.arguments = arguments
         isRequired = AccountGate.isRequired(configured: config != nil, bundled: bundled, environment: environment,
                                             arguments: arguments)
+        let remembered = (UserDefaults.standard.stringArray(forKey: Self.providersDefaultsKey) ?? [])
+            .compactMap(AuthProvider.init(rawValue:))
+        shownProviders = remembered.isEmpty ? nil : remembered
     }
 
     /// Starts the Keychain read and the network watch, once, when the main window first shows. Not in `init`: the
@@ -150,6 +160,30 @@ final class AccountStore: ObservableObject {
         let cameOnline = online && !isOnline
         isOnline = online
         if cameOnline { flushWhenIdle() }
+        if cameOnline, session == .signedOut { refreshProviders() }
+    }
+
+    /// Asks Supabase which providers are switched on, when the sign-in screen shows and when the network comes back
+    /// meanwhile. Without an answer within 3 s (or at all) the screen shows every provider.
+    func refreshProviders() {
+        guard let config, !isPreview, providersTask == nil else { return }
+        providersTask = Task {
+            defer { providersTask = nil }
+            let fallback = Task {
+                try? await Task.sleep(for: .seconds(3))
+                if !Task.isCancelled, shownProviders == nil { shownProviders = AuthProvider.allCases }
+            }
+            defer { fallback.cancel() }
+            guard let answer = try? await Self.send(SupabaseRequest.settings(config: config)), answer.1 == 200,
+                  let enabled = AuthSettings.enabledProviders(answer.0) else {
+                if shownProviders == nil { shownProviders = AuthProvider.allCases }
+                Diagnostics.log("účet", "zapnuté způsoby přihlášení nezjištěny, nabízím všechny")
+                return
+            }
+            let shown = AuthSettings.shownProviders(enabled: enabled)
+            shownProviders = shown
+            UserDefaults.standard.set(shown.map(\.rawValue), forKey: Self.providersDefaultsKey)
+        }
     }
 
     private func flushWhenIdle() {
@@ -656,6 +690,8 @@ final class AccountStore: ObservableObject {
     /// Render harness only: shows a made-up state without reading or writing anything.
     func preview(stored: StoredSession?, consent: Bool = false, signingIn: AuthProvider? = nil, error: String? = nil,
                  online: Bool = true, keychainUnavailable: Bool = false) {
+        isPreview = true
+        shownProviders = AuthProvider.allCases
         self.keychainUnavailable = keychainUnavailable
         self.stored = stored
         marketingConsent = consent

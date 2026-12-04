@@ -3823,8 +3823,10 @@ final class AppModel: ObservableObject {
 
     // MARK: - Editing a transcript
 
-    /// Replaces the text of one transcript line. With `learn`, word-for-word changes go into the
-    /// corrections dictionary and are offered for the rest of this transcript.
+    /// Replaces the text of one transcript line and learns from the fix. With `learn` (the edit dialog's toggle) the
+    /// changed words go into the corrections dictionary at once, the line's names into Whisper's word list, and a toast
+    /// offers the fix for the whole transcript. Otherwise a fix is only counted: a misheard non-word ("skruszka") is
+    /// learned when the same fix comes back (`Corrections.repeatsToLearn`), and every new fix gets a "Naučit se?" toast.
     func editEntry(_ entry: TranscriptEntry, in meetingURL: URL?, text newText: String, learn: Bool) {
         let clean = newText.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = meetingURL, !clean.isEmpty, clean != entry.text, !isBusy(url) else { return }
@@ -3834,15 +3836,43 @@ final class AppModel: ObservableObject {
             return
         }
         loadSelected()
-        guard learn else { return }
 
-        LearnedVocabulary.learn(clean)
-        let pairs = Corrections.learn(original: entry.text, edited: clean)
+        if learn {
+            LearnedVocabulary.learn(clean)
+            let pairs = Corrections.learn(original: entry.text, edited: clean)
+            if !pairs.isEmpty { rememberCorrections(pairs, fixing: url) }
+            return
+        }
+        let known = Corrections.all
+        let pairs = Corrections.learn(original: entry.text, edited: clean).filter { !Corrections.isKnown($0, in: known) }
         guard !pairs.isEmpty else { return }
-        var dictionary = Corrections.all
-        for pair in pairs { dictionary[pair.from] = pair.to }
+        var counts = Corrections.candidates
+        let repeated = Corrections.noteRepeats(pairs, in: &counts, isWord: Corrections.isDictionaryWord)
+        Corrections.candidates = counts
+        if !repeated.isEmpty {
+            Diagnostics.log("slovník", "opakovaná oprava naučena (\(repeated.count))")
+            rememberCorrections(repeated, fixing: url)
+            return
+        }
+        panels.showToast(
+            title: L10n.t("Naučit se opravu?"),
+            message: pairs.map { "\($0.from) → \($0.to)" }.joined(separator: ", "),
+            primary: (label: L10n.t("Naučit se"), action: { [weak self] in
+                self?.rememberCorrections(pairs, fixing: url)
+            }),
+            secondary: nil
+        )
+    }
+
+    /// Adds word fixes to the corrections dictionary (their counts are done with) and offers them for the whole
+    /// transcript in a toast; the transcript changes only on that click.
+    private func rememberCorrections(_ pairs: [(from: String, to: String)], fixing url: URL) {
+        let dictionary = Corrections.adding(pairs, to: Corrections.all)
         Corrections.all = dictionary
         corrections = dictionary
+        var counts = Corrections.candidates
+        for pair in pairs { counts[Corrections.key(from: pair.from, to: pair.to)] = nil }
+        Corrections.candidates = counts
         panels.showToast(
             title: L10n.t("Naučil jsem se opravy"),
             message: pairs.map { "\($0.from) → \($0.to)" }.joined(separator: ", "),
@@ -3930,8 +3960,7 @@ final class AppModel: ObservableObject {
     func learnFromEdit() {
         let pairs = Corrections.learn(original: shownDictation, edited: lastDictation)
         guard !pairs.isEmpty else { return }
-        var dictionary = Corrections.all
-        for pair in pairs { dictionary[pair.from] = pair.to }
+        let dictionary = Corrections.adding(pairs, to: Corrections.all)
         Corrections.all = dictionary
         corrections = dictionary
         shownDictation = lastDictation
@@ -3951,8 +3980,14 @@ final class AppModel: ObservableObject {
         corrections = dictionary
     }
 
+    /// Removes a fix from Slovník. It is never learned again without asking (the toast still offers it).
     func removeCorrection(_ from: String) {
         var dictionary = Corrections.all
+        if let to = dictionary[from] {
+            var counts = Corrections.candidates
+            counts[Corrections.key(from: from, to: to)] = Corrections.refused
+            Corrections.candidates = counts
+        }
         dictionary.removeValue(forKey: from)
         Corrections.all = dictionary
         corrections = dictionary
