@@ -2615,6 +2615,26 @@ final class AppModel: ObservableObject {
 
     /// "Pokračovat" after the meeting ended: records on under the same name, and when that recording stops, its part is
     /// joined to the stopped meeting (MeetingMerge) and the whole meeting is refined again. Waits for the stop to finish.
+    /// "Pokračovat v nahrávání" on a meeting's page: offered for today's meetings that have their audio, while nothing
+    /// records, starts or finishes (the new part is joined to this meeting when it stops).
+    func canResumeRecording(_ meeting: MeetingFile, now: Date = Date()) -> Bool {
+        Self.mayResumeRecording(meetingDate: meeting.date, now: now,
+                                hasAudio: FileManager.default.fileExists(atPath: Notetaker.audioURL(for: meeting.url).path),
+                                busy: isMeetingRecording || isStartingMeeting || isFinalizing || isDictating)
+    }
+
+    nonisolated static func mayResumeRecording(meetingDate: Date, now: Date, hasAudio: Bool, busy: Bool,
+                                               calendar: Calendar = .current) -> Bool {
+        !busy && hasAudio && calendar.isDate(meetingDate, inSameDayAs: now) && meetingDate <= now
+    }
+
+    /// Records on into an existing meeting, the same way as "Pokračovat" after a call ended.
+    func resumeRecording(of meeting: MeetingFile) {
+        guard canResumeRecording(meeting) else { return }
+        Diagnostics.log("schůzka", "pokračování ručně: \(meeting.url.lastPathComponent)")
+        resumeMeeting(after: meeting.url)
+    }
+
     func resumeMeeting(after previous: URL?) {
         Task {
             var waited = 0

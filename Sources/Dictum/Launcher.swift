@@ -7,6 +7,8 @@ final class LauncherState: ObservableObject {
     @Published var expanded = false
     /// Button under the pointer; its label bubble is shown to the left of it.
     @Published var hovered: String?
+    /// The pointer is on or near the collapsed handle: the recording counter shows only then, so it stays out of the way.
+    @Published var nearHandle = false
     /// The "Notetaker stopped" banner, shown for a few seconds after a meeting recording ends.
     @Published var stopNotice: StopNotice?
     private var noticeWork: [DispatchWorkItem] = []
@@ -159,7 +161,9 @@ final class LauncherState: ObservableObject {
                 insideSince = nil
                 return
             }
-            guard Self.openZone(panel: panel.frame, scale: scale, handleScale: handleScale).contains(pointer) else {
+            let near = Self.openZone(panel: panel.frame, scale: scale, handleScale: handleScale).contains(pointer)
+            if near != nearHandle { withAnimation(.easeOut(duration: 0.15)) { nearHandle = near } }
+            guard near else {
                 insideSince = nil
                 return
             }
@@ -174,6 +178,7 @@ final class LauncherState: ObservableObject {
         }
 
         insideSince = nil
+        if nearHandle { nearHandle = false }
         if Self.keepOpenZone(panel: panel.frame, scale: scale).contains(pointer) {
             outsideSince = nil
             return
@@ -265,10 +270,11 @@ struct LauncherView: View {
         // Opening is driven by the pointer position near the handle (LauncherState.checkPointer).
     }
 
-    /// The recording handle with the counter beside it, so how long the recording runs is visible without opening anything.
+    /// The recording handle; the counter beside it appears only while the pointer is on or near the handle
+    /// (the user found a counter that is always there distracting, 2026-12-04).
     private var recordingHandle: some View {
         HStack(spacing: 6) {
-            if let start = model.recordingClockStart {
+            if state.nearHandle, let start = model.recordingClockStart {
                 recordingCounter(start)
             }
             recordingCapsule
@@ -467,7 +473,9 @@ struct LauncherView: View {
         }
         // Label bubble to the left of the button, like the Flow launcher.
         .overlay(alignment: .leading) {
-            if state.hovered == id {
+            // While recording, the open pill shows "Ukončit Notetaker 12:34" beside the meeting button until the
+            // pointer rests on another button, so the counter seen on the handle does not vanish when the pill opens.
+            if state.hovered == id || (since != nil && state.expanded && state.hovered == nil) {
                 HStack(spacing: 8) {
                     Text(label)
                         .font(.fig(15, .semibold))

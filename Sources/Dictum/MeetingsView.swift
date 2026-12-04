@@ -1525,6 +1525,24 @@ struct MeetingsView: View {
             .background(Capsule().fill(Theme.red.opacity(0.12)))
             .fixedSize()
         }
+        if model.canResumeRecording(meeting) {
+            Button { model.resumeRecording(of: meeting) } label: {
+                HStack(spacing: 5) {
+                    Circle().fill(Theme.red).frame(width: 7, height: 7)
+                    Text(L10n.t("Pokračovat v nahrávání"))
+                        .font(.fig(12, .semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Theme.red.opacity(0.12)))
+                .overlay(Capsule().stroke(Theme.red.opacity(0.35), lineWidth: 1))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.red)
+            .help(L10n.t("Nahrává dál a po zastavení připojí záznam na konec této schůzky."))
+            .fixedSize()
+        }
         if model.refining.contains(meeting.url) {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
@@ -1625,6 +1643,10 @@ struct MeetingsView: View {
     /// "…" menu: export, transcribe again, remove noise, delete.
     private func moreMenu(_ meeting: AppModel.MeetingFile) -> some View {
         Menu {
+            if model.canResumeRecording(meeting) {
+                Button(L10n.t("Pokračovat v nahrávání")) { model.resumeRecording(of: meeting) }
+                Divider()
+            }
             Button(L10n.t("Kopírovat shrnutí")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(model.summary, forType: .string)

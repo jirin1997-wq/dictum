@@ -1738,6 +1738,15 @@ enum SelfTest {
         let other = UUID()
         _ = taps.isDouble(other, now: 200)
         check(!taps.isDouble(id, now: 200.1), "taps of one shortcut do not count for another")
+        let noon = Date(timeIntervalSince1970: 1_796_400_000)
+        check(AppModel.mayResumeRecording(meetingDate: noon.addingTimeInterval(-3600), now: noon, hasAudio: true, busy: false),
+              "resume: a meeting from earlier today with audio can be resumed")
+        check(!AppModel.mayResumeRecording(meetingDate: noon.addingTimeInterval(-3 * 86_400), now: noon, hasAudio: true, busy: false),
+              "resume: an older meeting is not offered")
+        check(!AppModel.mayResumeRecording(meetingDate: noon.addingTimeInterval(-60), now: noon, hasAudio: false, busy: false),
+              "resume: a meeting without audio is not offered")
+        check(!AppModel.mayResumeRecording(meetingDate: noon.addingTimeInterval(-60), now: noon, hasAudio: true, busy: true),
+              "resume: nothing is offered while recording or finishing")
         let rightOption = DictationKey(keyCode: 61, modifiers: 0, keyName: nil)
         let optionSpace = DictationKey(keyCode: 49, modifiers: NSEvent.ModifierFlags.option.rawValue, keyName: "Space")
         let rightShift = DictationKey(keyCode: 60, modifiers: 0, keyName: nil)

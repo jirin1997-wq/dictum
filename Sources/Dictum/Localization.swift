@@ -914,6 +914,8 @@ enum L10n {
         ("Přepis vypadal jako šum (opakující se slova). Zkus to znovu.",
          "The transcript looked like noise (one word repeating). Try again."),
         ("Nezachytil jsem žádnou řeč.", "I did not catch any speech."),
+        ("Pokračovat v nahrávání", "Resume recording"),
+        ("Nahrává dál a po zastavení připojí záznam na konec této schůzky.", "Records on and adds the recording to the end of this meeting when it stops."),
         ("Mikrofon nic nenahrál", "The microphone recorded nothing"),
         ("Zkus to znovu. Když se to opakuje, zkontroluj mikrofon v Nastavení → Mikrofon.", "Try again. If it keeps happening, check the microphone in Settings → Microphone."),
         ("Zapni Claude v Nastavení → Připojení, nebo Apple Intelligence v Nastavení systému.",
