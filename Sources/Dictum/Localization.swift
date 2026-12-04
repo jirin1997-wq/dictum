@@ -928,6 +928,9 @@ enum L10n {
         ("Patří mluvčímu", "Belongs to speaker"),
         ("Nový mluvčí…", "New speaker…"),
         ("Replika přesunuta", "Line moved"),
+        ("Rozdělit: výběr patří mluvčímu", "Split: selection belongs to speaker"),
+        ("Rozdělit zde: zbytek patří mluvčímu", "Split here: the rest belongs to speaker"),
+        ("Replika rozdělena", "Line split"),
         ("Vrátit", "Undo"),
         ("Přepis se nepodařilo uložit.", "The transcript could not be saved."),
         // Feedback

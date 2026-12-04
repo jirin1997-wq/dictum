@@ -95,6 +95,7 @@ enum SelfTest {
         micUnitLabels()
         levelBars()
         calendarAgenda()
+        lineSplitting()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -3129,5 +3130,145 @@ extension SelfTest {
               "move line: a new speaker gets an Osoba number nobody uses")
         check(AppModel.orderedSpeakers(entries) == ["Já", "Roman Bílý", "Osoba 2", "Simona Horáková"],
               "move line: the menu lists each speaker once, as they first spoke")
+    }
+    /// Cutting one transcript line where someone else spoke inside it (`LineSplit`).
+    static func lineSplitting() {
+        let line = "Když prezident mluví, Dobrý den Václave. -Dobrý den. Když prezident jmenuje vládu, tak to platí."
+        let transcript = """
+        # Rozhovor – 4. 12. 2026 09:00
+
+        **Já** _00:01_: Začneme.
+
+        **Tomáš Krejčí** _00:10_: \(line)
+
+        **Já** _00:30_: Díky.
+        """
+        func range(_ part: String, in text: String = line) -> NSRange { (text as NSString).range(of: part) }
+        let middle = LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10",
+                                     text: line, selection: (line as NSString).range(of: "Dobrý den", options: .backwards),
+                                     to: "Jan Šebek")
+        let parsed = middle.map { AppModel.parse($0.transcript) } ?? []
+        // Characters before the answer "Dobrý den." (the user marked it without its dash and full stop).
+        let answer = line.distance(from: line.startIndex, to: line.range(of: "Dobrý den", options: .backwards)!.lowerBound)
+        check(parsed.map(\.speaker) == ["Já", "Tomáš Krejčí", "Jan Šebek", "Tomáš Krejčí", "Já"]
+              && parsed[1].text == "Když prezident mluví, Dobrý den Václave."
+              && parsed[2].text == "Dobrý den."
+              && parsed[3].text == "Když prezident jmenuje vládu, tak to platí."
+              && middle?.lineIndex == 2,
+              "split line: a sentence in the middle goes to the other speaker, the text around it stays")
+        check(parsed.count == 5 && parsed[1].time == "00:10"
+              && MeetingMerge.seconds(fromClock: parsed[1].time) <= MeetingMerge.seconds(fromClock: parsed[2].time)
+              && MeetingMerge.seconds(fromClock: parsed[2].time) <= MeetingMerge.seconds(fromClock: parsed[3].time)
+              && MeetingMerge.seconds(fromClock: parsed[3].time) < 30
+              && parsed[2].time == MeetingMerge.clock(10 + 20 * Double(answer) / Double(line.count)),
+              "split line: the first part keeps its time, later ones are placed by their share up to the next line")
+        check(middle?.transcript.contains("**Tomáš Krejčí** _00:10_: Když prezident mluví, Dobrý den Václave.\n\n**Jan Šebek**") == true
+              && middle?.transcript.hasPrefix("# Rozhovor – 4. 12. 2026 09:00\n\n**Já** _00:01_: Začneme.\n\n") == true
+              && middle?.transcript.hasSuffix("\n\n**Já** _00:30_: Díky.") == true,
+              "split line: the parts are lines of their own with blank lines, the rest of the file stays")
+
+        let start = LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10", text: line,
+                                    selection: range("Když prezident mluví,"), to: "Já").map { AppModel.parse($0.transcript) } ?? []
+        check(start.count == 4 && start[1].speaker == "Já" && start[1].time == "00:10" && start[1].text == "Když prezident mluví,"
+              && start[2].speaker == "Tomáš Krejčí" && start[2].text.hasPrefix("Dobrý den Václave."),
+              "split line: a mark at the start makes two lines, the first one with the original time")
+        let end = LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10", text: line,
+                                  selection: range("tak to platí"), to: "Osoba 3")
+        let endParsed = end.map { AppModel.parse($0.transcript) } ?? []
+        check(endParsed.count == 4 && endParsed[2].speaker == "Osoba 3" && endParsed[2].text == "tak to platí."
+              && endParsed[1].text.hasSuffix("jmenuje vládu,") && end?.lineIndex == 2,
+              "split line: a mark at the end takes its full stop along")
+        let whole = LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10", text: line,
+                                    selection: NSRange(location: 0, length: (line as NSString).length), to: "Já")
+        check(whole?.transcript == AppModel.movedLine(in: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10",
+                                                      text: line, to: "Já") && whole?.lineIndex == 1,
+              "split line: the whole line marked is the same as moving it")
+        check(LineSplit.parts(of: "Václave. -Dobrý den.", selection: range("Dobrý", in: "Václave. -Dobrý den."))
+              == [LineSplit.Part(text: "Václave.", offset: 0, selected: false),
+                  LineSplit.Part(text: "Dobrý", offset: 10, selected: true),
+                  LineSplit.Part(text: "den.", offset: 15, selected: false)]
+              && LineSplit.parts(of: "Ano. -Dobrý den.", selection: range("-Dobrý den.", in: "Ano. -Dobrý den."))?[1].text == "Dobrý den."
+              && LineSplit.parts(of: "Ano, prezident jmenuje.", selection: range("ezid", in: "Ano, prezident jmenuje."))?[1].text == "prezident",
+              "split line: speaker dashes and spaces are trimmed, a mark inside a word takes the whole word")
+        check(LineSplit.parts(of: line, selection: range(". -")) == nil
+              && LineSplit.parts(of: line, selection: NSRange(location: 0, length: 0)) == nil
+              && LineSplit.parts(of: "Ahoj", selection: NSRange(location: 2, length: 9)) == nil,
+              "split line: a mark with no word or out of the text is refused")
+
+        let times = LineSplit.times(start: 10, next: 12, text: "a b c d e f g h", offsets: [0, 4, 4, 12])
+        let lastLine = LineSplit.times(start: 30, next: nil, text: "jedna dva tři čtyři pět", offsets: [0, 10, 20])
+        let backwards = LineSplit.times(start: 30, next: 20, text: "jedna dva tři čtyři pět", offsets: [0, 10])
+        check(times == times.sorted() && times.first == 10 && (times.last ?? 99) < 12
+              && near(lastLine[1], 30.8) && near(lastLine[2], 31.6) && near(backwards[1], 30.8),
+              "split line: estimated times never go back, 0.4 s per word on the last line or a next line not later")
+        let late = LineSplit.split(transcript: "**Osoba 1** _101:59_: Raz dva tři čtyři pět. Šest.", index: 0, speaker: "Osoba 1",
+                                   time: "101:59", text: "Raz dva tři čtyři pět. Šest.", selection: range("Šest.", in: "Raz dva tři čtyři pět. Šest."),
+                                   to: "Já").map { AppModel.parse($0.transcript) } ?? []
+        check(late.map(\.time) == ["101:59", "102:01"], "split line: times keep the mm:ss stamps over 99 minutes")
+
+        check(LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10", text: "Jiný text.",
+                              selection: NSRange(location: 0, length: 4), to: "Já") == nil
+              && LineSplit.split(transcript: transcript, index: 7, speaker: "Tomáš Krejčí", time: "00:10", text: line,
+                                 selection: range("Dobrý"), to: "Já") == nil
+              && LineSplit.split(transcript: transcript, index: 1, speaker: "Tomáš Krejčí", time: "00:10", text: line,
+                                 selection: range("Dobrý"), to: "Tomáš Krejčí") == nil,
+              "split line: a line that changed meanwhile, is gone or the same speaker is not touched")
+
+        let caret = LineSplit.offer(NSRange(location: (line as NSString).range(of: "Když prezident jmenuje").location, length: 0), in: line)
+        check(caret?.isSelection == false && caret.map { (line as NSString).substring(with: $0.range) } == "Když prezident jmenuje vládu, tak to platí."
+              && LineSplit.offer(NSRange(location: 0, length: 0), in: line) == nil
+              && LineSplit.offer(NSRange(location: (line as NSString).length, length: 0), in: line) == nil
+              && LineSplit.offer(range("Dobrý den Václave."), in: line)?.isSelection == true
+              && LineSplit.offer(range(". -"), in: line) == nil,
+              "split line: the menu offers a mark, or the rest of the line from a caret inside it")
+
+        // A drag from just after "Václave": the full stop stays with that sentence, the dash goes.
+        let short = "Dobrý den Václave. -Dobrý den. Když prezident řekl"
+        check(LineSplit.parts(of: short, selection: range(". -Dobrý den", in: short)).map { $0.map(\.text) }
+              == ["Dobrý den Václave.", "Dobrý den.", "Když prezident řekl"]
+              && LineSplit.parts(of: short, selection: range(". -Dobrý den", in: short))?[1].selected == true,
+              "split line: a mark starting on the punctuation before it leaves that punctuation where it was")
+        let caretAfter = LineSplit.offer(NSRange(location: range(". -Dobrý", in: short).location, length: 0), in: short)
+        check(caretAfter.flatMap { LineSplit.parts(of: short, selection: $0.range) }.map { $0.map(\.text) }
+              == ["Dobrý den Václave.", "Dobrý den. Když prezident řekl"],
+              "split line: a caret right before a full stop splits after it")
+
+        // Decomposed accents (NFD): a range cutting "y" from its accent takes the whole character.
+        let nfd = "Ahoj. Dobry\u{0301} den. Konec"
+        let cut = LineSplit.parts(of: nfd, selection: NSRange(location: 6, length: 5))
+        check(cut.map { $0.map(\.text) } == ["Ahoj.", "Dobry\u{0301}", "den. Konec"]
+              && cut?.contains(where: { $0.text.unicodeScalars.first.map { $0.properties.isGraphemeExtend } == true }) == false
+              && LineSplit.offer(NSRange(location: 11, length: 0), in: nfd).map { $0.range.location } == 10,
+              "split line: a range or caret inside a character never leaves a lone accent")
+
+        // Undo: the parts go back to one line, also after the split-off speaker (or the original one) was renamed.
+        if let split = middle {
+            let restored = LineSplit.unsplit(transcript: split.transcript, index: 1, written: split.written,
+                                             speaker: "Tomáš Krejčí", time: "00:10", text: line)
+            let renamed = split.transcript.replacingOccurrences(of: "**Jan Šebek**", with: "**Václav Novák**")
+            let ownerRenamed = split.transcript.replacingOccurrences(of: "**Tomáš Krejčí**", with: "**Martin Veselý**")
+            let edited = split.transcript.replacingOccurrences(of: ": Dobrý den.\n", with: ": Dobrý den, pane.\n")
+            check(restored == transcript
+                  && LineSplit.unsplit(transcript: renamed, index: 1, written: split.written, speaker: "Tomáš Krejčí",
+                                       time: "00:10", text: line) == transcript
+                  && LineSplit.unsplit(transcript: ownerRenamed, index: 1, written: split.written, speaker: "Tomáš Krejčí",
+                                       time: "00:10", text: line)
+                     == transcript.replacingOccurrences(of: "**Tomáš Krejčí**", with: "**Martin Veselý**"),
+                  "split line: undo puts the line back, whoever was named since")
+            check(LineSplit.unsplit(transcript: edited, index: 1, written: split.written, speaker: "Tomáš Krejčí",
+                                    time: "00:10", text: line) == nil
+                  && LineSplit.unsplit(transcript: split.transcript, index: 0, written: split.written, speaker: "Tomáš Krejčí",
+                                       time: "00:10", text: line) == nil
+                  && LineSplit.unsplit(transcript: transcript, index: 1, written: split.written, speaker: "Tomáš Krejčí",
+                                       time: "00:10", text: line) == nil,
+                  "split line: undo is refused once a part was edited or the parts are not there")
+        } else {
+            check(false, "split line: undo puts the line back, whoever was named since")
+        }
+        if let wholeSplit = whole {
+            check(LineSplit.unsplit(transcript: wholeSplit.transcript, index: 1, written: wholeSplit.written,
+                                    speaker: "Tomáš Krejčí", time: "00:10", text: line) == transcript,
+                  "split line: undo of a whole line marked moves it back")
+        }
     }
 }

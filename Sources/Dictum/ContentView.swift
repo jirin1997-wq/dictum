@@ -724,10 +724,51 @@ struct TranscriptBubble: View {
     /// (nil: a new speaker).
     var moveTargets: [String] = []
     var onMoveLine: ((String?) -> Void)? = nil
+    /// Set by the meeting view: cuts the line where someone else spoke inside it. The marked range (UTF-16, in the
+    /// line's text) goes to the speaker given (nil: a new one), the text around it stays (see `LineSplit`).
+    var onSplitLine: ((NSRange, String?) -> Void)? = nil
     @ObservedObject private var nameDrafts = SpeakerNameDrafts.shared
+    @ObservedObject private var selection = BubbleSelection.shared
     private var nameKey: String { "line:\(entry.index)" }
 
     private var isMe: Bool { entry.speaker == "Já" }
+
+    /// Speakers this line or a part of it can be given to.
+    private var otherSpeakers: [String] { moveTargets.filter { $0 != entry.speaker } }
+
+    /// "Rozdělit" for a marked range, or for the caret (the rest of the line): its title and the range to split off.
+    private func splitOffer(_ range: NSRange) -> (title: String, range: NSRange)? {
+        guard onSplitLine != nil, let offer = LineSplit.offer(range, in: entry.text) else { return nil }
+        return (offer.isSelection ? L10n.t("Rozdělit: výběr patří mluvčímu") : L10n.t("Rozdělit zde: zbytek patří mluvčímu"),
+                offer.range)
+    }
+
+    /// The context menu of a right click on the text itself (an AppKit menu: the text view shows it, not SwiftUI).
+    /// The same items as `.contextMenu` below, with the split for the marked text or the caret first.
+    func textMenu(_ range: NSRange) -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        func submenu(_ title: String, _ pick: @escaping (String?) -> Void) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            for name in otherSpeakers { menu.addItem(ActionMenuItem(name) { pick(name) }) }
+            if !otherSpeakers.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(ActionMenuItem(L10n.t("Nový mluvčí…")) { pick(nil) })
+            item.submenu = menu
+            return item
+        }
+        if let onSplitLine, let offer = splitOffer(range) {
+            items += [submenu(offer.title) { onSplitLine(offer.range, $0) }, .separator()]
+        }
+        if let onEdit { items.append(ActionMenuItem(L10n.t("Upravit text…"), handler: onEdit)) }
+        if !isMe {
+            let label = entry.speaker
+            items.append(ActionMenuItem(L10n.t("Pojmenovat mluvčího…")) { SpeakerDialogState.shared.ask(label: label) })
+        }
+        if let onMoveLine { items.append(submenu(L10n.t("Patří mluvčímu"), onMoveLine)) }
+        if let onDelete { items += [.separator(), ActionMenuItem(L10n.t("Smazat repliku"), handler: onDelete)] }
+        while items.last?.isSeparatorItem == true { items.removeLast() }
+        return items
+    }
 
     private func commitInlineEdit() {
         onInlineSave?(inline.text)
@@ -879,10 +920,17 @@ struct TranscriptBubble: View {
                 .frame(maxWidth: 600, alignment: .leading)
             } else {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(entry.text)
-                        .font(.fig(15))
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
+                    Group {
+                        if onSplitLine != nil {
+                            // Selectable like the plain text below, and it tells which part is marked.
+                            BubbleText(text: entry.text, index: entry.index, menu: textMenu)
+                        } else {
+                            Text(entry.text)
+                                .font(.fig(15))
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                        }
+                    }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .frame(maxWidth: 600, alignment: .leading)
@@ -914,6 +962,22 @@ struct TranscriptBubble: View {
             }
         }
         .contextMenu {
+            // A right click beside the text (its padding, the name): the split for what is marked in this line.
+            // Only a real mark: a caret is not drawn in the read-only text, so splitting at one would cut the line
+            // where the user cannot see (the caret split stays in the text's own menu, at the click).
+            if let onSplitLine, let mark = selection.range(index: entry.index, text: entry.text), mark.length > 0,
+               let offer = splitOffer(mark) {
+                Menu(offer.title) {
+                    if !otherSpeakers.isEmpty {
+                        ForEach(otherSpeakers, id: \.self) { name in
+                            Button(name) { onSplitLine(offer.range, name) }
+                        }
+                        Divider()
+                    }
+                    Button(L10n.t("Nový mluvčí…")) { onSplitLine(offer.range, nil) }
+                }
+                Divider()
+            }
             if let onEdit {
                 Button(L10n.t("Upravit text…"), action: onEdit)
             }

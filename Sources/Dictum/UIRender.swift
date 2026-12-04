@@ -210,6 +210,62 @@ enum UIRender {
                 }
                 .padding(24)
                 .background(Theme.canvas))
+            // A line with someone else's answer inside it, the answer marked (as the user would before a right click),
+            // and the same transcript after "Rozdělit: výběr patří mluvčímu ▸ Simona Horáková". Fictional people, nothing
+            // is read or written. The right-click menu of the marked text is printed (menus do not draw off screen).
+            case "split-line":
+                let long = "Takže to shrnu, dobrý den Simono. -Dobrý den. Když se podíváme na čísla, kampaň vyšla nad plán."
+                let transcript = """
+                # Plánování kampaně · 4. 12. 2026 10:00
+
+                **Já** _00:01_: Můžeme začít.
+
+                **Roman Bílý** _00:06_: \(long)
+
+                **Simona Horáková** _00:31_: Díky, to se hodí do souhrnu.
+                """
+                // DICTUM_RENDER_SPLIT_FROM_STOP=1: the mark dragged from right after "Simono" (". -Dobrý den").
+                let marked = env["DICTUM_RENDER_SPLIT_FROM_STOP"] == "1" ? (long as NSString).range(of: ". -Dobrý den")
+                    : (long as NSString).range(of: "Dobrý den", options: .backwards)
+                let before = AppModel.parse(transcript)
+                let after = LineSplit.split(transcript: transcript, index: 1, speaker: "Roman Bílý", time: "00:06", text: long,
+                                            selection: marked, to: "Simona Horáková").map { AppModel.parse($0.transcript) } ?? []
+                BubbleText.previewMark = (long, marked)
+                TranscriptBubble.assignColors(before.map(\.speaker))
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                func bubbles(_ entries: [AppModel.TranscriptEntry]) -> some View {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            TranscriptBubble(entry: entry,
+                                             showHeader: index == 0 || entries[index - 1].speaker != entry.speaker,
+                                             onInlineSave: { _ in },
+                                             moveTargets: AppModel.orderedSpeakers(entries),
+                                             onMoveLine: { _ in },
+                                             onSplitLine: { _, _ in })
+                        }
+                    }
+                }
+                func titles(_ items: [NSMenuItem], depth: Int = 0) -> [String] {
+                    items.flatMap { item -> [String] in
+                        let own = String(repeating: "    ", count: depth) + (item.isSeparatorItem ? "—" : item.title + (item.submenu == nil ? "" : " ▸"))
+                        return [own] + titles(item.submenu?.items ?? [], depth: depth + 1)
+                    }
+                }
+                let menuBubble = TranscriptBubble(entry: before[1], onInlineSave: { _ in }, moveTargets: AppModel.orderedSpeakers(before),
+                                                  onMoveLine: { _ in }, onSplitLine: { _, _ in })
+                print("menu (selection):\n" + titles(menuBubble.textMenu(marked)).joined(separator: "\n"))
+                let caret = NSRange(location: (long as NSString).range(of: "Když se").location, length: 0)
+                print("menu (caret):\n" + titles(menuBubble.textMenu(caret)).joined(separator: "\n"))
+                part = AnyView(VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: "Před: \"\((long as NSString).substring(with: marked))\" označené").font(.fig(12, .semibold)).foregroundStyle(.secondary)
+                    bubbles(before)
+                    Divider().padding(.vertical, 8)
+                    Text(verbatim: "Po rozdělení → Simona Horáková").font(.fig(12, .semibold)).foregroundStyle(.secondary)
+                    bubbles(after)
+                    Spacer()
+                }
+                .padding(24)
+                .background(Theme.canvas))
             // The "Kdo mluvil?" chip of "Osoba 2" open for rewriting: the same picker as above a line, chip-sized.
             case "speaker-chip-rename":
                 TranscriptBubble.assignColors(["Já", "Roman Bílý", "Osoba 2", "Simona Horáková"])

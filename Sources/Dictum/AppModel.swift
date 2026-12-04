@@ -634,6 +634,56 @@ final class AppModel: ObservableObject {
                          }), secondary: nil)
     }
 
+    /// Cuts one line of the open meeting where someone else spoke inside it: the part in `range` (UTF-16, in the
+    /// line's text) goes to `target` (nil: a new speaker, whose name field opens right away), the text before and after
+    /// it stays with the line's speaker as lines of their own (see `LineSplit.split`). Like `moveEntry`, only the
+    /// transcript changes (no voice learns from it), it is backed up before the first change (`.md.bak`), and a toast
+    /// offers to put the line back as it was, as long as the parts are still there with their times and texts (a
+    /// speaker named or renamed since does not stand in the way; see `LineSplit.unsplit`).
+    func splitEntry(_ entry: TranscriptEntry, range: NSRange, to target: String?) {
+        guard let url = selected?.url, !isBusy(url) else { return }
+        let samples = (try? Data(contentsOf: SpeakerSample.sidecarURL(for: url)))
+            .flatMap { try? JSONDecoder().decode([SpeakerSample].self, from: $0) } ?? []
+        let speaker = target ?? Self.newSpeakerLabel(existing: entries.map(\.speaker) + samples.map(\.label))
+        guard speaker != entry.speaker, !speaker.isEmpty else { return }
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let result = LineSplit.split(transcript: text, index: entry.index, speaker: entry.speaker, time: entry.time,
+                                           text: entry.text, selection: range, to: speaker) else {
+            lastError = L10n.t("Replika se mezitím změnila. Zkus to znovu.")
+            loadSelected()
+            return
+        }
+        guard Self.backupBeforeRename(url), (try? result.transcript.write(to: url, atomically: true, encoding: .utf8)) != nil else {
+            lastError = L10n.t("Přepis se nepodařilo uložit.")
+            return
+        }
+        Diagnostics.log("mluvčí", "replika \(entry.index) rozdělena, část → \(speaker)")
+        BubbleSelection.shared.clear()
+        loadSelected()
+        let nameKey = "line:\(result.lineIndex)"
+        if target == nil { SpeakerNameDrafts.shared.editing = nameKey }
+        panels.showToast(title: L10n.t("Replika rozdělena"), message: "\(entry.speaker) → \(speaker)",
+                         primary: (label: L10n.t("Vrátit"), action: { [weak self] in
+                             guard let self, self.selected?.url == url, !self.isBusy(url) else { return }
+                             if SpeakerNameDrafts.shared.editing == nameKey { SpeakerNameDrafts.shared.editing = nil }
+                             // The parts as the split wrote them, whoever speaks them now (the new speaker may
+                             // have been named in the field that opened). A part edited or moved since stops it.
+                             guard let current = try? String(contentsOf: url, encoding: .utf8),
+                                   let restored = LineSplit.unsplit(transcript: current, index: entry.index,
+                                                                    written: result.written, speaker: entry.speaker,
+                                                                    time: entry.time, text: entry.text) else {
+                                 self.lastError = L10n.t("Přepis se mezitím změnil. Zkus to znovu.")
+                                 return
+                             }
+                             guard (try? restored.write(to: url, atomically: true, encoding: .utf8)) != nil else {
+                                 self.lastError = L10n.t("Přepis se nepodařilo uložit.")
+                                 return
+                             }
+                             Diagnostics.log("mluvčí", "rozdělení repliky \(entry.index) vráceno")
+                             self.loadSelected()
+                         }), secondary: nil)
+    }
+
     /// The transcript with line `index` (counted among the "**Speaker** _mm:ss_: text" lines) given to `target`.
     /// The time, the text, the heading and every other line stay as they are. Nil when that line is not the expected
     /// one any more (the file changed after the view read it) or the index is out of range.

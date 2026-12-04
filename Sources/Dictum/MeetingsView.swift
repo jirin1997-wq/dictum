@@ -842,7 +842,8 @@ struct MeetingsView: View {
                                     nameSuggestions: renaming?.index == entry.index ? suggestions : [],
                                     onPickSpeaker: { pick in model.pickSpeaker(label: entry.speaker, pick) },
                                     moveTargets: speakers,
-                                    onMoveLine: { target in model.moveEntry(entry, to: target) }
+                                    onMoveLine: { target in model.moveEntry(entry, to: target) },
+                                    onSplitLine: { range, target in model.splitEntry(entry, range: range, to: target) }
                                 )
                                 .id(entry.index)
                                 // The line a search result opened: marked until another one is opened.
