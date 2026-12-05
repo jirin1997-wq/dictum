@@ -1545,7 +1545,9 @@ enum SelfTest {
         check(G.decide(configured: true, bundled: false, environment: none, arguments: [], session: .signedOut, busy: false) == .open(required: false)
               && !G.isRequired(configured: true, bundled: false, environment: none, arguments: ["Dictum"]),
               "account gate: the bare swift build binary never signs in (no Keychain, no network)")
-        check(!G.isBundled, "account gate: the self test runs unbundled")
+        // verify-install runs this self test inside the packaged app: a harness never signs in, bundled or not.
+        check(!G.isRequired(configured: true, bundled: true, environment: ["DICTUM_SELFTEST": "1"], arguments: []),
+              "account gate: the self test never signs in, bundled or not")
         for variable in ["DICTUM_SELFTEST", "DICTUM_RENDER_UI", "DICTUM_EVAL", "DICTUM_REPROCESS"] {
             check(G.decide(configured: true, bundled: true, environment: [variable: "1"], arguments: [], session: .signedOut, busy: false) == .open(required: false),
                   "account gate: \(variable) never asks to sign in")
