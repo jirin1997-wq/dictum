@@ -23,6 +23,8 @@
 	</array>
 	<key>DictumFeedbackEndpoint</key>
 	<string>jirin1997-wq/dictum-feedback</string>
+	<key>DictumGoogleClientID</key>
+	<string>30738496058-7idh7epf5mou2b37steka6i3d1icqb6c.apps.googleusercontent.com</string>
 	<key>DictumSupabaseKey</key>
 	<string>sb_publishable_QaYb3P-OarsOLTU7Yplvew_Z2useICI</string>
 	<key>DictumSupabaseURL</key>

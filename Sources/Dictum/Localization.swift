@@ -980,6 +980,7 @@ enum L10n {
         ("tohoto poskytovatele", "this provider"),
         ("okno přihlášení se neotevřelo", "the sign-in window did not open"),
         ("chybí kód přihlášení", "the sign-in code is missing"),
+        ("odpověď nepatří k tomuto přihlášení", "the answer does not belong to this sign-in"),
         ("Změna je uložená v Macu a odešle se, až bude připojení.", "The change is saved on this Mac and will be sent once you are online."),
         ("Účet je smazaný. Nahrávky a přepisy zůstaly v tomto Macu.", "The account is deleted. Recordings and transcripts stayed on this Mac."),
         ("Přihlas se do Dicta", "Sign in to Dictum"),

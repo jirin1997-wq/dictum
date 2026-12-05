@@ -49,6 +49,7 @@ unset FEEDBACK_TOKEN
 if [[ "${DICTUM_NO_SIGNIN:-}" == "1" ]]; then
     /usr/libexec/PlistBuddy -c "Delete :DictumSupabaseURL" "$APP/Contents/Info.plist" 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Delete :DictumSupabaseKey" "$APP/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Delete :DictumGoogleClientID" "$APP/Contents/Info.plist" 2>/dev/null || true
     echo "Sign-in: off (DICTUM_NO_SIGNIN=1)"
 fi
 

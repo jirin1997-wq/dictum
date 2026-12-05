@@ -3,17 +3,17 @@ import AuthenticationServices
 import Network
 import SwiftUI
 
-/// The browser sheet of the sign-in (ASWebAuthenticationSession). It catches the dictum://auth-callback redirect
-/// itself; a dictum:// link opened through Launch Services never reaches it (any web page could open one).
+/// The browser sheet of the sign-in (ASWebAuthenticationSession). It catches the redirect (dictum://auth-callback,
+/// or Google's reversed client ID) itself; a dictum:// link opened through Launch Services never reaches it (any web page could open one).
 @MainActor
 final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
     private var continuation: CheckedContinuation<URL, Error>?
 
-    func start(url: URL) async throws -> URL {
+    func start(url: URL, callbackScheme: String = SupabaseAuthURL.callbackScheme) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
-            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: SupabaseAuthURL.callbackScheme) { [weak self] callback, error in
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: callbackScheme) { [weak self] callback, error in
                 Task { @MainActor in self?.finish(callback: callback, error: error) }
             }
             session.presentationContextProvider = self
@@ -302,25 +302,15 @@ final class AccountStore: ObservableObject {
             do {
                 try await checkProviderEnabled(provider, config: config)
                 guard signInAttempt == attempt else { throw AccountError.cancelled }
-                let verifier = PKCE.verifier()
-                let url = SupabaseAuthURL.authorize(config: config, provider: provider, challenge: PKCE.challenge(for: verifier))
                 NSApp.activate(ignoringOtherApps: true)
-                let callback = try await web.start(url: url)
-                guard signInAttempt == attempt else { throw AccountError.cancelled }
-                switch AuthCallback.parse(callback) {
-                case .error(let message)?:
-                    throw AccountError.from(message: message, provider: provider)
-                case .code(let code)?:
-                    let (data, status) = try await Self.send(SupabaseRequest.exchangeCode(config: config, code: code, verifier: verifier))
-                    guard signInAttempt == attempt else { throw AccountError.cancelled }
-                    guard (200..<300).contains(status), let signedIn = SupabaseSession.decode(data) else {
-                        let message = AccountError.serverMessage(data).message ?? "HTTP \(status)"
-                        throw AccountError.from(message: message, provider: provider)
-                    }
-                    await completeSignIn(signedIn, provider: provider)
-                case nil:
-                    throw AccountError.server(L10n.t("chybí kód přihlášení"))
+                let signedIn: SupabaseSession
+                if provider == .google, let clientID = config.googleClientID {
+                    signedIn = try await signInWithGoogle(config: config, clientID: clientID, attempt: attempt)
+                } else {
+                    signedIn = try await signInThroughSupabase(provider, config: config, attempt: attempt)
                 }
+                guard signInAttempt == attempt else { throw AccountError.cancelled }
+                await completeSignIn(signedIn, provider: provider)
             } catch AccountError.cancelled {
                 Diagnostics.log("účet", "přihlášení přes \(provider.rawValue) zrušeno")
             } catch {
@@ -330,6 +320,62 @@ final class AccountStore: ObservableObject {
                 if !(offline && !isOnline) { errorMessage = Self.message(for: error) }
                 Diagnostics.log("účet", "přihlášení přes \(provider.rawValue) selhalo: \(Self.logText(error))")
             }
+        }
+    }
+
+    /// The web sign-in of Supabase: its page sends the user to the provider and back to dictum://auth-callback.
+    private func signInThroughSupabase(_ provider: AuthProvider, config: SupabaseConfig, attempt: Int) async throws -> SupabaseSession {
+        let verifier = PKCE.verifier()
+        let url = SupabaseAuthURL.authorize(config: config, provider: provider, challenge: PKCE.challenge(for: verifier))
+        let callback = try await web.start(url: url)
+        guard signInAttempt == attempt else { throw AccountError.cancelled }
+        switch AuthCallback.parse(callback) {
+        case .error(let message)?:
+            throw AccountError.from(message: message, provider: provider)
+        case .code(let code)?:
+            let (data, status) = try await Self.send(SupabaseRequest.exchangeCode(config: config, code: code, verifier: verifier))
+            guard signInAttempt == attempt else { throw AccountError.cancelled }
+            guard (200..<300).contains(status), let signedIn = SupabaseSession.decode(data) else {
+                let message = AccountError.serverMessage(data).message ?? "HTTP \(status)"
+                throw AccountError.from(message: message, provider: provider)
+            }
+            return signedIn
+        case nil:
+            throw AccountError.server(L10n.t("chybí kód přihlášení"))
+        }
+    }
+
+    /// Google directly (`GoogleDirect`): the code for Google's ID token, the ID token for a Supabase session.
+    private func signInWithGoogle(config: SupabaseConfig, clientID: String, attempt: Int) async throws -> SupabaseSession {
+        let verifier = PKCE.verifier()
+        let state = PKCE.verifier()
+        let nonce = PKCE.verifier()
+        let url = GoogleDirect.authorize(clientID: clientID, challenge: PKCE.challenge(for: verifier), state: state,
+                                         hashedNonce: GoogleDirect.hashedNonce(nonce))
+        let callback = try await web.start(url: url, callbackScheme: GoogleDirect.callbackScheme(clientID: clientID))
+        guard signInAttempt == attempt else { throw AccountError.cancelled }
+        switch GoogleDirect.parse(callback, clientID: clientID, state: state) {
+        case .error(let message)?:
+            throw AccountError.from(message: message, provider: .google)
+        case .wrongState?:
+            throw AccountError.server(L10n.t("odpověď nepatří k tomuto přihlášení"))
+        case nil:
+            throw AccountError.server(L10n.t("chybí kód přihlášení"))
+        case .code(let code)?:
+            let (tokens, tokenStatus) = try await Self.send(GoogleDirect.tokenRequest(clientID: clientID, code: code, verifier: verifier))
+            guard signInAttempt == attempt else { throw AccountError.cancelled }
+            guard (200..<300).contains(tokenStatus), let idToken = GoogleDirect.idToken(tokens) else {
+                let message = AccountError.serverMessage(tokens).message ?? AccountError.serverMessage(tokens).code
+                throw AccountError.from(message: message ?? "Google HTTP \(tokenStatus)", provider: .google)
+            }
+            let (data, status) = try await Self.send(SupabaseRequest.signInWithIDToken(config: config, idToken: idToken, nonce: nonce))
+            guard signInAttempt == attempt else { throw AccountError.cancelled }
+            guard (200..<300).contains(status), let signedIn = SupabaseSession.decode(data) else {
+                let answer = AccountError.serverMessage(data)
+                if answer.code == "provider_disabled" { throw AccountError.providerDisabled(AuthProvider.google.title) }
+                throw AccountError.from(message: answer.message ?? "HTTP \(status)", provider: .google)
+            }
+            return signedIn
         }
     }
 

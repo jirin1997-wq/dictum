@@ -45,16 +45,21 @@ enum ConsentText {
 struct SupabaseConfig: Equatable {
     let url: URL
     let key: String
+    /// The iOS-type Google OAuth client the app signs in with directly (`GoogleDirect`). Without it Google goes
+    /// through the Supabase web redirect like the other providers.
+    var googleClientID: String? = nil
 
     static let urlInfoKey = "DictumSupabaseURL"
     static let keyInfoKey = "DictumSupabaseKey"
+    static let googleClientInfoKey = "DictumGoogleClientID"
 
     static func from(info: [String: Any]?) -> SupabaseConfig? {
         guard let raw = (info?[urlInfoKey] as? String)?.trimmingCharacters(in: .whitespaces),
               let key = (info?[keyInfoKey] as? String)?.trimmingCharacters(in: .whitespaces), !key.isEmpty,
               let url = URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw),
               url.scheme == "https", url.host != nil else { return nil }
-        return SupabaseConfig(url: url, key: key)
+        let google = (info?[googleClientInfoKey] as? String)?.trimmingCharacters(in: .whitespaces)
+        return SupabaseConfig(url: url, key: key, googleClientID: google.flatMap { GoogleDirect.isClientID($0) ? $0 : nil })
     }
 
     static let current: SupabaseConfig? = from(info: Bundle.main.infoDictionary)
@@ -152,6 +157,97 @@ enum SupabaseAuthURL {
     /// Whether a URL opened by macOS is a sign-in callback (and not some other dictum:// link).
     static func isCallback(_ url: URL) -> Bool {
         url.scheme?.lowercased() == callbackScheme && url.host?.lowercased() == "auth-callback"
+    }
+}
+
+// MARK: - Google, directly
+
+/// Google sign-in without the Supabase web redirect. The app gets an ID token from Google itself (an iOS-type OAuth
+/// client: PKCE, no secret) and hands it to Supabase (grant_type=id_token), so Google's page shows no supabase.co
+/// address. The client ID is public; Supabase accepts its tokens because it is listed in the Google provider's
+/// Client IDs.
+enum GoogleDirect {
+    static let clientSuffix = ".apps.googleusercontent.com"
+    static let scopes = "openid email profile"
+
+    static func isClientID(_ value: String) -> Bool {
+        value.hasSuffix(clientSuffix) && value.count > clientSuffix.count && !value.contains(" ")
+    }
+
+    /// The reversed client ID: the redirect scheme Google gives every iOS client.
+    static func callbackScheme(clientID: String) -> String {
+        "com.googleusercontent.apps." + clientID.dropLast(clientSuffix.count)
+    }
+
+    static func redirect(clientID: String) -> String {
+        callbackScheme(clientID: clientID) + ":/oauth2redirect"
+    }
+
+    static func authorize(clientID: String, challenge: String, state: String, hashedNonce: String) -> URL {
+        var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        components.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "redirect_uri", value: redirect(clientID: clientID)),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: scopes),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "nonce", value: hashedNonce),
+            URLQueryItem(name: "prompt", value: "select_account")
+        ]
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return components.url!
+    }
+
+    enum Callback: Equatable {
+        case code(String)
+        case error(String)
+        /// The state does not match this sign-in: an old or foreign redirect.
+        case wrongState
+    }
+
+    static func parse(_ url: URL, clientID: String, state: String) -> Callback? {
+        guard url.scheme?.lowercased() == callbackScheme(clientID: clientID).lowercased() else { return nil }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? {
+            items.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        // The state first (RFC 6749 4.1.2.1): an error redirect of another sign-in must not end this one either.
+        guard value("state") == state else { return .wrongState }
+        if let error = value("error") { return .error(error == "access_denied" ? error : value("error_description") ?? error) }
+        return value("code").map(Callback.code)
+    }
+
+    /// SHA-256 of the raw nonce in hex. Google puts it in the ID token; Supabase gets the raw nonce and compares.
+    static func hashedNonce(_ raw: String) -> String {
+        SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The code from the redirect for Google's tokens (no client secret: the verifier proves the app).
+    static func tokenRequest(clientID: String, code: String, verifier: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = form([
+            ("client_id", clientID), ("code", code), ("code_verifier", verifier),
+            ("grant_type", "authorization_code"), ("redirect_uri", redirect(clientID: clientID))
+        ])
+        return request
+    }
+
+    static func form(_ fields: [(String, String)]) -> Data {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return Data(fields.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
+            .joined(separator: "&").utf8)
+    }
+
+    /// The ID token of Google's token answer.
+    static func idToken(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["id_token"] as? String, !token.isEmpty else { return nil }
+        return token
     }
 }
 
@@ -374,6 +470,12 @@ enum SupabaseRequest {
              body: AccountPayload.json(["auth_code": code, "code_verifier": verifier]))
     }
 
+    /// Google's ID token for a Supabase session (the direct Google sign-in). `nonce` is the raw nonce.
+    static func signInWithIDToken(config: SupabaseConfig, idToken: String, nonce: String) -> URLRequest {
+        make(config: config, path: "auth/v1/token", query: [URLQueryItem(name: "grant_type", value: "id_token")],
+             method: "POST", body: AccountPayload.json(["provider": "google", "id_token": idToken, "nonce": nonce]))
+    }
+
     static func refresh(config: SupabaseConfig, refreshToken: String) -> URLRequest {
         make(config: config, path: "auth/v1/token", query: [URLQueryItem(name: "grant_type", value: "refresh_token")],
              method: "POST", body: AccountPayload.json(["refresh_token": refreshToken]))
@@ -455,7 +557,8 @@ enum AccountError: LocalizedError, Equatable {
     static func from(message: String, provider: AuthProvider?) -> AccountError {
         let lower = message.lowercased()
         if lower.contains("provider is not enabled") || lower.contains("unsupported provider")
-            || lower.contains("provider not enabled") {
+            || lower.contains("provider not enabled") || lower.contains("provider_disabled")
+            || (lower.contains("provider") && lower.contains("is not enabled")) {
             return .providerDisabled(provider?.title ?? L10n.t("tohoto poskytovatele"))
         }
         if lower.contains("email") && lower.contains("external provider") { return .missingEmail }

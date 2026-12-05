@@ -1368,8 +1368,37 @@ enum SelfTest {
               && SupabaseConfig.from(info: nil) == nil,
               "account: no configuration without a key, without https or without Info.plist")
         check(SupabaseConfig.current?.url.host == "okyspwqmjqnracovovzb.supabase.co"
-              && SupabaseConfig.current?.key.hasPrefix("sb_publishable_") == true,
-              "account: Info.plist carries the project URL and the publishable key")
+              && SupabaseConfig.current?.key.hasPrefix("sb_publishable_") == true
+              && SupabaseConfig.current?.googleClientID?.hasSuffix(".apps.googleusercontent.com") == true,
+              "account: Info.plist carries the project URL, the publishable key and the Google client")
+        let googleClient = "123-abc.apps.googleusercontent.com"
+        check(GoogleDirect.callbackScheme(clientID: googleClient) == "com.googleusercontent.apps.123-abc"
+              && GoogleDirect.redirect(clientID: googleClient) == "com.googleusercontent.apps.123-abc:/oauth2redirect"
+              && !GoogleDirect.isClientID("x") && !GoogleDirect.isClientID(".apps.googleusercontent.com")
+              && SupabaseConfig.from(info: ["DictumSupabaseURL": "https://p.supabase.co", "DictumSupabaseKey": "k",
+                                            "DictumGoogleClientID": "nonsense"])?.googleClientID == nil,
+              "google: the redirect is the reversed client ID; an invalid client ID is ignored")
+        let googleURL = GoogleDirect.authorize(clientID: googleClient, challenge: "ch", state: "st", hashedNonce: "hn")
+        let googleItems = URLComponents(url: googleURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        check(googleURL.host == "accounts.google.com"
+              && googleItems.first { $0.name == "code_challenge_method" }?.value == "S256"
+              && googleItems.first { $0.name == "scope" }?.value == "openid email profile"
+              && googleItems.first { $0.name == "nonce" }?.value == "hn"
+              && googleItems.first { $0.name == "state" }?.value == "st",
+              "google: the sign-in page asks with PKCE, state and nonce")
+        let redirect = { (query: String) in URL(string: "com.googleusercontent.apps.123-abc:/oauth2redirect?" + query)! }
+        check(GoogleDirect.parse(redirect("state=st&code=4%2Fabc"), clientID: googleClient, state: "st") == .code("4/abc")
+              && GoogleDirect.parse(redirect("state=other&code=x"), clientID: googleClient, state: "st") == .wrongState
+              && GoogleDirect.parse(redirect("error=access_denied&state=st"), clientID: googleClient, state: "st") == .error("access_denied")
+              && GoogleDirect.parse(redirect("error=access_denied&state=old"), clientID: googleClient, state: "st") == .wrongState
+              && GoogleDirect.parse(URL(string: "dictum://auth-callback?code=x")!, clientID: googleClient, state: "st") == nil,
+              "google: the redirect gives the code only with this sign-in's state")
+        check(GoogleDirect.hashedNonce("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "google: the nonce goes to Google as SHA-256 hex")
+        check(String(decoding: GoogleDirect.form([("a", "x y"), ("b", "1/2+3")]), as: UTF8.self) == "a=x%20y&b=1%2F2%2B3"
+              && GoogleDirect.idToken(Data(#"{"id_token":"t.k.n","access_token":"a"}"#.utf8)) == "t.k.n"
+              && GoogleDirect.idToken(Data("{}".utf8)) == nil,
+              "google: the token request is form-encoded and the ID token is read from the answer")
         guard let config else { return }
 
         // The authorize URL.
@@ -1404,7 +1433,9 @@ enum SelfTest {
               "account: other links and an empty callback are not a sign-in")
         check(AccountError.from(message: "Unsupported provider: provider is not enabled", provider: .facebook) == .providerDisabled("Facebook")
               && AccountError.from(message: "access_denied", provider: .google) == .cancelled
-              && AccountError.from(message: "boom", provider: .google) == .server("boom"),
+              && AccountError.from(message: "boom", provider: .google) == .server("boom")
+              && AccountError.from(message: #"Provider (issuer "https://accounts.google.com") is not enabled"#, provider: .google)
+                == .providerDisabled("Google"),
               "account: a switched-off provider is told apart from other errors")
         check(AuthSettings.enabledProviders(Data(#"{"external":{"google":true,"azure":false,"facebook":true,"email":true}}"#.utf8))
               == ["google", "facebook", "email"] && AuthSettings.enabledProviders(Data("[]".utf8)) == nil,
