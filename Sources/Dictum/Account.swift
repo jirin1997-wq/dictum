@@ -9,13 +9,12 @@ import Foundation
 
 // MARK: - Privacy constants
 
-/// Who runs the service and how to reach them. Not known yet: the placeholders are filled in here, in
-/// docs/OCHRANA-UDAJU.md and nowhere else.
+/// Who runs the service and how to reach them: the same as in docs/OCHRANA-UDAJU.md and on the website (site/).
 enum PrivacyContact {
-    static let controller = "[SPRÁVCE]"
-    static let email = "[KONTAKTNÍ E-MAIL]"
-    /// The privacy policy shown next to the consent checkbox.
-    static let policyURL = URL(string: "https://github.com/jirin1997-wq/dictum/blob/main/docs/OCHRANA-UDAJU.md")!
+    static let controller = "Dictum"
+    static let email = "jiri.n.1997@gmail.com"
+    /// The privacy policy on the Dictum website, shown next to the consent checkbox and on the sign-in screen.
+    static let policyURL = URL(string: "https://jirin1997-wq.github.io/privacy.html")!
 }
 
 /// The marketing consent exactly as shown. A change of wording needs a new `version`, so the consent log says which

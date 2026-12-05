@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dictum – diktování a zápisy schůzek pro macOS</title>
+  <meta name="description" content="Dictum je aplikace pro macOS: diktování do libovolné aplikace a zápisy schůzek s lokálním přepisem a souhrny. Nahrávky, přepisy a souhrny ve výchozím nastavení zůstávají na vašem Macu; text odejde společnosti Anthropic, jen když si zapnete napojení na Claude (v aplikaci nebo přes konektor pro Claude Desktop či Claude Code).">
+  <meta name="application-name" content="Dictum">
+  <meta name="theme-color" content="#0E3A2F">
+  <!-- google-site-verification -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html" aria-label="Dictum – úvodní stránka">
+        <svg class="brand-mark" width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+          <circle cx="16" cy="16" r="16" fill="#78FAAE"/>
+          <rect x="7" y="13" width="3" height="6" rx="1.5" fill="#0E3A2F"/>
+          <rect x="12" y="9" width="3" height="14" rx="1.5" fill="#0E3A2F"/>
+          <rect x="17" y="6" width="3" height="20" rx="1.5" fill="#0E3A2F"/>
+          <rect x="22" y="11" width="3" height="10" rx="1.5" fill="#0E3A2F"/>
+        </svg>
+        Dictum
+      </a>
+      <nav class="nav" aria-label="Hlavní navigace">
+        <a href="#funkce">Funkce</a>
+        <a href="#soukromi">Soukromí</a>
+        <a href="#instalace">Instalace</a>
+        <a href="#english" lang="en">English</a>
+        <a href="privacy.html">Zásady ochrany osobních údajů</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <p class="eyebrow">Aplikace pro macOS</p>
+        <h1>Dictum</h1>
+        <p class="tagline">Diktování do libovolné aplikace a zápisy schůzek. Diktáty, nahrávky, přepisy i souhrny ve výchozím nastavení zůstávají na vašem Macu.</p>
+        <p class="lead">Podržte klávesu, mluvte a text se vloží tam, kde právě píšete. Schůzky Dictum nahraje, přepíše s rozlišením mluvčích a shrne. Přepis i souhrny ve výchozím nastavení počítá lokálně a nikam je neodesílá. Pokud si sami zapnete Claude (Anthropic) nebo konektor pro Claude Desktop či Claude Code, dostane Anthropic text potřebný pro danou funkci (např. přepis, poznámky, jména účastníků, označený text; úplný výčet je v <a href="privacy.html">zásadách ochrany osobních údajů</a>).</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/jirin1997-wq/dictum/releases/latest">
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+            Stáhnout Dictum
+          </a>
+          <a class="btn btn-ghost" href="#funkce">Co Dictum umí</a>
+        </div>
+        <p class="note">Zdarma · macOS 14 nebo novější · Mac s Apple Silicon</p>
+      </div>
+    </section>
+
+    <section class="section" id="funkce">
+      <div class="wrap">
+        <h2>Co Dictum umí</h2>
+        <p class="intro">Jedna aplikace na dvě věci: psaní hlasem kdekoli v systému a poznámky ze schůzek, které se udělají samy.</p>
+        <div class="grid grid-3">
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+            </span>
+            <h3>Diktování kamkoli</h3>
+            <p>Podržte klávesu, mluvte a pusťte. Text se vloží do aktivní aplikace, ať je to e-mail, dokument nebo chat. Česky i anglicky.</p>
+          </article>
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M8 10h8"/><path d="M8 14h5"/></svg>
+            </span>
+            <h3>Zápisy schůzek</h3>
+            <p>Dictum pozná hovor v Teams, nahraje obě strany a po skončení hovoru se samo zastaví. Přepis běží lokálně na Macu.</p>
+          </article>
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.2a4.5 4.5 0 0 1 5 4.8"/></svg>
+            </span>
+            <h3>Rozpoznání mluvčích</h3>
+            <p>Přepis je rozdělený podle mluvčích. Dictum se učí hlasy a lidi z dřívějších schůzek pojmenuje samo.</p>
+          </article>
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14"/><path d="M5 10h14"/><path d="M5 15h9"/><path d="m15 19 2 2 4-4"/></svg>
+            </span>
+            <h3>Souhrny a názvy</h3>
+            <p>Souhrn schůzky a její název ve výchozím nastavení připraví lokální jazykový model na vašem Macu. Pokud si místo něj zapnete Claude (Anthropic), pošle Dictum společnosti Anthropic text potřebný pro souhrn (např. přepis, poznámky, jména účastníků; podrobnosti v <a href="privacy.html">zásadách</a>). Název může převzít i z kalendáře.</p>
+          </article>
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.2-4.2"/></svg>
+            </span>
+            <h3>Hledání ve schůzkách</h3>
+            <p>Najděte, kdo co řekl, napříč všemi uloženými schůzkami.</p>
+          </article>
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.5 3.4 8.2 8 9 4.6-.8 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+            </span>
+            <h3>Funguje i offline</h3>
+            <p>Po prvním přihlášení a stažení modelů funguje diktování, přepis i lokální souhrny bez internetu.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section band" id="soukromi">
+      <div class="wrap">
+        <h2>Nahrávky a přepisy ve výchozím nastavení zůstávají na Macu</h2>
+        <p class="intro">Dictum je postavené tak, aby diktáty, nahrávky, přepisy a souhrny ve výchozím nastavení neopustily váš počítač. Ven z nich jde jen to, co sami zapnete nebo odešlete: s Claude (Anthropic) nebo konektorem pro Claude Desktop či Claude Code text potřebný pro danou funkci a zpětná vazba, kterou se rozhodnete poslat nám. Údaje k účtu (např. e-mail, jméno, verze aplikace, poslední spuštění) se ukládají do naší databáze a kontrola aktualizací a stahování modelů se připojují ke GitHubu, Hugging Face a ollama.com.</p>
+        <div class="grid">
+          <article class="card">
+            <h3>Nahrávky, přepisy a souhrny</h3>
+            <p>Ukládají se jen do vašeho Macu. Přepis řeči a rozpoznání mluvčích se počítají vždy lokálně, souhrny ve výchozím nastavení také. Pokud si zapnete Claude (Anthropic) nebo konektor pro Claude Desktop či Claude Code, dostane Anthropic text potřebný pro danou funkci (např. přepis, poznámky, jména účastníků, označený text; úplný výčet je v <a href="privacy.html">zásadách</a>). Zpětnou vazbu, kterou se rozhodnete poslat, dostaneme my.</p>
+          </article>
+          <article class="card">
+            <h3>Přihlášení</h3>
+            <p>Při prvním spuštění se přihlásíte přes Google (další poskytovatelé mohou přibýt později). K účtu ukládáme e-mail, jméno, poskytovatele přihlášení, verzi aplikace, čas registrace a posledního spuštění a vaši odpověď na nepovinný souhlas se zasíláním novinek včetně její historie. Supabase, kde účet běží, navíc vede technické údaje o přihlášení (IP adresu, časy přihlášení). Podrobnosti najdete v <a href="privacy.html">zásadách ochrany osobních údajů</a>.</p>
+          </article>
+          <article class="card">
+            <h3>Kontrola nad účtem</h3>
+            <p>Odhlásit se, změnit souhlas nebo smazat účet můžete kdykoli v Nastavení → Účet.</p>
+          </article>
+          <article class="card">
+            <h3>Bez reklamního sledování</h3>
+            <p>Tento web ani aplikace nepoužívají reklamní sledování. Web nepoužívá ani cookies a analytické nástroje. Podrobnosti najdete v <a href="privacy.html">zásadách ochrany osobních údajů</a>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="instalace">
+      <div class="wrap">
+        <h2>Instalace za pár minut</h2>
+        <p class="intro">Dictum není z App Storu, proto je při prvním spuštění potřeba jeden krok navíc.</p>
+        <ol class="steps">
+          <li><strong>Stáhněte a přetáhněte do Aplikací</strong><span>Stáhněte soubor Dictum .dmg a přetáhněte Dictum do složky Aplikace.</span></li>
+          <li><strong>Povolte první spuštění</strong><span>Nastavení systému → Soukromí a zabezpečení → „Přesto otevřít“. Stačí jednou.</span></li>
+          <li><strong>Přihlaste se</strong><span>Přes Google. Internet je potřeba pro přihlášení a stažení modelů.</span></li>
+          <li><strong>Udělte oprávnění</strong><span>Mikrofon pro diktování a nahrávání, Zpřístupnění pro vkládání textu, Nahrávání obrazovky a systémového zvuku pro zvuk druhé strany hovoru (obraz se nenahrává).</span></li>
+          <li><strong>Hotovo</strong><span>Model pro přepis a lokální model pro souhrny si Dictum stáhne samo z GitHubu, Hugging Face a ollama.com (viz <a href="privacy.html">zásady ochrany osobních údajů</a>). Stahování lokálního modelu pro souhrny můžete vypnout v Nastavení. Nové verze si Dictum samo stáhne a nainstaluje, když je Mac v nečinnosti.</span></li>
+        </ol>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/jirin1997-wq/dictum/releases/latest">Stáhnout nejnovější verzi</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section english" id="english" lang="en">
+      <div class="wrap">
+        <h2>Dictum in English</h2>
+        <p>Dictum is a macOS app for dictation and meeting notes. Hold a key, speak, and your words are typed into whatever app you are using. During calls, Dictum records both sides, transcribes them locally with speaker labels and, by default, writes a summary with an on-device language model.</p>
+        <ul>
+          <li><strong>Dictation into any app</strong>, in Czech and English.</li>
+          <li><strong>Meeting notes</strong> with local transcription, speaker recognition and search across meetings.</li>
+          <li><strong>Summaries and titles</strong> generated on your Mac by default, or by Claude (Anthropic) if you turn it on.</li>
+          <li><strong>Local by default:</strong> dictated text, recordings, transcripts and summaries stay on your Mac. If you turn on Claude (Anthropic) or the Claude Desktop/Code connector, the text that feature needs (e.g. transcript, notes, participant names, selected text; full list in the <a href="privacy.html#en">Privacy policy</a>) goes to Anthropic; feedback you choose to send comes to us. Account data (e.g. e-mail, name, app version, last launch) goes to our database, and update checks and model downloads contact GitHub, Hugging Face and ollama.com.</li>
+          <li><strong>Updates:</strong> Dictum downloads and installs new versions by itself when the Mac is idle.</li>
+          <li><strong>Works offline</strong> once you have signed in and the models are downloaded: dictation, transcription and local summaries need no internet.</li>
+          <li><strong>Sign-in</strong> currently runs through Google (other providers may come later). The account stores your e-mail, name, sign-in provider, app version, registration and last-launch time, and your answer to the optional newsletter consent with its history; Supabase also keeps technical sign-in data (IP address, sign-in times). Details are in the <a href="privacy.html#en">Privacy policy</a>.</li>
+          <li><strong>No ad tracking:</strong> neither this website nor the app uses advertising tracking, and the website uses no cookies or analytics.</li>
+        </ul>
+        <p>Requires macOS 14 or later on Apple Silicon. Read the <a href="privacy.html#en">Privacy policy</a>.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/jirin1997-wq/dictum/releases/latest">Download Dictum</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div>
+        <span class="brand">Dictum</span>
+        <p>Kontakt: Dictum · <a href="mailto:jiri.n.1997@gmail.com">jiri.n.1997@gmail.com</a></p>
+      </div>
+      <nav aria-label="Odkazy v patičce">
+        <a href="privacy.html">Zásady ochrany osobních údajů</a>
+        <a href="privacy.html#en" lang="en">Privacy policy</a>
+        <a href="https://github.com/jirin1997-wq/dictum/releases/latest">Stáhnout / Download</a>
+      </nav>
+    </div>
+  </footer>
+
+</body>
+</html>

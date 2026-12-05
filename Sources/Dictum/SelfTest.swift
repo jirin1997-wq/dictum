@@ -1601,9 +1601,9 @@ enum SelfTest {
         check(!devStore.isRequired && devStore.allowsUse, "account: the development binary's store needs no sign-in")
 
         // Wording.
-        check(PrivacyContact.controller == "[SPRÁVCE]" && PrivacyContact.email == "[KONTAKTNÍ E-MAIL]"
-              && PrivacyContact.policyURL.absoluteString.hasSuffix("docs/OCHRANA-UDAJU.md"),
-              "account: privacy placeholders kept in one place")
+        check(!PrivacyContact.controller.contains("[") && PrivacyContact.email.contains("@")
+              && PrivacyContact.policyURL.scheme == "https" && PrivacyContact.policyURL.lastPathComponent == "privacy.html",
+              "account: the privacy contact is filled in and the policy is on the website")
         let keys = [ConsentText.checkbox, ConsentText.info, "Přihlas se do Dicta", "Pokračovat přes %@",
                     "Nahrávky a přepisy zůstávají v tvém Macu. Ukládáme jen e-mail, jméno a souhlas.",
                     "Pro první přihlášení je potřeba internet.", "Přihlášení přes %@ zatím není zapnuté. Zkus jinou možnost.",
