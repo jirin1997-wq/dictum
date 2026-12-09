@@ -395,6 +395,9 @@ enum UIRender {
                         .frame(maxHeight: .infinity, alignment: .top)
                         .background(Theme.canvas))
                 }
+            // The "Videa" section with made-up videos in a temporary folder (see UIRenderVideos.swift).
+            case let name where name.hasPrefix("videos"):
+                part = videosPart(name, model: model)
             default: part = AnyView(Text("unknown variant"))
             }
             root = AnyView(part.environment(\.font, .custom("Inter", size: 14))

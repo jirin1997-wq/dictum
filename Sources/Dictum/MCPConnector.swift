@@ -222,7 +222,10 @@ enum MCPConnector {
     // MARK: - JSON-RPC
 
     /// Answers one JSON-RPC message. Nil for notifications (no id), which get no answer.
-    static func handle(_ message: [String: Any], folder: URL = meetingsFolder) -> [String: Any]? {
+    /// `videos` is the root of the saved YouTube videos, nil while the experimental "Videa" switch is off (then the
+    /// video tools are neither listed nor answered).
+    static func handle(_ message: [String: Any], folder: URL = meetingsFolder,
+                       videos: URL? = enabledVideosRoot) -> [String: Any]? {
         let id = message["id"]
         let method = message["method"] as? String ?? ""
         guard let id else { return nil } // notification, e.g. notifications/initialized
@@ -239,14 +242,17 @@ enum MCPConnector {
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "dictum", "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1"],
                 "instructions": "Dictum je lokální diktování a zapisovatel schůzek. Přepisy jsou česky i anglicky, mluvčí „Já“ je uživatel. Souhrny ukládej přes save_summary."
+                    + (videos == nil ? "" : " Uložená videa z YouTube (přepis, slidy s textem, snímky, výstřižky) najdeš přes list_videos a get_video.")
             ])
         case "ping":
             return reply([String: Any]())
         case "tools/list":
-            return reply(["tools": tools])
+            return reply(["tools": tools + (videos == nil ? [] : videoTools)])
         case "tools/call":
             guard let name = params["name"] as? String else { return failure(-32602, "Missing tool name") }
-            let result = call(name, params["arguments"] as? [String: Any] ?? [:], folder: folder)
+            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            let result = videoToolNames.contains(name) ? callVideoTool(name, arguments, root: videos)
+                : call(name, arguments, folder: folder)
             return reply(["content": [["type": "text", "text": result.text]], "isError": result.isError])
         default:
             return failure(-32601, "Method not found: \(method)")

@@ -111,6 +111,13 @@ struct ContentView: View {
                 switch model.section ?? .meetings {
                 case .dictation: DictationView(model: model)
                 case .meetings: MeetingsView(model: model)
+                // Behind the experimental switch; a remembered "Videa" with the switch off shows the meetings.
+                case .videos:
+                    if model.videosEnabled {
+                        VideosView(library: model.videoLibrary)
+                    } else {
+                        MeetingsView(model: model)
+                    }
                 case .insights: InsightsView(usage: model.usage, model: model)
                 case .story: StoryView(usage: model.usage)
                 case .settings: PreferencesView(model: model)
@@ -195,7 +202,7 @@ struct Sidebar: View {
             // than the window would push the whole split view off screen (blank window).
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(AppSection.mainRows) { section in
+                    ForEach(AppSection.mainRows(videosEnabled: model.videosEnabled)) { section in
                         sidebarRow(section)
                     }
                 }

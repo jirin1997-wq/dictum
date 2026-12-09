@@ -8,7 +8,7 @@ import ServiceManagement
 
 /// Sidebar sections of the main window.
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
-    case dictation, meetings, insights, dictionary, snippets, style, transforms, scratchpad, story, settings, help
+    case dictation, meetings, videos, insights, dictionary, snippets, style, transforms, scratchpad, story, settings, help
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .dictation: "Diktování"
         case .meetings: "Schůzky"
+        case .videos: "Videa"
         case .insights: "Přehled"
         case .dictionary: "Slovník"
         case .snippets: "Snippety"
@@ -32,6 +33,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .dictation: "mic.fill"
         case .meetings: "record.circle"
+        case .videos: "play.rectangle"
         case .insights: "chart.bar.xaxis"
         case .dictionary: "character.book.closed"
         case .snippets: "scissors"
@@ -46,6 +48,21 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
 
     /// Rows of the main list in the sidebar; Settings and Help sit at the bottom.
     static let mainRows: [AppSection] = [.dictation, .meetings, .insights, .dictionary, .snippets, .style, .transforms, .scratchpad, .story]
+
+    /// The sidebar rows: "Videa" follows "Schůzky" only while the experimental switch is on.
+    static func mainRows(videosEnabled: Bool) -> [AppSection] {
+        guard videosEnabled else { return mainRows }
+        var rows = mainRows
+        rows.insert(.videos, at: (rows.firstIndex(of: .meetings) ?? 0) + 1)
+        return rows
+    }
+
+    /// The section to open at launch from the remembered one: "Videa" with the switch off (or anything unknown)
+    /// opens "Schůzky".
+    static func restored(_ raw: String?, videosEnabled: Bool) -> AppSection {
+        guard let section = raw.flatMap(AppSection.init(rawValue:)) else { return .meetings }
+        return section == .videos && !videosEnabled ? .meetings : section
+    }
 }
 
 /// Shared app state for the window and the menu bar.
@@ -78,8 +95,9 @@ final class AppModel: ObservableObject {
     }
 
     /// Remembers the last opened section across launches.
-    @Published var section: AppSection? = AppSection(rawValue: UserDefaults.standard.string(forKey: "lastSection") ?? "") ?? .meetings {
-        didSet { UserDefaults.standard.set(section?.rawValue, forKey: "lastSection") }
+    @Published var section: AppSection? = AppSection.restored(UserDefaults.standard.string(forKey: "lastSection"),
+                                                              videosEnabled: UserDefaults.standard.bool(forKey: AppModel.videosEnabledKey)) {
+        didSet { if !previewOnly { UserDefaults.standard.set(section?.rawValue, forKey: "lastSection") } }
     }
     @Published var meetingQuery = ""
 
@@ -731,6 +749,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isFinalizing = false
     @Published private(set) var isDictating = false
     @Published private(set) var modelReady = false
+    /// The last attempt to load the Whisper model failed (a retry clears it).
+    @Published private(set) var modelFailed = false
     @Published private(set) var modelStatus = L10n.t("Načítám model…")
     @Published var lastDictation: String = ""
     /// The "Zpětná vazba" sheet over the main window (sidebar row and menu bar item).
@@ -757,6 +777,64 @@ final class AppModel: ObservableObject {
 
     let transcriber = Transcriber()
     let usage = UsageStore()
+
+    // MARK: - Videos (experimental)
+
+    /// UserDefaults key of the experimental "Videa z YouTube" switch (off by default). The MCP connector reads it too.
+    nonisolated static let videosEnabledKey = "videosEnabled"
+    /// Help text under the switch (Czech key, English in L10n).
+    nonisolated static let videosHelpText = "Přidá sekci Videa: vložíš odkaz na YouTube a Dictum video stáhne, přepíše, najde slidy a napíše shrnutí. Stahuje se nástrojem yt-dlp, který podmínky YouTube nepovolují. Používej to jen pro osobní studium videí, která smíš sledovat. Všechno zůstává na tomto Macu."
+
+    /// The "Videa" section: off hides the sidebar row and the connector's video tools, and stops any video work.
+    @Published var videosEnabled: Bool = UserDefaults.standard.bool(forKey: AppModel.videosEnabledKey) {
+        didSet {
+            guard videosEnabled != oldValue, !previewOnly else { return }
+            UserDefaults.standard.set(videosEnabled, forKey: Self.videosEnabledKey)
+            Diagnostics.log("videa", videosEnabled ? "zapnuto" : "vypnuto")
+            if videosEnabled {
+                if started { videoLibrary.resumeInterrupted() }
+            } else {
+                if libraryMade { videoLibrary.suspend() }
+                if section == .videos { section = .meetings }
+            }
+        }
+    }
+
+    private var libraryMade = false
+    /// Render harness: state set for a picture is not saved (no UserDefaults write, no work started).
+    private var previewOnly = false
+
+    /// Renders only: the "Videa" section switched on and open with the given (made-up) library. Nothing is saved.
+    func previewVideos(_ library: VideoLibrary) {
+        previewOnly = true
+        defer { previewOnly = false }
+        videoLibrary = library
+        libraryMade = true
+        videosEnabled = true
+        section = .videos
+    }
+    /// Saved YouTube videos and their job queue. Made on first use, so with the switch off nothing is touched.
+    private(set) lazy var videoLibrary: VideoLibrary = {
+        libraryMade = true
+        return VideoLibrary(
+            // Whisper, the picture analysis and the summary wait while a recording or dictation runs.
+            isBusy: { [weak self] in
+                guard let self else { return true }
+                return self.recordingBusy || self.isDictating
+            },
+            transcriber: { [weak self] in
+                // The app's shared Whisper model, once it is loaded (it loads at launch). A failed load is tried once
+                // more; failing again, the video fails with a message and can be retried, instead of waiting forever
+                // and holding up the queue.
+                if let self, self.modelFailed { self.loadModel() }
+                while let self, !self.modelReady {
+                    if self.modelFailed { throw VideoPipeline.Failure.whisperModel }
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                guard let self else { throw CancellationError() }
+                return self.transcriber
+            })
+    }()
     private let panels = FloatingPanels()
     private var cancelledSamples: [Float]?
     /// When the running recording started; nil when none runs.
@@ -1268,6 +1346,8 @@ final class AppModel: ObservableObject {
         )
 
         loadModel()
+        // Videos a quit interrupted go on (only with the experimental switch on; off, nothing is read or downloaded).
+        if videosEnabled { videoLibrary.resumeInterrupted() }
         startTeamsWatch()
         startCalendarTimer()
         if UserDefaults.standard.bool(forKey: "launcherEnabled") {
@@ -1296,6 +1376,7 @@ final class AppModel: ObservableObject {
     func loadModel() {
         guard !modelReady else { return }
         modelStatus = "Stahuji model…"
+        modelFailed = false
         lastError = nil
         Task {
             do {
@@ -1307,6 +1388,7 @@ final class AppModel: ObservableObject {
                 Diagnostics.log("model", "přepis načten")
             } catch {
                 modelStatus = "Model selhal"
+                modelFailed = true
                 lastError = L10n.f("Model se nepodařilo stáhnout: %@", error.localizedDescription)
                 Diagnostics.log("model", "přepis selhal: \(error.localizedDescription)")
             }

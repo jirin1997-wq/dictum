@@ -20,6 +20,13 @@ struct DictumApp: App {
         if ProcessInfo.processInfo.environment["DICTUM_SELFTEST"] == "1" {
             exit(SelfTest.run())
         }
+        // Whole video pipeline on one YouTube link into a temporary root, JSON report, exit (see VideoHarness.swift).
+        if let link = ProcessInfo.processInfo.environment["DICTUM_VIDEO_TEST"] {
+            Task { @MainActor in
+                exit(await VideoHarness.run(link: link))
+            }
+            RunLoop.main.run()
+        }
         // Accuracy measurement on a recording with known content (see Eval.swift). Never opens the UI.
         if let path = ProcessInfo.processInfo.environment["DICTUM_EVAL"] {
             Task { @MainActor in

@@ -212,6 +212,7 @@ struct PreferencesView: View {
                 }
             }
         }
+        VideosSettingsSection(model: model)
     }
 
     // MARK: - Account
@@ -637,6 +638,50 @@ struct PreferencesView: View {
 }
 
 /// Settings → Obecné → Aktualizace: the installed version, the automatic checks, and the newest release when there is one.
+/// Settings → Obecné → Videa: the experimental switch with its warning, and the tools once it is on.
+struct VideosSettingsSection: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Section(L10n.t("Videa")) {
+            Toggle(L10n.t("Videa z YouTube (experimentální)"), isOn: $model.videosEnabled)
+            Text(L10n.t(AppModel.videosHelpText))
+                .font(.fig(12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.videosEnabled {
+                VideoToolsRow(tools: model.videoLibrary.tools)
+            }
+        }
+    }
+}
+
+/// Settings → Obecné → Videa: the installed yt-dlp and deno versions and a manual update.
+struct VideoToolsRow: View {
+    @ObservedObject var tools: VideoTools
+
+    var body: some View {
+        LabeledContent(L10n.t("Nástroje pro videa")) {
+            Text(tools.isInstalled
+                 ? "yt-dlp \(tools.version(of: .ytdlp) ?? "?") · deno \(tools.version(of: .deno) ?? "?")"
+                 : L10n.t("Stáhnou se s prvním videem"))
+                .foregroundStyle(.secondary)
+        }
+        if let label = tools.phase.label {
+            Text(label)
+                .font(.fig(12))
+                .foregroundStyle(.secondary)
+        }
+        if tools.isInstalled {
+            Button(L10n.t("Aktualizovat nástroje")) {
+                Task { try? await tools.update() }
+            }
+            .buttonStyle(PaletteButtonStyle(prominent: false))
+            .disabled(tools.phase.isActive)
+        }
+    }
+}
+
 struct UpdatesRow: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var updates = UpdateChecker.shared

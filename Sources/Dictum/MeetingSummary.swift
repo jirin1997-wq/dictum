@@ -100,14 +100,36 @@ enum MeetingSummarizer {
         return cleaned.isEmpty ? nil : String(cleaned)
     }
 
-    /// Summary in Markdown: a short overview, sections by topic, next steps with owners.
+    /// What is summarized: a meeting (with next steps and owners) or a video from the "Videa" section, whose summary
+    /// has topics only. A video summarized with the meeting prompts came out as "Schůzka se zaměřila…" with the
+    /// presenter given tasks (2026-12-08).
+    enum Subject {
+        case meeting, video
+    }
+
+    /// Summary in Markdown: a short overview, sections by topic, next steps with owners (meetings only).
     /// `participants` are the people of the Teams call (empty when unknown); the model uses their names.
-    static func summarize(transcript: String, notes: String, participants: [String] = []) async throws -> String {
+    /// For a video, `notes` is the text from its slides, already with its own heading.
+    /// The model a summary of `subject` may use when `available` is the app's choice. A video never goes to Claude:
+    /// the "Videa" switch promises that everything stays on this Mac, so a video uses Ollama, else Apple's on-device
+    /// model or the rules.
+    static func provider(for subject: Subject, available: LanguageModel.Provider?) -> LanguageModel.Provider? {
+        subject == .video && available == .claude ? nil : available
+    }
+
+    /// `pause` runs before every model request (videos: waits while a recording or dictation runs).
+    static func summarize(transcript: String, notes: String, participants: [String] = [],
+                          subject: Subject = .meeting, pause: (() async throws -> Void)? = nil) async throws -> String {
+        let video = subject == .video
+        let final = video ? videoFinalInstructions : finalInstructions
+        let finalEnd = video ? videoFinalReminder : finalReminder
+        let part = video ? videoPartInstructions : partInstructions
+        let partEnd = video ? videoPartReminder : partReminder
         guard hasEnoughContent(transcript) else {
             throw RuleSummarizer.usableLines(transcript).isEmpty ? Failure.empty : Failure.tooShort
         }
-        await ClaudeConnector.ready()
-        if LanguageModel.isAvailable {
+        if !video { await ClaudeConnector.ready() }
+        if provider(for: subject, available: LanguageModel.provider) != nil {
             // Invited people need not be the speakers, and need not have come: said so, or the model gives them speech.
             // Every name in one spelling, the one with diacritics: Teams writes "Adam Tkac", the transcript "Adam Tkáč".
             let names = participants + SpeakerUnify.labels(in: transcript).filter { !SpeakerNaming.isGeneric($0) && $0 != "Já" }
@@ -120,7 +142,7 @@ enum MeetingSummarizer {
             let lines = modelLines(transcript)
             guard !lines.isEmpty else { throw Failure.tooShort }
             let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notesPart = trimmedNotes.isEmpty ? "" : "\n\nMoje poznámky:\n" + trimmedNotes
+            let notesPart = trimmedNotes.isEmpty ? "" : (video ? "\n\n" : "\n\nMoje poznámky:\n") + trimmedNotes
             // One request whenever the meeting fits (review of 2026-11-30: one pass named topics and owners far better
             // than parts merged afterwards); longer meetings go in even parts.
             let total = lines.reduce(0) { $0 + $1.count + 1 }
@@ -128,33 +150,43 @@ enum MeetingSummarizer {
                 total <= OllamaConnector.summarySinglePassLimit ? [lines] : chunked(lines, limit: evenLimit(lines, limit: limit))
             } ?? [lines]
             let evidence = Evidence(lines: speech, participants: participants, notes: trimmedNotes)
+            // A video's requests go to the local model only (see `provider(for:available:)`).
+            func ask(_ system: String, _ user: String, maxTokens: Int) async throws -> String {
+                try await pause?()
+                if video { return try await OllamaConnector.send(system: system, user: user, maxTokens: maxTokens, temperature: 0.2) }
+                return try await LanguageModel.send(system: system, user: user, maxTokens: maxTokens, temperature: 0.2)
+            }
             func finish(_ answer: String) -> String {
-                NameSpelling.respelled(cleaned(normalized(answer), evidence: evidence), names: names)
+                let summary = NameSpelling.respelled(cleaned(normalized(answer), evidence: evidence), names: names)
+                return video ? withoutNextSteps(summary) : summary
             }
             if chunks.count <= 1 {
                 // The whole meeting fits one request: the summary straight from the transcript.
-                return finish(try await LanguageModel.send(system: finalInstructions,
-                                                           user: people + "Přepis schůzky:\n" + lines.joined(separator: "\n") + notesPart + finalReminder,
-                                                           maxTokens: 3_000, temperature: 0.2))
+                return finish(try await ask(final,
+                                            people + (video ? "Přepis videa:\n" : "Přepis schůzky:\n") + lines.joined(separator: "\n") + notesPart + finalEnd,
+                                            maxTokens: 3_000))
             }
             // Long meeting on the local model: bullet points per part first, then one summary from them.
             var partNotes: [String] = []
             for (index, chunk) in chunks.enumerated() {
-                let note = try await LanguageModel.send(system: partInstructions,
-                                                        user: people + chunk.joined(separator: "\n") + partReminder,
-                                                        maxTokens: 1_200, temperature: 0.2)
+                let note = try await ask(part, people + chunk.joined(separator: "\n") + partEnd, maxTokens: 1_200)
                 Diagnostics.log("souhrn", "část \(index + 1)/\(chunks.count): vstup \(chunk.joined(separator: "\n").count) znaků, výpis \(note.count)")
                 partNotes.append("Část \(index + 1) z \(chunks.count):\n" + note)
             }
-            return finish(try await LanguageModel.send(system: finalInstructions,
-                                                       user: people + "Výpisy z částí schůzky, v pořadí:\n" + partNotes.joined(separator: "\n---\n") + notesPart + finalReminder,
-                                                       maxTokens: 3_000, temperature: 0.2))
+            return finish(try await ask(final,
+                                        people + (video ? "Výpisy z částí videa, v pořadí:\n" : "Výpisy z částí schůzky, v pořadí:\n")
+                                            + partNotes.joined(separator: "\n---\n") + notesPart + finalEnd,
+                                        maxTokens: 3_000))
         }
         if unavailableReason() != nil {
-            return RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants)
+            let summary = RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants)
+            return video ? withoutNextSteps(summary) : summary
         }
         #if canImport(FoundationModels)
-        guard #available(macOS 26.0, *) else { return RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants) }
+        guard #available(macOS 26.0, *) else {
+            let rules = RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants)
+            return video ? withoutNextSteps(rules) : rules
+        }
         let lines = RuleSummarizer.usableLines(transcript)
         guard !lines.isEmpty else { throw Failure.empty }
 
@@ -163,22 +195,25 @@ enum MeetingSummarizer {
         // Part 1: bullet points for each part of the transcript, with the speakers named.
         var partNotes: [String] = []
         for chunk in chunked(lines, limit: chunkLimit) {
-            let session = LanguageModelSession(instructions: partInstructions)
+            try await pause?()
+            let session = LanguageModelSession(instructions: part)
             let response = try await session.respond(to: people + chunk.joined(separator: "\n"))
             partNotes.append(response.content)
         }
 
         // Part 2: one summary from the bullet points and the user's own notes.
-        var prompt = people + "Výpisy z částí schůzky:\n" + partNotes.joined(separator: "\n---\n")
+        var prompt = people + (video ? "Výpisy z částí videa:\n" : "Výpisy z částí schůzky:\n") + partNotes.joined(separator: "\n---\n")
         let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedNotes.isEmpty {
-            prompt += "\n\nMoje poznámky:\n" + trimmedNotes
+            prompt += (video ? "\n\n" : "\n\nMoje poznámky:\n") + trimmedNotes
         }
-        let session = LanguageModelSession(instructions: finalInstructions)
+        try await pause?()
+        let session = LanguageModelSession(instructions: final)
         let response = try await session.respond(to: prompt)
-        return response.content
+        return video ? withoutNextSteps(response.content) : response.content
         #else
-        return RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants)
+        let rules = RuleSummarizer.make(transcript: transcript, notes: notes, participants: participants)
+        return video ? withoutNextSteps(rules) : rules
         #endif
     }
 
@@ -215,6 +250,46 @@ enum MeetingSummarizer {
     Co už někdo udělal, napiš jako fakt, ne jako úkol. Čísla, data a jména opiš přesně. \
     Zachovej zápor a směr (kdo komu co). Pozdravy, šum a cizojazyčné útržky vynech. Nic si nevymýšlej.
     """
+
+    private static let videoPartInstructions = """
+    Z úseku přepisu videa vypiš česky nejvýš 12 krátkých odrážek: každé téma, které video probírá, aspoň jednou, \
+    postupy a kroky, padlá čísla i s tím, k čemu patří, a doporučení. Čísla, názvy a jména opiš přesně. \
+    Zachovej zápor. Pozdravy, výzvy k odběru, reklamu, šum a cizojazyčné útržky vynech. Nic si nevymýšlej.
+    """
+
+    private static let videoPartReminder = "\n\nTeď vypiš odrážky podle pokynů: témata, postupy, čísla a doporučení z videa."
+
+    private static let videoFinalInstructions = """
+    Z přepisu videa (nebo výpisů z jeho částí) a z textu na jeho slidech napiš česky souhrn v Markdownu. \
+    Přepis má chyby rozpoznání řeči: co nedává smysl, vynech a nehádej. O kvalitě přepisu nepiš. \
+    Je to video, ne schůzka: nepiš o schůzce, účastnících ani úkolech. \
+    Začni dvěma nebo třemi větami bez nadpisu a bez úvodního štítku: o čem video je a jaká hlavní témata \
+    v něm zazní, v pořadí od začátku do konce. \
+    Pak tři až šest nadpisů ## s názvem tématu, velké písmeno jen na začátku a u vlastních jmen. \
+    Témata ber ze začátku, středu i konce videa. \
+    Pod nimi odrážky "- ", každá jedna věta s faktem, postupem, číslem nebo doporučením z videa. \
+    Text na slidech je doplněk k řeči: přesná čísla a názvy opiš z něj. \
+    Reklamu a výzvy k odběru vynech. Každý fakt jen jednou. Nic si nevymýšlej.
+    """
+
+    private static let videoFinalReminder = """
+
+
+    Teď napiš souhrn podle pokynů: dvě nebo tři věty o tom, o čem video je, pak tři až šest nadpisů ## s tématy \
+    z celého videa a pod nimi odrážky. Bez úkolů a bez nadpisu Další kroky.
+    """
+
+    /// A video summary without the "Další kroky" section the meeting cleanup always ends with.
+    static func withoutNextSteps(_ markdown: String) -> String {
+        var out: [String] = []
+        var skipping = false
+        for line in markdown.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") { skipping = isTasksHeading(headingTitle(trimmed)) }
+            if !skipping { out.append(line) }
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     /// Repeated after the transcript: with the instructions only before 10 000 tokens of transcript, a small
     /// model forgets them by the time it writes.

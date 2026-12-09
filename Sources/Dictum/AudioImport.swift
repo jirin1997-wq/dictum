@@ -59,6 +59,75 @@ enum AudioImport {
         return out
     }
 
+    /// Mono 16 kHz samples of a file read piece by piece (the same conversion as `samples(from:)`), so a long video
+    /// is never in memory whole: a 3 h talk is about 690 MB of samples.
+    final class Stream: @unchecked Sendable {
+        private let file: AVAudioFile
+        private let converter: AVAudioConverter
+        private let target: AVAudioFormat
+        private let ratio: Double
+        private var pending: [Float] = []
+        private var flushed = false
+
+        init(url: URL) throws {
+            file = try AVAudioFile(forReading: url)
+            guard let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(AudioFile.sampleRate),
+                                             channels: 1, interleaved: false),
+                  let converter = AVAudioConverter(from: file.processingFormat, to: target) else { throw Failure.unreadable }
+            converter.downmix = true
+            self.target = target
+            self.converter = converter
+            ratio = target.sampleRate / file.processingFormat.sampleRate
+        }
+
+        /// Up to `count` samples; fewer only at the end of the file, none after it.
+        func read(_ count: Int) throws -> [Float] {
+            let chunk: AVAudioFrameCount = 32_768
+            while pending.count < count, !flushed {
+                if file.framePosition < file.length {
+                    let left = AVAudioFrameCount(min(Int64(chunk), file.length - file.framePosition))
+                    guard let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: left) else { throw Failure.unreadable }
+                    try file.read(into: input, frameCount: left)
+                    guard input.frameLength > 0 else {
+                        try convert(nil)
+                        flushed = true
+                        continue
+                    }
+                    try convert(input)
+                } else {
+                    try convert(nil)
+                    flushed = true
+                }
+            }
+            let taken = min(count, pending.count)
+            let out = Array(pending[..<taken])
+            pending.removeFirst(taken)
+            return out
+        }
+
+        /// Converts one input buffer (nil = end of stream, which flushes the resampler).
+        private func convert(_ input: AVAudioPCMBuffer?) throws {
+            let frames = Double(input?.frameLength ?? 0)
+            let capacity = AVAudioFrameCount(frames * ratio) + 4_096
+            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { throw Failure.unreadable }
+            var fed = false
+            var error: NSError?
+            converter.convert(to: output, error: &error) { _, status in
+                guard let input, !fed else {
+                    status.pointee = input == nil ? .endOfStream : .noDataNow
+                    return nil
+                }
+                fed = true
+                status.pointee = .haveData
+                return input
+            }
+            if let error { throw error }
+            if let data = output.floatChannelData?[0], output.frameLength > 0 {
+                pending.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
+            }
+        }
+    }
+
     /// Writes the recording as a Dictum meeting wav next to `transcript`.
     static func importRecording(_ source: URL, as audio: URL) throws {
         // A Dictum recording keeps its two channels (mic = "Já").

@@ -100,6 +100,7 @@ enum SelfTest {
         calendarAgenda()
         lineSplitting()
         accountRules()
+        videoRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
