@@ -11,8 +11,6 @@ enum Diagnostics {
     private static let markerName = "running.marker"
     /// Log is moved to diagnostics.log.1 when it grows past this size.
     private static let maxBytes: UInt64 = 2_000_000
-    /// Main thread counts as stalled after this many seconds without its tick.
-    private static let stallSeconds: TimeInterval = 5
 
     /// Short state text for each heartbeat (recording, file, model). Set by AppModel.
     static var status: () -> String = { "" }
@@ -23,9 +21,13 @@ enum Diagnostics {
     private static let session = String(UUID().uuidString.prefix(8))
     /// Open log file, also used by the fatal-signal handler.
     private static var fileDescriptor: Int32 = -1
-    private static var lastMainTick = Date()
-    private static var stalled = false
+    /// Last main-thread tick, in `uptimeNanoseconds` (a clock that stands still while the Mac sleeps).
+    nonisolated(unsafe) private static var lastMainTick = uptimeNanoseconds()
+    /// Watchdog state, only touched on `queue`.
+    nonisolated(unsafe) private static var stallWatch = StallWatch()
     private static var keepAlive: [Any] = []
+    /// Bytes in the log file, so the size check for rotation needs no file system call per line. Only on `queue`.
+    nonisolated(unsafe) private static var loggedBytes: UInt64 = 0
 
     private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -100,6 +102,8 @@ enum Diagnostics {
     private static func openLogFile() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         fileDescriptor = Darwin.open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        var info = stat()
+        loggedBytes = fileDescriptor >= 0 && fstat(fileDescriptor, &info) == 0 ? UInt64(max(0, info.st_size)) : 0
     }
 
     private static func append(_ line: String) {
@@ -108,11 +112,12 @@ enum Diagnostics {
         data.withUnsafeBytes { buffer in
             _ = Darwin.write(fileDescriptor, buffer.baseAddress, buffer.count)
         }
+        loggedBytes += UInt64(data.count)
     }
 
+    /// Rotation by the counted size (read from the file once when it is opened), not a stat of the file per line.
     private static func rotateIfNeeded() {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: logURL.path),
-              let size = (attributes[.size] as? NSNumber)?.uint64Value, size > maxBytes else { return }
+        guard loggedBytes > maxBytes else { return }
         if fileDescriptor >= 0 { Darwin.close(fileDescriptor) }
         let older = folder.appendingPathComponent("diagnostics.log.1")
         try? FileManager.default.removeItem(at: older)
@@ -129,10 +134,12 @@ enum Diagnostics {
     // MARK: - Watching
 
     private static func startTimers() {
-        // Main-thread tick, read by the watchdog below.
-        keepAlive.append(Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            Diagnostics.lastMainTick = Date()
-        })
+        // Main-thread tick, read by the watchdog below. Some tolerance lets macOS fold it into other wake-ups.
+        let tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Diagnostics.lastMainTick = uptimeNanoseconds()
+        }
+        tick.tolerance = 0.25
+        keepAlive.append(tick)
         // Heartbeat every minute: memory, app state. Also refreshes the marker's "alive" time.
         keepAlive.append(Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
             Diagnostics.heartbeat()
@@ -140,26 +147,82 @@ enum Diagnostics {
         // Watchdog on a background queue: reports when the main thread stops ticking.
         let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         watchdog.schedule(deadline: .now() + 2, repeating: 2)
-        watchdog.setEventHandler { Diagnostics.checkStall() }
+        watchdog.setEventHandler { queue.async { Diagnostics.checkStall() } }
         watchdog.resume()
         keepAlive.append(watchdog)
     }
 
     private static func heartbeat() {
         writeMarker()
-        log("tep", "paměť=\(residentMegabytes()) MB \(status())")
+        // Resident memory alone hid the GPU leak of December 2026 (51 MB resident beside a 22 GB footprint): both.
+        log("tep", "paměť=\(residentMegabytes()) MB footprint=\(Perf.footprintMegabytes()) MB \(status())")
         // How heavy the app was over the last minute ("[výkon]", docs/VYKON.md).
         Perf.tick()
     }
 
     private static func checkStall() {
-        let age = Date().timeIntervalSince(lastMainTick)
-        if age > stallSeconds, !stalled {
-            stalled = true
-            log("zátah", "hlavní vlákno nereaguje \(Int(age)) s")
-        } else if age <= stallSeconds, stalled {
-            stalled = false
-            log("zátah", "hlavní vlákno zase reaguje")
+        switch stallWatch.check(now: uptimeNanoseconds(), lastTick: lastMainTick) {
+        case .stalled(let seconds)?:
+            log("zátah", "hlavní vlákno nereaguje \(seconds) s")
+        case .recovered(let seconds)?:
+            log("zátah", String(format: "hlavní vlákno zase reaguje po %.0f s", seconds))
+        case .paused(let seconds, let mainThread)?:
+            log("zátah", "celý proces stál \(seconds) s, hlavní vlákno bez odezvy \(mainThread) s (App Nap nebo nedostatek paměti)")
+        case nil:
+            break
+        }
+    }
+
+    /// Nanoseconds since boot without the time the Mac slept (CLOCK_UPTIME_RAW). With the wall clock, every sleep and
+    /// maintenance wake counted as a stall: 186 of 321 "nereaguje" lines from 2026-11-28 to 12-09 were sleeps
+    /// (up to 38 031 s, one night).
+    static func uptimeNanoseconds() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    }
+
+    /// Decides from two clocks whether the main thread is stuck. Pure, for the self-test.
+    /// `lastTick`: the main thread's last tick. The watchdog itself runs every 2 s; when it comes much later than that,
+    /// the whole process stood still (App Nap, heavy paging, a stopped process), not only the main thread. Such a pause
+    /// is logged on its own line (with the main thread's silence then), because with swap nearly full it is exactly the
+    /// freeze the user sees. It starts no new stall report (the wait counts from the moment the watchdog runs again),
+    /// and it never ends one that is in progress: only a main-thread tick after the stall began does.
+    struct StallWatch {
+        static let stallNanos: UInt64 = 5_000_000_000
+        /// A watchdog run this late after the previous one means the process itself was paused; logged.
+        static let lateNanos: UInt64 = 6_000_000_000
+
+        enum Event: Equatable {
+            case stalled(seconds: Int)
+            case recovered(seconds: Double)
+            /// The whole process stood `seconds`; the main thread had not ticked for `mainThreadSeconds` by then.
+            case paused(seconds: Int, mainThreadSeconds: Int)
+        }
+
+        private(set) var lastCheck: UInt64 = 0
+        private(set) var resumedAt: UInt64 = 0
+        private(set) var stalledSince: UInt64?
+
+        mutating func check(now: UInt64, lastTick: UInt64) -> Event? {
+            var pause: Event?
+            if lastCheck != 0, now > lastCheck, now - lastCheck > Self.lateNanos {
+                // Holds back only a new stall report: a stall already reported goes on until the main thread ticks.
+                if stalledSince == nil { resumedAt = now }
+                pause = .paused(seconds: Int((now - lastCheck) / 1_000_000_000),
+                                mainThreadSeconds: Int((now > lastTick ? now - lastTick : 0) / 1_000_000_000))
+            }
+            lastCheck = now
+            if let start = stalledSince {
+                guard lastTick > start else { return pause }
+                stalledSince = nil
+                return .recovered(seconds: Double(lastTick - start) / 1_000_000_000)
+            }
+            let since = max(lastTick, resumedAt)
+            let age = now > since ? now - since : 0
+            if age > Self.stallNanos {
+                stalledSince = since
+                return .stalled(seconds: Int(age / 1_000_000_000))
+            }
+            return pause
         }
     }
 

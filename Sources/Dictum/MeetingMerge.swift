@@ -24,9 +24,9 @@ enum MeetingMerge {
     static var sampleRate: Int { Int(AudioFile.sampleRate) }
 
     /// Transcript line: `**Speaker** _mm:ss_: text`. Minutes can have three digits.
-    static var linePattern: Regex<(Substring, Substring, Substring, Substring)> {
-        try! Regex(#"^\*\*(.+?)\*\* _(\d{2,}:\d{2})_: (.*)$"#)
-    }
+    /// Compiled once and shared: a computed property compiled the regex again for every line it was used on
+    /// (16× slower parses, 2026-12-09). Matching with one Regex value from several threads is safe.
+    nonisolated(unsafe) static let linePattern = try! Regex<(Substring, Substring, Substring, Substring)>(#"^\*\*(.+?)\*\* _(\d{2,}:\d{2})_: (.*)$"#)
 
     // MARK: - Pure helpers
 

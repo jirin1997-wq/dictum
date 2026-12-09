@@ -44,10 +44,13 @@ enum MeetingDetector {
             .filter { bundleIDs.contains($0.bundleIdentifier ?? "") }
             .flatMap { app -> [String] in
                 let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                // Zoom, Webex and browsers are asked every 5 s on the main thread: a hung one must not stop Dictum.
+                AXUIElementSetMessagingTimeout(axApp, AXLimits.timeout)
                 var value: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
                       let windows = value as? [AXUIElement] else { return [] }
                 return windows.compactMap { window in
+                    AXUIElementSetMessagingTimeout(window, AXLimits.timeout)
                     var titleRef: CFTypeRef?
                     AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
                     return titleRef as? String

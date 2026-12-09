@@ -96,8 +96,10 @@ enum MeetingTitles {
     /// wins; otherwise the online (Teams) event that started closest to the recording, within `calendarStartTolerance`.
     /// So a call of its own made in the middle of a blocked hour ("Focus time", or another meeting) keeps its own name.
     static func calendarEvent(forRecordingAt start: Date, teamsTitle: String?, in events: [CalendarEvent]) -> CalendarEvent? {
+        // Time first: the status check folds the title, and applyCalendarTitles asks this on the main thread for every
+        // meeting of 60 days against every event in that window (thousands with a long ICS calendar).
         let running = events.filter { event in
-            !isPlaceholderTitle(event.title) && event.start.addingTimeInterval(-600) <= start && start < event.end
+            event.start.addingTimeInterval(-600) <= start && start < event.end && !isPlaceholderTitle(event.title)
         }
         if let teamsTitle, !teamsTitle.isEmpty {
             let wanted = TranscriptCleanup.folded(teamsTitle)

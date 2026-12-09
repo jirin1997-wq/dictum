@@ -59,6 +59,14 @@ final class SpeakingWatch {
         }
     }
 
+    /// Polls before the watch gives up on a call window that never showed a speaking status (2 s each: one minute).
+    nonisolated static let pollsWithoutStatus = 30
+
+    /// True when the watch should stop: the first minute passed and no tile ever carried a speaking status.
+    nonisolated static func stopsWatching(polls: Int, everSpeaking: Bool) -> Bool {
+        !everSpeaking && polls > pollsWithoutStatus
+    }
+
     nonisolated static func fileURL(for transcript: URL) -> URL {
         transcript.deletingPathExtension().appendingPathExtension("speaking.json")
     }
@@ -66,9 +74,15 @@ final class SpeakingWatch {
     private func poll() {
         guard let startedAt else { return }
         polls += 1
-        // Each scan walks up to two windows on the main thread. Teams v2 has never shown a speaking status
-        // (2026-11-18 … 11-23), so without one in the first minute the scan runs every 10 s instead of every 2 s.
-        if !everSpeaking, polls > 30, polls % 5 != 0 { return }
+        // Each scan walks up to 2 500 accessibility elements of the call window on the main thread. Teams v2 has never
+        // shown a speaking status (2026-11-18 … 12-09, not one "[mluvčí] dlaždice" line), so without one in the first
+        // minute the watch stops for this meeting. Until 2026-12-09 it went on every 10 s for the whole call.
+        if Self.stopsWatching(polls: polls, everSpeaking: everSpeaking) {
+            timer?.invalidate()
+            timer = nil
+            Diagnostics.log("mluvčí", "Teams za první minutu neukázal, kdo mluví; sledování dlaždic končí")
+            return
+        }
         let scan = TeamsSpeakers.scan()
         if !scan.speaking.isEmpty { everSpeaking = true }
         if !dumped, let dump = scan.dump {
@@ -138,7 +152,9 @@ enum TeamsSpeakers {
         for window in TeamsDetector.callWindows {
             result.callFound = true
             var budget = 2_500
-            let tree = node(window, depth: 0, budget: &budget)
+            let walk = AXLimits.Walk("dlaždic")
+            let tree = node(window, depth: 0, budget: &budget, walk: walk)
+            walk.finish()
             let all = tiles(in: tree)
             // A 1:1 call is named after the other person: that tile is a person, not the meeting heading. The tiles
             // are the known people ("Krejčí, Tomáš" is a person when such a tile is there).
@@ -150,7 +166,9 @@ enum TeamsSpeakers {
             if result.dump == nil, !found.isEmpty {
                 var lines: [String] = []
                 var describeBudget = 1_500
-                describe(window, depth: 0, budget: &describeBudget, lines: &lines)
+                let describeWalk = AXLimits.Walk("výpisu okna")
+                describe(window, depth: 0, budget: &describeBudget, walk: describeWalk, lines: &lines)
+                describeWalk.finish()
                 result.dump = lines.joined(separator: "\n")
             }
         }
@@ -197,26 +215,22 @@ enum TeamsSpeakers {
     }
 
     /// The accessibility tree as plain values, bounded in depth and in the number of elements.
-    private static func node(_ element: AXUIElement, depth: Int, budget: inout Int) -> Node {
+    private static func node(_ element: AXUIElement, depth: Int, budget: inout Int, walk: AXLimits.Walk) -> Node {
         budget -= 1
         let texts = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute]
             .compactMap { text(element, $0) }
             .filter { !$0.isEmpty }
         var result = Node(role: text(element, kAXRoleAttribute) ?? "?", texts: texts)
-        guard budget > 0, depth < 40 else { return result }
-        var children: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-           let list = children as? [AXUIElement] {
-            for child in list where budget > 0 {
-                result.children.append(node(child, depth: depth + 1, budget: &budget))
-            }
+        guard budget > 0, depth < 40, !walk.expired else { return result }
+        for child in walk.children(of: element) where budget > 0 && !walk.expired {
+            result.children.append(node(child, depth: depth + 1, budget: &budget, walk: walk))
         }
         return result
     }
 
     /// Lines "role | title | description | help" for the first nodes with text, for the diagnostics log.
-    private static func describe(_ element: AXUIElement, depth: Int, budget: inout Int, lines: inout [String]) {
-        guard budget > 0, depth < 30 else { return }
+    private static func describe(_ element: AXUIElement, depth: Int, budget: inout Int, walk: AXLimits.Walk, lines: inout [String]) {
+        guard budget > 0, depth < 30, !walk.expired else { return }
         budget -= 1
         let role = text(element, kAXRoleAttribute) ?? "?"
         var parts = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute]
@@ -227,11 +241,8 @@ enum TeamsSpeakers {
         if !parts.isEmpty {
             lines.append(String(repeating: " ", count: min(depth, 12)) + role + " | " + parts.joined(separator: " | "))
         }
-        var children: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-              let list = children as? [AXUIElement] else { return }
-        for child in list {
-            describe(child, depth: depth + 1, budget: &budget, lines: &lines)
+        for child in walk.children(of: element) {
+            describe(child, depth: depth + 1, budget: &budget, walk: walk, lines: &lines)
         }
     }
 

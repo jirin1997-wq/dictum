@@ -22,10 +22,19 @@ actor Transcriber {
         var lastError: Error?
         for attempt in 1...4 {
             do {
-                let folder = try await WhisperKit.download(
-                    variant: modelName,
-                    progressCallback: { p in progress(p.fractionCompleted) }
-                )
+                // A model already on disk loads straight away: WhisperKit.download lists the Hugging Face repository
+                // first, every time (about 3.4 s of waiting on the network at each launch, and a request from an app that
+                // works offline). Should that copy fail to load, the next attempt downloads.
+                let local = attempt == 1 ? Self.localModelFolder(modelName) : nil
+                let folder: URL
+                if let local {
+                    folder = local
+                } else {
+                    folder = try await WhisperKit.download(
+                        variant: modelName,
+                        progressCallback: { p in progress(p.fractionCompleted) }
+                    )
+                }
                 pipe = try await WhisperKit(WhisperKitConfig(model: modelName, modelFolder: folder.path, download: false))
                 return
             } catch {
@@ -34,6 +43,16 @@ actor Transcriber {
             }
         }
         throw lastError ?? NSError(domain: "Dictum", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.t("Načtení modelu selhalo")])
+    }
+
+    /// Where WhisperKit.download keeps `variant` (~/Documents/huggingface/models/argmaxinc/whisperkit-coreml/<variant>),
+    /// when every part of the model is there. Nil otherwise.
+    static func localModelFolder(_ variant: String, base: URL? = nil) -> URL? {
+        let root = base ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("huggingface/models/argmaxinc/whisperkit-coreml", isDirectory: true)
+        let folder = root.appendingPathComponent(variant, isDirectory: true)
+        let parts = ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc", "config.json"]
+        return parts.allSatisfy({ FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }) ? folder : nil
     }
 
     /// Transcribes 16 kHz mono samples with the language chosen in Settings (dictation path).

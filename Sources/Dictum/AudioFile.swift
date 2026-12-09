@@ -50,36 +50,42 @@ enum AudioFile {
         return data
     }
 
+    /// The file is mapped, not copied: it was read into Data and then copied again into a byte array, two copies of the
+    /// whole WAV (358 MB each for 93 min) beside the decoded channels, at the start of every refine.
     static func read(from url: URL) throws -> (mic: [Float], system: [Float]) {
-        let bytes = [UInt8](try Data(contentsOf: url))
-        guard bytes.count > 12, String(decoding: bytes[0..<4], as: UTF8.self) == "RIFF" else { throw Failure.notWave }
+        let data = try Data(contentsOf: url, options: .alwaysMapped)
+        return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (mic: [Float], system: [Float]) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes.count > 12, String(decoding: UnsafeBufferPointer(rebasing: bytes[0..<4]), as: UTF8.self) == "RIFF"
+            else { throw Failure.notWave }
 
-        var offset = 12
-        var dataStart: Int?
-        var dataSize = 0
-        while offset + 8 <= bytes.count {
-            let id = String(decoding: bytes[offset..<offset + 4], as: UTF8.self)
-            let size = Int(readUInt32(bytes, offset + 4))
-            if id == "data" {
-                dataStart = offset + 8
-                dataSize = min(size, bytes.count - offset - 8)
-                break
+            var offset = 12
+            var dataStart: Int?
+            var dataSize = 0
+            while offset + 8 <= bytes.count {
+                let id = String(decoding: UnsafeBufferPointer(rebasing: bytes[offset..<offset + 4]), as: UTF8.self)
+                let size = Int(readUInt32(bytes, offset + 4))
+                if id == "data" {
+                    dataStart = offset + 8
+                    dataSize = min(size, bytes.count - offset - 8)
+                    break
+                }
+                offset += 8 + size + (size % 2)
             }
-            offset += 8 + size + (size % 2)
-        }
-        guard let start = dataStart else { throw Failure.notWave }
+            guard let start = dataStart else { throw Failure.notWave }
 
-        let frames = dataSize / 4
-        var mic: [Float] = []
-        var system: [Float] = []
-        mic.reserveCapacity(frames)
-        system.reserveCapacity(frames)
-        for frame in 0..<frames {
-            let base = start + frame * 4
-            mic.append(Float(readInt16(bytes, base)) / 32767)
-            system.append(Float(readInt16(bytes, base + 2)) / 32767)
+            let frames = dataSize / 4
+            var mic: [Float] = []
+            var system: [Float] = []
+            mic.reserveCapacity(frames)
+            system.reserveCapacity(frames)
+            for frame in 0..<frames {
+                let base = start + frame * 4
+                mic.append(Float(readInt16(bytes, base)) / 32767)
+                system.append(Float(readInt16(bytes, base + 2)) / 32767)
+            }
+            return (mic, system)
         }
-        return (mic, system)
     }
 
     // MARK: - Byte helpers
@@ -97,11 +103,11 @@ enum AudioFile {
         withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
     }
 
-    private static func readUInt32(_ bytes: [UInt8], _ index: Int) -> UInt32 {
+    private static func readUInt32(_ bytes: UnsafeBufferPointer<UInt8>, _ index: Int) -> UInt32 {
         UInt32(bytes[index]) | UInt32(bytes[index + 1]) << 8 | UInt32(bytes[index + 2]) << 16 | UInt32(bytes[index + 3]) << 24
     }
 
-    private static func readInt16(_ bytes: [UInt8], _ index: Int) -> Int16 {
+    private static func readInt16(_ bytes: UnsafeBufferPointer<UInt8>, _ index: Int) -> Int16 {
         Int16(bitPattern: UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8)
     }
 }

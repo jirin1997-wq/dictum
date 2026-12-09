@@ -254,7 +254,9 @@ enum TeamsDetector {
         var joined = false
         var bar = false
         var chat = false
-        while index < queue.count, visited < budget {
+        let walk = AXLimits.Walk("ovládání hovoru")
+        defer { walk.finish() }
+        while index < queue.count, visited < budget, !walk.expired {
             let element = queue[index]
             index += 1
             visited += 1
@@ -276,15 +278,14 @@ enum TeamsDetector {
             } else if role == "AXStaticText", let value = text(element, kAXValueAttribute), isJoinedText(value) {
                 joined = true
             }
-            var children: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-               let list = children as? [AXUIElement] {
-                queue.append(contentsOf: list)
-            }
+            queue.append(contentsOf: walk.children(of: element))
         }
         if preJoin { return .preJoin }
         if joined || bar { return .inCall }
         if chat { return .chat }
+        // Parts of the window did not answer: no verdict, rather than "no call controls" (a chat window must never
+        // arm the auto-start because its "Chat actions" sat in the part that was skipped).
+        if walk.incomplete { return .unknown }
         return visited >= 30 ? .none : .unknown
     }
 
@@ -516,5 +517,78 @@ enum TeamsAudio {
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
         return value?.takeRetainedValue() as String?
+    }
+}
+
+/// Accessibility calls into other apps run on the main thread, so each must give up quickly. The 0.5 s limit set on
+/// an app element does not carry over to the elements read from it: without this, every child of a busy Teams or
+/// browser window waited the system default of about 6 s, per attribute.
+enum AXLimits {
+    static let timeout: Float = 0.5
+    /// Longest time one walk over a window may take on the main thread. Only for a Teams that answers slowly on many
+    /// elements; how long a normal walk takes was never measured, so the limit is generous and a cut walk is logged.
+    static let walkSeconds: Double = 3
+
+    /// The children of `element`, each with the short limit set (a local call, no message to the app). Nil when the
+    /// app did not answer in time. An element without children gives an empty list.
+    static func children(of element: AXUIElement) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
+        if result == .cannotComplete { return nil }
+        guard result == .success, let list = value as? [AXUIElement] else { return [] }
+        for child in list { AXUIElementSetMessagingTimeout(child, timeout) }
+        return list
+    }
+
+    /// One walk over a window. An element whose children do not come within `timeout` costs only its own subtree (as
+    /// with the system's 6 s limit before), and the walk stops after `walkSeconds`. `incomplete` then says the result
+    /// may miss parts of the window.
+    final class Walk {
+        let kind: String
+        private let started = DispatchTime.now().uptimeNanoseconds
+        private let deadline: UInt64
+        private(set) var skipped = 0
+        private(set) var outOfTime = false
+
+        init(_ kind: String, seconds: Double = AXLimits.walkSeconds) {
+            self.kind = kind
+            deadline = started + UInt64(seconds * 1_000_000_000)
+        }
+
+        var incomplete: Bool { skipped > 0 || outOfTime }
+
+        /// True once the walk has used its time; the caller visits no further element.
+        var expired: Bool {
+            if !outOfTime, DispatchTime.now().uptimeNanoseconds >= deadline { outOfTime = true }
+            return outOfTime
+        }
+
+        /// The children of `element`; none when it did not answer in time (only this subtree is skipped).
+        func children(of element: AXUIElement) -> [AXUIElement] {
+            guard let list = AXLimits.children(of: element) else {
+                skipped += 1
+                return []
+            }
+            return list
+        }
+
+        /// Logs a cut walk, so how often Teams answers slowly can be measured: at once, then at most once a minute per
+        /// kind of walk with the count since the last line.
+        func finish() {
+            guard incomplete else { return }
+            let now = Date()
+            var entry = Self.cuts[kind] ?? (logged: .distantPast, count: 0)
+            entry.count += 1
+            if now.timeIntervalSince(entry.logged) >= 60 {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
+                Diagnostics.log("teams", String(format: "procházka %@ neúplná (%d× od minulého záznamu): %d prvků bez odpovědi do 0,5 s%@, %.1f s",
+                                                kind, entry.count, skipped, outOfTime ? ", vyčerpán limit procházky" : "", elapsed))
+                entry = (logged: now, count: 0)
+            }
+            Self.cuts[kind] = entry
+        }
+
+        /// Per kind of walk: when a cut walk was last logged, and cut walks since. Main thread only.
+        nonisolated(unsafe) private static var cuts: [String: (logged: Date, count: Int)] = [:]
     }
 }

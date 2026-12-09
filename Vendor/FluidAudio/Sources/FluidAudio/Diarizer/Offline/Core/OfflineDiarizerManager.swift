@@ -234,7 +234,9 @@ public final class OfflineDiarizerManager {
                 embeddings: ([TimedEmbedding], TimeInterval)
             ).self
         ) { group in
-            group.addTask(priority: .userInitiated) { [capturedModels, capturedConfig] in
+            // Dictum change (2026-12-09): no fixed .userInitiated priority. The children inherit the caller's
+            // priority, so the refine pass (utility) does not run its diarization at user-initiated priority.
+            group.addTask { [capturedModels, capturedConfig] in
                 let processor = OfflineSegmentationProcessor()
                 let start = Date()
                 do {
@@ -265,7 +267,7 @@ public final class OfflineDiarizerManager {
                 }
             }
 
-            group.addTask(priority: .userInitiated) { [capturedModels, capturedConfig] in
+            group.addTask { [capturedModels, capturedConfig] in
                 let extractor = OfflineEmbeddingExtractor(
                     fbankModel: capturedModels.fbankModel,
                     embeddingModel: capturedModels.embeddingModel,

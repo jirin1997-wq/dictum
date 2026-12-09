@@ -133,6 +133,8 @@ final class LauncherState: ObservableObject {
         watchTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.checkPointer()
         }
+        // Runs all day: some slack lets macOS fold its wake-ups into others.
+        watchTimer?.tolerance = 0.03
     }
 
     private func checkPointer() {

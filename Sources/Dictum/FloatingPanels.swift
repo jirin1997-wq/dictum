@@ -28,6 +28,8 @@ final class FloatingPanels {
     private var hudPanel: NSPanel?
     private var toastPanel: NSPanel?
     private var toastTimer: Timer?
+    /// LoadBench only: panels are shown fully transparent, so a measurement never shows anything on screen.
+    var benchTransparent = false
 
     // MARK: - Dictation HUD
 
@@ -38,12 +40,13 @@ final class FloatingPanels {
         panel.setContentSize(hosting.fittingSize)
         panel.hasShadow = true
         position(panel, key: "hud")
+        if benchTransparent { panel.alphaValue = 0 }
         panel.orderFrontRegardless()
         hudPanel = panel
     }
 
     func hideHUD() {
-        hudPanel?.orderOut(nil)
+        retire(hudPanel)
     }
 
     // MARK: - Launcher
@@ -88,7 +91,7 @@ final class FloatingPanels {
 
         toastTimer?.invalidate()
         toastTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.toastPanel?.orderOut(nil) }
+            Task { @MainActor in self?.retire(self?.toastPanel) }
         }
     }
 
@@ -96,7 +99,7 @@ final class FloatingPanels {
     func hideToast() {
         toastTimer?.invalidate()
         toastTimer = nil
-        toastPanel?.orderOut(nil)
+        retire(toastPanel)
     }
 
     // MARK: - Side prompt (meeting detected)
@@ -116,11 +119,24 @@ final class FloatingPanels {
 
         promptTimer?.invalidate()
         promptTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.promptPanel?.orderOut(nil) }
+            Task { @MainActor in self?.retire(self?.promptPanel) }
         }
     }
 
     // MARK: - Helpers
+
+    /// Hides a panel and, on the next turn of the run loop, drops its SwiftUI content. A hidden panel keeps its
+    /// hosting view alive, and the HUD's waveform (a 30 fps TimelineView) went on redrawing behind `orderOut`:
+    /// after one dictation the app used 6-13 % CPU for the rest of the day (2026-12-09). Every show builds a new
+    /// hosting view anyway. Deferred, because the hide is often called from a button inside that very view, and
+    /// skipped when the panel was shown again meanwhile.
+    private func retire(_ panel: NSPanel?) {
+        guard let panel else { return }
+        panel.orderOut(nil)
+        DispatchQueue.main.async {
+            if !panel.isVisible { panel.contentView = nil }
+        }
+    }
 
     private func makePanel(key: String) -> NSPanel {
         let panel = NSPanel(
@@ -190,20 +206,6 @@ final class FloatingPanels {
             origin = NSPoint(x: x, y: y)
         }
         panel.setFrameOrigin(origin)
-        // Debug: where the panel really ends up, appended to Dictum/panel-debug.txt (the unified log is not readable here).
-        let line = "\(Date()) panel=\(key) pos=\(position.rawValue) saved=\(saved ?? "-") size=\(NSStringFromSize(size)) origin=\(NSStringFromPoint(origin)) visible=\(NSStringFromRect(frame)) screen=\(NSStringFromRect(NSScreen.main?.frame ?? .zero))\n"
-        let logURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Dictum/panel-debug.txt")
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = line.data(using: .utf8) {
-            if let handle = try? FileHandle(forWritingTo: logURL) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
-            } else {
-                try? data.write(to: logURL)
-            }
-        }
     }
 }
 

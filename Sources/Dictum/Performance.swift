@@ -4,7 +4,7 @@ import Foundation
 /// How heavy Dictum is. Cheap counters of the heavy work (live transcription, live voice diarization, the refine
 /// pass) and, once a minute, one "[výkon]" line in the diagnostics log: CPU of the process over the minute, memory,
 /// threads, the Mac's thermal state, what runs, and how fast each stage was. Written while something heavy runs
-/// (recording, refine, summary, dictation) and otherwise only when the CPU is high, so an idle app logs nothing.
+/// (recording, refine, summary, dictation) and otherwise only when the CPU is above `idleLogCPU`, so an idle app logs nothing.
 /// How to read the lines: docs/VYKON.md.
 enum Perf {
     enum Stage { case live, refine }
@@ -81,8 +81,9 @@ enum Perf {
     /// What runs right now, set by AppModel: `busy` when something heavy runs, `text` for the log line.
     nonisolated(unsafe) static var activity: () -> (busy: Bool, text: String) = { (false, "") }
 
-    /// Without heavy work a line is written only from this CPU share (100 % = one core fully busy).
-    static let idleLogCPU: Double = 80
+    /// Without heavy work a line is written only from this CPU share (100 % = one core fully busy). Idle Dictum uses
+    /// about 0.1 %; until 2026-12-09 the limit was 80 %, and a hidden HUD drawing at 7-13 % for hours never showed.
+    static let idleLogCPU: Double = 5
 
     nonisolated(unsafe) private static var lastCPU: (wall: Date, cpu: Double)?
 

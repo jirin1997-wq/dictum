@@ -49,28 +49,38 @@ enum TeamsParticipants {
         let meeting = TeamsDetector.currentMeeting
         var found: [String] = []
         var seen: Set<String> = []
+        var incomplete = false
         for window in TeamsDetector.callWindows {
             var budget = 4_000
-            collect(window, depth: 0, budget: &budget, found: &found, seen: &seen)
+            let walk = AXLimits.Walk("účastníků")
+            collect(window, depth: 0, budget: &budget, walk: walk, found: &found, seen: &seen)
+            walk.finish()
+            incomplete = incomplete || walk.incomplete
         }
         // A heading with the meeting name ("FoD Teasery") reads like a name; it is not a person. A 1:1 call is named
         // after the other person, who stays (TeamsCall.personTitle).
-        return TeamsCall.filterNames(found, me: me, meeting: meeting, calendarSubjects: calendarSubjects)
+        return usable(TeamsCall.filterNames(found, me: me, meeting: meeting, calendarSubjects: calendarSubjects), incomplete: incomplete)
     }
 
-    /// Walks the window's accessibility tree, bounded in depth and in the number of elements.
-    private static func collect(_ element: AXUIElement, depth: Int, budget: inout Int, found: inout [String], seen: inout Set<String>) {
-        guard budget > 0, depth < 60 else { return }
+    /// The names of one scan that may be merged into the meeting's participants. One name from a walk that skipped
+    /// parts of the window may be the only tile read of a group call: merged, it would make the meeting a 1:1 call
+    /// (TeamsCall.oneToOnePerson) and every remote voice that person. Several names cannot do that, and the next
+    /// complete walk brings a lone person back. Pure, for the self-test.
+    static func usable(_ names: [String], incomplete: Bool) -> [String] {
+        incomplete && names.count == 1 ? [] : names
+    }
+
+    /// Walks the window's accessibility tree, bounded in depth, in the number of elements and in time (`walk`).
+    private static func collect(_ element: AXUIElement, depth: Int, budget: inout Int, walk: AXLimits.Walk,
+                                found: inout [String], seen: inout Set<String>) {
+        guard budget > 0, depth < 60, !walk.expired else { return }
         budget -= 1
         for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
             guard let text = string(element, attribute), let name = personName(from: text) else { continue }
             if seen.insert(name.lowercased()).inserted { found.append(name) }
         }
-        var children: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-              let list = children as? [AXUIElement] else { return }
-        for child in list {
-            collect(child, depth: depth + 1, budget: &budget, found: &found, seen: &seen)
+        for child in walk.children(of: element) {
+            collect(child, depth: depth + 1, budget: &budget, walk: walk, found: &found, seen: &seen)
         }
     }
 

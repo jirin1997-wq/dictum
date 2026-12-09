@@ -43,6 +43,14 @@ struct DictumApp: App {
             }
             RunLoop.main.run()
         }
+        // Load measurements (see LoadBench.swift). Never opens the UI of the app.
+        if let mode = ProcessInfo.processInfo.environment["DICTUM_LOADBENCH"] {
+            Task { @MainActor in
+                await LoadBench.run(mode: mode)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
         // Re-runs the refine pass on one saved meeting (see ReprocessHarness in Eval.swift). Never opens the UI.
         if let path = ProcessInfo.processInfo.environment["DICTUM_REPROCESS"] {
             Task { @MainActor in

@@ -101,6 +101,7 @@ enum SelfTest {
         lineSplitting()
         accountRules()
         videoRules()
+        loadRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }

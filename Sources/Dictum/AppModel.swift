@@ -167,10 +167,13 @@ final class AppModel: ObservableObject {
     }
 
     /// Events of every connected source between two moments, without duplicates (the same subject and start in two sources).
-    func eventsInCalendar(from start: Date, to end: Date) -> [CalendarEvent] {
+    /// The ICS calendar is parsed and expanded off the main thread (`ICSCalendar.eventsInBackground`).
+    /// `outlook`: today's Outlook (Graph) events; the published `calendarEvents` when not given.
+    func eventsInCalendar(from start: Date, to end: Date, outlook: [CalendarEvent]? = nil) async -> [CalendarEvent] {
+        let outlookEvents = outlook ?? calendarEvents
         var events = SystemCalendar.events(from: start, to: end)
-        if icsConnected, let text = ICSCalendar.cachedText { events += ICSCalendar.events(in: text, from: start, to: end) }
-        if outlookConnected { events += calendarEvents.filter { $0.end > start && $0.start < end } }
+        if icsConnected, let text = ICSCalendar.cachedText { events += await ICSCalendar.eventsInBackground(in: text, from: start, to: end) }
+        if outlookConnected { events += outlookEvents.filter { $0.end > start && $0.start < end } }
         var seen = Set<String>()
         return events.filter { seen.insert(TranscriptCleanup.folded($0.title) + "|\(Int($0.start.timeIntervalSince1970 / 60))").inserted }
             .sorted { $0.start < $1.start }
@@ -226,29 +229,33 @@ final class AppModel: ObservableObject {
                 problem = error.localizedDescription
             }
         }
-        calendarEvents = events
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
+        // Published once, complete: a list without the ICS events while they are expanded in the background would
+        // drop them from the agenda, forget a dismissed calendar meeting and let a person-named meeting into participants.
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) {
-            calendarEvents = eventsInCalendar(from: today, to: tomorrow)
+            calendarEvents = await eventsInCalendar(from: today, to: tomorrow, outlook: events)
+        } else {
+            calendarEvents = events
         }
         calendarError = problem
-        if calendarConnected { applyCalendarTitles() }
+        if calendarConnected { await applyCalendarTitles() }
     }
 
     /// Names saved meetings of the last 60 days after the calendar event they were recorded in (MeetingTitles.calendarEvent):
     /// the event's subject is the meeting's own name. Never a name the user typed, never one already from the calendar;
     /// a meeting whose origin is unknown keeps a name unless it is empty, generic, made by the rules, or the Teams name.
-    func applyCalendarTitles() {
+    func applyCalendarTitles() async {
         let env = ProcessInfo.processInfo.environment
         guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS", "DICTUM_SUMMARIZE"].allSatisfy({ env[$0] == nil }),
               let oldest = Calendar.current.date(byAdding: .day, value: -60, to: Date()) else { return }
         let candidates = meetings.filter { $0.date >= oldest && !isWorking($0.url) }
         guard let first = candidates.map(\.date).min() else { return }
-        let events = eventsInCalendar(from: first.addingTimeInterval(-86_400), to: Date().addingTimeInterval(86_400))
+        let events = await eventsInCalendar(from: first.addingTimeInterval(-86_400), to: Date().addingTimeInterval(86_400))
         guard !events.isEmpty else { return }
         var renamed = 0
-        for meeting in candidates {
+        // A recording may have started while the events were read: its file is left alone.
+        for meeting in candidates where !isWorking(meeting.url) {
             let origin = MeetingTitles.origin(of: meeting.url)
             let heading = Self.headingTitle(of: meeting.url)
             switch origin?.source {
@@ -1974,15 +1981,44 @@ final class AppModel: ObservableObject {
                 includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
             urls.append(contentsOf: inside)
         }
-        meetings = urls
-            .filter { $0.pathExtension == "md" }
-            .map { url in
-                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-                return MeetingFile(url: url, date: Self.startDate(of: url) ?? modified, heading: Self.headingTitle(of: url))
+        let found = Self.meetingFiles(urls.filter { $0.pathExtension == "md" }, cache: &meetingScanCache)
+        // Published only when something changed: every assignment redraws the whole meeting list and the menu bar.
+        if found != meetings { meetings = found }
+    }
+
+    /// What `meetingFiles` read from each transcript, by file, with the modification date and size it had then.
+    struct MeetingScan {
+        var modified: Date
+        var size: Int
+        var file: MeetingFile
+        var hasLines: Bool
+    }
+    private var meetingScanCache: [URL: MeetingScan] = [:]
+
+    /// The meetings among these transcripts, newest first: only files with at least one transcript line (empty test
+    /// starts stay on disk, hidden). A file is read only when its modification date or size changed since `cache`
+    /// saw it; during a recording the list was rebuilt every 10 s by reading every transcript twice.
+    nonisolated static func meetingFiles(_ urls: [URL], cache: inout [URL: MeetingScan]) -> [MeetingFile] {
+        var seen = Set<URL>()
+        let files = urls.compactMap { url -> MeetingFile? in
+            seen.insert(url)
+            // A URL keeps resource values it has read before; a changed file must show its new date and size.
+            var fresh = url
+            fresh.removeAllCachedResourceValues()
+            let values = try? fresh.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate ?? .distantPast
+            let size = values?.fileSize ?? -1
+            if let known = cache[url], known.modified == modified, known.size == size {
+                return known.hasLines ? known.file : nil
             }
-            // Only real meetings: a transcript with at least one line. Empty test starts stay on disk, hidden.
-            .filter { Self.hasTranscriptLines($0.url) }
-            .sorted { $0.date > $1.date }
+            let text = try? String(contentsOf: url, encoding: .utf8)
+            let file = MeetingFile(url: url, date: startDate(of: url) ?? modified, heading: text.flatMap(headingTitle(text:)))
+            let hasLines = text?.contains("**") ?? false
+            cache[url] = MeetingScan(modified: modified, size: size, file: file, hasLines: hasLines)
+            return hasLines ? file : nil
+        }
+        cache = cache.filter { seen.contains($0.key) }
+        return files.sorted { $0.date > $1.date }
     }
 
     /// Files that belong to a transcript and sit next to it: audio, notes, summary, speaker samples, backup.
@@ -2156,7 +2192,11 @@ final class AppModel: ObservableObject {
         let notes = (try? String(contentsOf: Self.notesURL(for: url), encoding: .utf8)) ?? ""
         Diagnostics.log("souhrn", "start \(auto ? "auto" : "ručně"): \(url.lastPathComponent)")
         Task {
-            defer { summarizing.remove(url) }
+            defer {
+                summarizing.remove(url)
+                // A refine held for the summary (`pumpRefines`) can start now.
+                pumpRefines()
+            }
             do {
                 let text = try await MeetingSummarizer.summarize(transcript: transcript, notes: notes,
                                                                  participants: TeamsParticipants.load(for: url))
@@ -2519,9 +2559,8 @@ final class AppModel: ObservableObject {
 
     /// Parses lines written by Notetaker: `**Speaker** _mm:ss_: text`.
     /// One transcript line: speaker, time, text. Minutes can have three digits in meetings over 99 minutes.
-    nonisolated static var linePattern: Regex<(Substring, Substring, Substring, Substring)> {
-        try! Regex(#"^\*\*(.+?)\*\* _(\d{2,}:\d{2})_: (.*)$"#)
-    }
+    /// Compiled once: as a computed property every line of every parse compiled it again (16× slower, 2026-12-09).
+    nonisolated static var linePattern: Regex<(Substring, Substring, Substring, Substring)> { MeetingMerge.linePattern }
 
     static func parse(_ markdown: String) -> [TranscriptEntry] {
         var index = 0
@@ -2572,8 +2611,12 @@ final class AppModel: ObservableObject {
 
     /// Name from the transcript heading, or nil when the meeting kept the default name.
     static func headingTitle(of url: URL) -> String? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8),
-              let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
+        (try? String(contentsOf: url, encoding: .utf8)).flatMap(headingTitle(text:))
+    }
+
+    /// `headingTitle(of:)` from the transcript's text.
+    nonisolated static func headingTitle(text: String) -> String? {
+        guard let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
         let name = headingParts(String(firstLine))?.name ?? ""
         return (name.isEmpty || Self.genericTitles.contains(name)) ? nil : name
     }
@@ -2608,7 +2651,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Titles that say nothing about the meeting (app names, lobby labels, the default). Such meetings get a name from their content.
-    static let genericTitles: Set<String> = [
+    nonisolated static let genericTitles: Set<String> = [
         "Schůzka", "Meeting join", "Meeting", "Google Meet", "Zoom schůzka", "Webex schůzka", "Hovor", "Call",
         "Meeting compact view", "Sharing control bar", "Search", "teams.microsoft.com/v2/", "Schůzka v Teams", "Schůzka z Teams"
     ]
@@ -3150,6 +3193,15 @@ final class AppModel: ObservableObject {
     private var joining: Set<URL> = []
     /// "Refine waits for the recording" is logged once per recording.
     private var refineHoldLogged = false
+    /// The meeting whose name and summary are being asked of the language model after its refine pass. The next refine
+    /// waits for it: a summary beside a refine put Ollama's model (about 5 GB) next to the refine's own memory and CPU
+    /// (2026-12-08: summary started with 4 refines queued, "teplota zvýšená" in every sample).
+    private var modelWorkAfterRefine: URL?
+    /// When the queue started to wait for a name or summary; nil while it does not wait.
+    private var refineModelHoldSince: Date?
+    /// Longest wait of the refine queue for names and summaries. One request may take up to 900 s and a long summary
+    /// has several, so a slow or stuck model must not hold every queued refine for as long as that.
+    static let refineModelHoldLimit: TimeInterval = 10 * 60
 
     /// True while a recording starts, runs or is being saved: no refine pass and no other heavy work of Dictum's own.
     var recordingBusy: Bool { isMeetingRecording || isStartingMeeting || isFinalizing }
@@ -3167,6 +3219,7 @@ final class AppModel: ObservableObject {
     /// Starts the next queued refine pass when none runs and no recording needs the Mac.
     private func pumpRefines() {
         guard refineRunning == nil, let next = refineQueue.first else {
+            if refineQueue.isEmpty { refineModelHoldSince = nil }
             releaseDiarizerWhenIdle()
             return
         }
@@ -3178,6 +3231,26 @@ final class AppModel: ObservableObject {
             return
         }
         refineHoldLogged = false
+        if modelWorkAfterRefine != nil || !summarizing.isEmpty {
+            let now = Date()
+            if refineModelHoldSince == nil {
+                refineModelHoldSince = now
+                Diagnostics.log("přepis", "zpřesnění počká na název a souhrn: \(refineQueue.map(\.lastPathComponent).joined(separator: ", "))")
+                // Looked at again when the limit runs out, in case the name or summary is still not done then.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.refineModelHoldLimit * 1_000_000_000) + 1_000_000_000)
+                    self?.pumpRefines()
+                }
+            }
+            if let since = refineModelHoldSince, now.timeIntervalSince(since) < Self.refineModelHoldLimit { return }
+        }
+        if let since = refineModelHoldSince {
+            refineModelHoldSince = nil
+            let waited = Int(Date().timeIntervalSince(since))
+            Diagnostics.log("přepis", waited >= Int(Self.refineModelHoldLimit)
+                            ? "zpřesnění už nečeká na název a souhrn (čekalo \(waited) s, jazykový model dál pracuje)"
+                            : "zpřesnění čekalo na název a souhrn \(waited) s")
+        }
         refineQueue.removeFirst()
         runRefine(next)
     }
@@ -3224,7 +3297,9 @@ final class AppModel: ObservableObject {
         keepDiarizerLoaded()
         let title = Self.headingTitle(of: url)
         let startedAt = Self.startDate(of: url) ?? Date()
-        Task {
+        // Background work: at utility priority it gives way to the foreground (the task inherited user-initiated from
+        // the main actor before 2026-12-09).
+        Task(priority: .utility) {
             // A batch over all meetings (cleanup at launch) finishes with this file first.
             while batchBusy.contains(url) { try? await Task.sleep(nanoseconds: 500_000_000) }
             let refined = await worker.refine(audio: audio, transcript: url, title: title, startedAt: startedAt, profile: VoiceProfile.load(),
@@ -3268,16 +3343,20 @@ final class AppModel: ObservableObject {
             refining.remove(url)
             refineRunning = nil
             refineWorker = nil
-            pumpRefines()
             voiceProfile = VoiceProfile.load()
             refreshMeetings()
             if selected?.url == url { loadSelected() }
             // No speech found: say so instead of announcing a transcript that has no lines.
             guard refined, Self.hasTranscriptLines(url) else {
+                pumpRefines()
                 lastError = L10n.t("V nahrávce nebyla rozpoznána řeč.")
                 Diagnostics.log("přepis", "bez řeči: \(url.lastPathComponent)")
                 return
             }
+            // The next queued refine starts once this meeting's name and summary are done (or frees the diarizer now
+            // when nothing is queued).
+            modelWorkAfterRefine = url
+            pumpRefines()
             Notifier.post(title: L10n.t("Přepis schůzky je hotový"),
                           body: Self.headingTitle(of: url) ?? url.deletingPathExtension().lastPathComponent)
             // Naming asks the language model, and the summary is made on its own after the meeting, like the transcript:
@@ -3286,6 +3365,9 @@ final class AppModel: ObservableObject {
                 Task { @MainActor in
                     await self?.nameMeeting(at: url)
                     self?.autoSummarizeIfNeeded(url)
+                    // A summary that started holds the queue on its own (`summarizing`) and pumps it when it ends.
+                    if self?.modelWorkAfterRefine == url { self?.modelWorkAfterRefine = nil }
+                    self?.pumpRefines()
                 }
             }
         }
@@ -3307,15 +3389,19 @@ final class AppModel: ObservableObject {
 
     /// Start of a meeting from its file name ("schuzka-2026-11-10_13-32 …"). The modification date
     /// is no good for this: it moves with every edit.
-    static func startDate(of url: URL) -> Date? {
+    nonisolated static func startDate(of url: URL) -> Date? {
         let name = url.deletingPathExtension().lastPathComponent
         guard name.hasPrefix("schuzka-"), name.count >= 24 else { return nil }
-        let stamp = String(name.dropFirst(8).prefix(16))
+        return fileStampFormatter.date(from: String(name.dropFirst(8).prefix(16)))
+    }
+
+    /// One formatter for `startDate(of:)` (a new one per call cost more than reading the file).
+    nonisolated private static let fileStampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm"
-        return formatter.date(from: stamp)
-    }
+        return formatter
+    }()
 
     /// True while this meeting's file is being recorded or finalized. Its name and file cannot change then.
     /// No side effects, so views can use it to disable actions.
@@ -3612,8 +3698,14 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// Checks since launch; the permission status file is refreshed on every 6th (30 s), not every 5 s.
+    private var teamsChecks = 0
+
     private func checkTeams() {
-        writeStatusFile()
+        teamsChecks += 1
+        // Its probe asks the focused app over Accessibility (system default timeout ~6 s) and reads the permission state:
+        // a granted permission still shows within 30 s, at a sixth of the main-thread calls.
+        if teamsChecks % 6 == 1 { writeStatusFile() }
         let call = MeetingDetector.activeCall()
         if call?.title != lastCallTitle {
             lastCallTitle = call?.title

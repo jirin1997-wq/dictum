@@ -242,11 +242,13 @@ final class Notetaker {
 
     /// Runs `work` and gives up after `seconds`, returning nil. A model call that never returns (FluidAudio or Whisper)
     /// is left behind rather than blocking the meeting: the next chunks go on, and the log says what was skipped.
-    nonisolated static func withDeadline<T: Sendable>(_ seconds: Double, _ label: String,
+    /// `priority`: of the work; nil keeps the default. The refine pass asks `.utility`, so its model calls give way to
+    /// whatever the user does meanwhile (it ran at default priority, beside the foreground apps, for ~20 min a meeting).
+    nonisolated static func withDeadline<T: Sendable>(_ seconds: Double, _ label: String, priority: TaskPriority? = nil,
                                           _ work: @escaping @Sendable () async -> T?) async -> T? {
         await withCheckedContinuation { continuation in
             let gate = OnceGate()
-            Task.detached {
+            Task.detached(priority: priority) {
                 let value = await work()
                 if gate.claim() { continuation.resume(returning: value) }
             }
@@ -263,10 +265,11 @@ final class Notetaker {
     /// `withDeadline` that also gives up, without a log line, as soon as `abort` is set (checked every second): a refine
     /// pass interrupted by a recording returns at once instead of waiting out a clustering deadline of up to 15 min.
     nonisolated static func withDeadline<T: Sendable>(_ seconds: Double, _ label: String, abort: AbortSignal,
+                                          priority: TaskPriority? = nil,
                                           _ work: @escaping @Sendable () async -> T?) async -> T? {
         await withCheckedContinuation { continuation in
             let gate = OnceGate()
-            Task.detached {
+            Task.detached(priority: priority) {
                 let value = await work()
                 if gate.claim() { continuation.resume(returning: value) }
             }
@@ -752,11 +755,24 @@ final class Notetaker {
         guard !isRecording else { return false }
         if abortRefine { refineAborted = true; return false }
         // Decoding a long WAV takes seconds: not on the main thread (it stalled the app after every stop).
-        let read = await Task.detached(priority: .utility) { try? AudioFile.read(from: audio) }.value
-        if abortRefine { refineAborted = true; return false }
-        guard let loaded = read else { return false }
-        sessionMic = loaded.mic
-        sessionSystem = loaded.system
+        // Scoped, so no second reference to the channels outlives this block: one kept the system channel for the whole
+        // refine, and made the microphone's silencing below copy the whole channel instead of working in place.
+        var audioRead = false
+        do {
+            let read = await Task.detached(priority: .utility) { try? AudioFile.read(from: audio) }.value
+            if let read {
+                sessionMic = read.mic
+                sessionSystem = read.system
+                audioRead = true
+            }
+        }
+        if abortRefine {
+            sessionMic = []
+            sessionSystem = []
+            refineAborted = true
+            return false
+        }
+        guard audioRead else { return false }
         systemBase = 0
         outputURL = transcript
         lastWrittenMarkdown = nil
@@ -781,14 +797,18 @@ final class Notetaker {
         // The microphone moves into a box and back, so it is silenced in place and never copied.
         let box = SampleBox(sessionMic)
         sessionMic = []
-        let systemSamples = sessionSystem
-        let check = await Task.detached(priority: .utility) { () -> (loud: Int, bleed: BleedGate.Analysis?) in
-            let loud = MicVoices.loudBlocks(systemSamples)
-            guard loud > 0 else { return (loud, nil) }
-            let bleed = BleedGate.analyse(mic: box.samples, system: systemSamples)
-            if bleed.gainDB != nil { BleedGate.silence(&box.samples, mask: bleed.mask) }
-            return (loud, bleed)
-        }.value
+        let check: (loud: Int, bleed: BleedGate.Analysis?)
+        do {
+            // In its own scope, so this reference does not keep the system channel alive once it is released below.
+            let systemSamples = sessionSystem
+            check = await Task.detached(priority: .utility) { () -> (loud: Int, bleed: BleedGate.Analysis?) in
+                let loud = MicVoices.loudBlocks(systemSamples)
+                guard loud > 0 else { return (loud, nil) }
+                let bleed = BleedGate.analyse(mic: box.samples, system: systemSamples)
+                if bleed.gainDB != nil { BleedGate.silence(&box.samples, mask: bleed.mask) }
+                return (loud, bleed)
+            }.value
+        }
         sessionMic = box.samples
         box.samples = []
         if abortRefine { refineAborted = true; return false }
@@ -810,6 +830,9 @@ final class Notetaker {
         // The other side first: its voices tell which microphone voice is only the loudspeakers.
         let systemPart = !systemHasSound ? RefinedSource()
             : await refinedSource(sessionSystem, source: .system, profile: nil, named: named, user: profile)
+        // The system channel is done with: released before the microphone's pass (a 90 min channel is about 350 MB of
+        // floats, held until the end of the refine before 2026-12-09).
+        sessionSystem = []
         if abortRefine { refineAborted = true; return false }
         // A remote voice that is the user (their own voice played back) is no reason to drop the user's turns.
         let micPart = await refinedSource(sessionMic, source: .mic, profile: profile, named: named,
@@ -900,7 +923,7 @@ final class Notetaker {
         }
         // A recording that starts meanwhile stops the wait at once (the clustering call itself cannot be cancelled and
         // finishes in the background); no retry then, so an aborted refine never starts a second whole-channel pass.
-        var outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, attempt)
+        var outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: .utility, attempt)
         if abortRefine { return output }
         if case .noSpeech? = outcome {
             // Not a failure: there is nobody to tell apart, and a second try would find nobody either.
@@ -909,7 +932,7 @@ final class Notetaker {
             // A failed clustering (a GPU timeout while the Mac was busy, 2026-11-30) turned the whole channel into
             // "Osoba 1" / "Ostatní" without a word in the log. One more try, and a line in the log either way.
             Diagnostics.log("mluvčí", "diarizace \(side) selhala (\(outcome?.reason ?? "časový limit")), zkouším znovu")
-            outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, attempt)
+            outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: .utility, attempt)
             if abortRefine { return output }
             if outcome?.result == nil {
                 Diagnostics.log("mluvčí", "diarizace \(side) selhala i podruhé (\(outcome?.reason ?? "časový limit")), mluvčí na tomto kanálu nebudou rozlišeni")
@@ -1198,7 +1221,8 @@ final class Notetaker {
         // While recording, the call holds the live flight until the model really returns, also after its deadline.
         let flight = liveTranscribeFlight
         let owned = isRecording && flight.begin()
-        let transcribed = await Self.withDeadline(60, "přepis úseku", { [meetingLanguage] in
+        // The refine pass is background work; live pieces keep the default priority (they must keep up with the call).
+        let transcribed = await Self.withDeadline(60, "přepis úseku", priority: isRecording ? nil : .utility, { [meetingLanguage] in
             defer { if owned { flight.end() } }
             return try? await transcriber.transcribeSmart(samples, prompt: false, meetingLanguage: meetingLanguage)
         })

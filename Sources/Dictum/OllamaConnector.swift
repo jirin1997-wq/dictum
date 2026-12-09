@@ -12,8 +12,46 @@ enum OllamaConnector {
     /// About 3.3 GB on disk, fits 16 GB of RAM next to Whisper. Writes usable Czech.
     static let defaultModel = "gemma3:4b"
     static let server = URL(string: "http://127.0.0.1:11434")!
-    /// Context window asked of the model, in tokens. Czech takes about 3 characters per token.
+    /// Largest context window asked of the model, in tokens. Czech takes about 2.5-3 characters per token.
     static let contextTokens = 32_768
+    /// Context windows a request can ask for, smallest first. The KV cache Ollama reserves grows with the window:
+    /// gemma3:4b at 32 768 held about 5.2 GB, at 16 384 about 4.9 GB (2026-12-09). No 8k step: a different window makes
+    /// Ollama load the model again (about 3 GB read from disk), and the name of a refined meeting (about 1 200 tokens)
+    /// comes seconds before its summary (up to about 15 000), so both must ask the same window.
+    static let contextBands = [16_384, 32_768]
+    /// How long Ollama keeps the model loaded after a request. The parts of one summary and the name that follows
+    /// come within seconds of each other; until 2026-12-09 it was 5 minutes, which held about 5 GB for nothing after
+    /// every summary on a 16 GB Mac.
+    static let keepAliveSeconds = 60
+    /// Window of the model Ollama still has loaded (`until` = the end of its keep-alive), so the next request reuses
+    /// it instead of reloading for a smaller one.
+    nonisolated(unsafe) private static var loadedContext: (tokens: Int, until: Date)?
+    private static let contextLock = NSLock()
+
+    /// The context window for a request of `characters` (instructions and input) answered in up to `maxTokens`.
+    /// Counts 2.2 characters per token (Czech runs 2.5-3, so this errs on the large side) plus a margin. A model still
+    /// loaded with a window at least as large keeps it. Pure, for the self-test.
+    static func contextWindow(characters: Int, maxTokens: Int, loaded: Int? = nil) -> Int {
+        let needed = Int((Double(characters) / 2.2).rounded(.up)) + max(0, maxTokens) + 512
+        let band = contextBands.first { $0 >= needed } ?? contextBands.last!
+        if let loaded, loaded >= band, contextBands.contains(loaded) { return loaded }
+        return band
+    }
+
+    /// `contextWindow` with the window of the model loaded now (`loadedContext`, while its keep-alive lasts).
+    private static func chooseContext(characters: Int, maxTokens: Int, now: Date = Date()) -> Int {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+        let loaded = loadedContext.flatMap { $0.until > now ? $0.tokens : nil }
+        return contextWindow(characters: characters, maxTokens: maxTokens, loaded: loaded)
+    }
+
+    /// Remembers the window only once Ollama answered with it: a failed request loaded nothing.
+    private static func answered(context: Int, now: Date = Date()) {
+        contextLock.lock()
+        defer { contextLock.unlock() }
+        loadedContext = (context, now.addingTimeInterval(Double(keepAliveSeconds) - 5))
+    }
     /// Characters of transcript per request: room for the instructions and the answer stays in the context.
     static let chunkLimit = 60_000
     /// Characters of transcript per summary part (about 4 000 tokens), for meetings longer than `summarySinglePassLimit`.
@@ -152,21 +190,23 @@ enum OllamaConnector {
         request.timeoutInterval = 900
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         let name = model
+        let context = chooseContext(characters: system.count + user.count, maxTokens: maxTokens)
         let body: [String: Any] = [
             "model": name,
             "stream": false,
             "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
             // Gemma's recommended top_k/top_p. Without the repeat penalty it looped on one sentence in long meetings.
-            "options": ["num_ctx": contextTokens, "num_predict": maxTokens, "temperature": temperature ?? 0.4, "top_k": 64, "top_p": 0.95,
+            "options": ["num_ctx": context, "num_predict": maxTokens, "temperature": temperature ?? 0.4, "top_k": 64, "top_p": 0.95,
                         "repeat_penalty": 1.15, "repeat_last_n": 256] as [String: Any],
-            // Unloads the model from memory 5 minutes after the last request.
-            "keep_alive": "5m"
+            // Unloads the model from memory a minute after the last request (`keepAliveSeconds`).
+            "keep_alive": "\(keepAliveSeconds)s"
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         Diagnostics.log("ollama", "požadavek, znaků \(user.count), model \(name)")
         let started = Date()
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        if status == 200 { answered(context: context) }
         guard status == 200 else {
             let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
                 .flatMap { $0["error"] as? String } ?? "bez detailu"
@@ -182,7 +222,7 @@ enum OllamaConnector {
         // Tokens read: close to num_ctx means Ollama cut the start of the input, and with it the instructions.
         let read = json["prompt_eval_count"] as? Int ?? 0
         Diagnostics.log("ollama", "odpověď, znaků \(text.count), za \(Int(Date().timeIntervalSince(started))) s, "
-                        + "načteno tokenů \(read)/\(contextTokens)\(read > contextTokens * 9 / 10 ? " – vstup možná oříznutý" : "")")
+                        + "načteno tokenů \(read)/\(context)\(read > context * 9 / 10 ? " – vstup možná oříznutý" : "")")
         return stripThinking(text).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

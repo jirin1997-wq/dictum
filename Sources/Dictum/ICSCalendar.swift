@@ -80,10 +80,35 @@ enum ICSCalendar {
         var texts: [String] = []
     }
 
-    /// Timed events between `from` and `to` (recurring ones expanded), earliest first. All-day and cancelled events
-    /// are left out.
-    static func events(in text: String, from: Date, to: Date) -> [CalendarEvent] {
+    /// The last calendar parsed, so the two lookups of every refresh (today, and the last 60 days for meeting names)
+    /// parse the text once. Guarded by `parsedLock`: lookups run off the main thread.
+    nonisolated(unsafe) private static var parsed: (text: String, raws: [Raw])?
+    private static let parsedLock = NSLock()
+
+    static func parsedCached(_ text: String) -> [Raw] {
+        parsedLock.lock()
+        if let parsed, parsed.text == text {
+            defer { parsedLock.unlock() }
+            return parsed.raws
+        }
+        parsedLock.unlock()
         let raws = parse(text)
+        parsedLock.lock()
+        parsed = (text, raws)
+        parsedLock.unlock()
+        return raws
+    }
+
+    /// `events(in:from:to:)` on a background thread. A refresh on the main thread every 10 minutes stopped the app
+    /// for seconds once the Outlook calendar (447 events) was connected (2026-12-02 … 12-08, 25 stalls).
+    static func eventsInBackground(in text: String, from: Date, to: Date) async -> [CalendarEvent] {
+        await Task.detached(priority: .utility) { events(in: text, from: from, to: to) }.value
+    }
+
+    /// Timed events between `from` and `to` (recurring ones expanded), earliest first. All-day and cancelled events
+    /// are left out. `skipAhead`: series skip the periods before `from` (see `expand`); false only for the self-test.
+    static func events(in text: String, from: Date, to: Date, skipAhead: Bool = true) -> [CalendarEvent] {
+        let raws = parsedCached(text)
         // Changed or cancelled single occurrences of a series, by series and original start.
         var overrides: [String: [Date: Raw]] = [:]
         for raw in raws where raw.recurrenceID != nil { overrides[raw.uid, default: [:]][raw.recurrenceID!] = raw }
@@ -103,7 +128,7 @@ enum ICSCalendar {
                 continue
             }
             let excluded = Set(raw.exceptions.map { Int($0.timeIntervalSince1970) })
-            for occurrence in expand(rule: rule, start: start, until: to) where !excluded.contains(Int(occurrence.timeIntervalSince1970)) {
+            for occurrence in expand(rule: rule, start: start, until: to, from: skipAhead ? from : nil) where !excluded.contains(Int(occurrence.timeIntervalSince1970)) {
                 if let changed = overrides[raw.uid]?[occurrence] {
                     if let changedStart = changed.start {
                         add(changed, start: changedStart, length: max(0, (changed.end ?? changedStart).timeIntervalSince(changedStart)))
@@ -204,20 +229,31 @@ enum ICSCalendar {
     /// "20261201T100000Z", "20261201T100000" (with TZID or floating) or "20261201".
     static func date(_ value: String, params: [String: String]) -> Date? {
         let clean = value.trimmingCharacters(in: .whitespaces)
+        if clean.hasSuffix("Z") {
+            return formatter("yyyyMMdd'T'HHmmss'Z'", TimeZone(identifier: "UTC") ?? .current).date(from: clean)
+        } else if clean.count == 8 {
+            return formatter("yyyyMMdd", timeZone(params["TZID"])).date(from: clean)
+        }
+        return formatter("yyyyMMdd'T'HHmmss", timeZone(params["TZID"])).date(from: clean)
+    }
+
+    /// One formatter per format and time zone: a new DateFormatter for every date of a 447-event calendar was a
+    /// large part of its parse time. A configured DateFormatter is safe to use from several threads.
+    nonisolated(unsafe) private static var formatters: [String: DateFormatter] = [:]
+    private static let formattersLock = NSLock()
+
+    private static func formatter(_ format: String, _ zone: TimeZone) -> DateFormatter {
+        let key = format + "|" + zone.identifier
+        formattersLock.lock()
+        defer { formattersLock.unlock() }
+        if let known = formatters[key] { return known }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
-        if clean.hasSuffix("Z") {
-            formatter.timeZone = TimeZone(identifier: "UTC")
-            formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-        } else if clean.count == 8 {
-            formatter.timeZone = timeZone(params["TZID"])
-            formatter.dateFormat = "yyyyMMdd"
-        } else {
-            formatter.timeZone = timeZone(params["TZID"])
-            formatter.dateFormat = "yyyyMMdd'T'HHmmss"
-        }
-        return formatter.date(from: clean)
+        formatter.timeZone = zone
+        formatter.dateFormat = format
+        formatters[key] = formatter
+        return formatter
     }
 
     /// "PT1H30M" → 5400 s.
@@ -231,7 +267,10 @@ enum ICSCalendar {
 
     /// Starts of a recurring event from `start` up to `until`: FREQ DAILY, WEEKLY, MONTHLY or YEARLY with INTERVAL,
     /// COUNT, UNTIL, BYDAY ("MO,WE", "1MO", "-1FR") and BYMONTHDAY, the forms Outlook writes. At most 3,000 starts.
-    static func expand(rule: String, start: Date, until: Date) -> [Date] {
+    /// `from`: only starts from here on are wanted. A rule without COUNT then skips the periods before it instead of
+    /// walking a series from its first start (years for an old weekly meeting, every refresh). Starts before `from`
+    /// may still come back; the caller filters them. A rule with COUNT always counts from the first start.
+    static func expand(rule: String, start: Date, until: Date, from: Date? = nil) -> [Date] {
         var parts: [String: String] = [:]
         for item in rule.split(separator: ";") {
             let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
@@ -266,8 +305,28 @@ enum ICSCalendar {
             }
             return true
         }
-        var step = 0
-        loop: while step < 5_000 {
+        // Whole periods of the rule that lie before `from`, less two for safety (an occurrence that starts in the period
+        // before and still runs at `from`).
+        var skip = 0
+        if count == nil, let from, from > start {
+            let unit: Calendar.Component? = switch parts["FREQ"] {
+            case "DAILY": .day
+            case "WEEKLY": .weekOfYear
+            case "MONTHLY": .month
+            case "YEARLY": .year
+            default: nil
+            }
+            let anchor: Date? = switch parts["FREQ"] {
+            case "WEEKLY": calendar.dateInterval(of: .weekOfYear, for: start)?.start
+            case "MONTHLY": calendar.dateInterval(of: .month, for: start)?.start
+            default: start
+            }
+            if let unit, let anchor, let periods = calendar.dateComponents([unit], from: anchor, to: from).value(for: unit) {
+                skip = max(0, periods / interval - 2)
+            }
+        }
+        var step = skip
+        loop: while step < skip + 5_000 {
             defer { step += 1 }
             switch parts["FREQ"] {
             case "DAILY":
