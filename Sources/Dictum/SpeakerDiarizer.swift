@@ -1,8 +1,58 @@
+import CoreML
 import FluidAudio
 import Foundation
 
+/// Runs the diarization models on one piece of audio. The app uses FluidAudio (`FluidDiarizerBackend`); the self-test
+/// uses a fake, so the load/unload lifecycle of `SpeakerDiarizer` can be checked without models.
+protocol DiarizerBackend: AnyObject, Sendable {
+    func run(_ samples: [Float]) async throws -> SpeakerDiarizer.Result
+}
+
+/// FluidAudio's offline diarizer (segmentation, embeddings, clustering).
+final class FluidDiarizerBackend: DiarizerBackend, @unchecked Sendable {
+    // Not Sendable, but only read after `prepareModels` (FluidAudio's own contract); predictions may run concurrently.
+    private let manager: OfflineDiarizerManager
+
+    private init(manager: OfflineDiarizerManager) {
+        self.manager = manager
+    }
+
+    static func load(units: MLComputeUnits) async throws -> FluidDiarizerBackend {
+        var config = OfflineDiarizerConfig()
+        // Evaluation only: try other cluster cut distances on a saved recording (larger = fewer speakers).
+        if let value = ProcessInfo.processInfo.environment["DICTUM_EVAL_THRESHOLD"].flatMap({ Double($0) }) {
+            config.clustering.threshold = value
+        }
+        let manager = OfflineDiarizerManager(config: config)
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = units
+        try await manager.prepareModels(configuration: configuration)
+        return FluidDiarizerBackend(manager: manager)
+    }
+
+    func run(_ samples: [Float]) async throws -> SpeakerDiarizer.Result {
+        let result = try await manager.process(audio: samples)
+        var turns: [SpeakerDiarizer.Turn] = []
+        var seconds: [String: Double] = [:]
+        for segment in result.segments {
+            let start = Double(segment.startTimeSeconds)
+            let end = Double(segment.endTimeSeconds)
+            turns.append(SpeakerDiarizer.Turn(speaker: segment.speakerId, start: start, end: end))
+            seconds[segment.speakerId, default: 0] += end - start
+        }
+        return SpeakerDiarizer.Result(turns: turns, embeddings: result.speakerDatabase ?? [:], seconds: seconds)
+    }
+}
+
 /// Offline speaker clustering over a whole recording. No fixed cap on speaker count.
-/// Runs locally on the Neural Engine. Models download once on first use.
+/// Runs locally on the CPU and Neural Engine. Models download once on first use.
+///
+/// One instance for the whole app (`shared`): live recording, the refine pass and voice learning all use it. Until
+/// 2026-12-08 every Notetaker and the AppModel had their own copy of the models, on the GPU (FluidAudio's default
+/// `.all`). Once a second copy was loaded, every call left GPU memory behind: 21 GB of "IOAccelerator (graphics)" in
+/// the app, ~120 MB per call in the leak harness (LeakHarness.swift, DICTUM_LEAK_INSTANCES=2), freed only when every
+/// copy was released. One copy on `.all`, or any number on CPU + Neural Engine, stayed flat. So the models now stay off
+/// the GPU, there is one copy, and `unload()` frees it when no meeting work is left.
 actor SpeakerDiarizer {
     struct Turn: Sendable {
         let speaker: String
@@ -16,36 +66,121 @@ actor SpeakerDiarizer {
         let seconds: [String: Double]
     }
 
-    private var manager: OfflineDiarizerManager?
+    typealias Loader = @Sendable () async throws -> DiarizerBackend
 
-    func prepare() async throws {
-        guard manager == nil else { return }
-        var config = OfflineDiarizerConfig()
-        // Evaluation only: try other cluster cut distances on a saved recording (larger = fewer speakers).
-        if let value = ProcessInfo.processInfo.environment["DICTUM_EVAL_THRESHOLD"].flatMap({ Double($0) }) {
-            config.clustering.threshold = value
+    static let shared = SpeakerDiarizer()
+
+    private let loader: Loader
+    private var backend: DiarizerBackend?
+    private var loading: Task<DiarizerBackend, Error>?
+    /// Diarizations running now (including ones still waiting for the models to load).
+    private var active = 0
+    /// `unload()` was asked for while a diarization ran: the models are dropped when the last one finishes.
+    private var unloadPending = false
+    /// How often the models were loaded and dropped (self-test and the leak harness).
+    private(set) var loads = 0
+    private(set) var unloads = 0
+    /// Diarizations that ran the models (the leak harness reports it).
+    private(set) var calls = 0
+
+    var isLoaded: Bool { backend != nil }
+    var running: Int { active }
+
+    init(loader: Loader? = nil) {
+        self.loader = loader ?? {
+            let environment = ProcessInfo.processInfo.environment
+            let units = SpeakerDiarizer.computeUnits(requested: environment["DICTUM_DIAR_UNITS"],
+                                                     macOSMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+            return try await FluidDiarizerBackend.load(units: units)
         }
-        let fresh = OfflineDiarizerManager(config: config)
-        try await fresh.prepareModels()
-        manager = fresh
     }
 
-    /// Diarizes 16 kHz mono samples. Returns no turns for audio shorter than 1 s.
+    /// Where the segmentation, embedding and PLDA models run. FluidAudio's default is `.all`, which lets Core ML put
+    /// them on the GPU, where the buffers of every new input shape stayed for the life of the models. CPU + Neural
+    /// Engine from macOS 15 on; macOS 14 keeps `.all`, because `.cpuAndNeuralEngine` crashes in libBNNS there
+    /// (FluidAudio #878, fixed by Apple in macOS 15). `DICTUM_DIAR_UNITS=all|ane|cpu` overrides it (measurements only).
+    nonisolated static func computeUnits(requested: String?, macOSMajor: Int) -> MLComputeUnits {
+        switch requested {
+        case "all": return .all
+        case "cpu": return .cpuOnly
+        default: return macOSMajor >= 15 ? .cpuAndNeuralEngine : .all
+        }
+    }
+
+    /// Loads the models now (they also load on the first `diarize`).
+    func prepare() async throws {
+        _ = try await acquire()
+        release()
+    }
+
+    /// Diarizes 16 kHz mono samples. Returns no turns for audio shorter than 1 s (without loading the models).
     func diarize(_ samples: [Float]) async throws -> Result {
-        try await prepare()
-        guard let manager, samples.count > 16_000 else {
+        guard samples.count > 16_000 else {
             return Result(turns: [], embeddings: [:], seconds: [:])
         }
-        let result = try await manager.process(audio: samples)
-        var turns: [Turn] = []
-        var seconds: [String: Double] = [:]
-        for segment in result.segments {
-            let start = Double(segment.startTimeSeconds)
-            let end = Double(segment.endTimeSeconds)
-            turns.append(Turn(speaker: segment.speakerId, start: start, end: end))
-            seconds[segment.speakerId, default: 0] += end - start
+        let backend = try await acquire()
+        defer { release() }
+        calls += 1
+        return try await backend.run(samples)
+    }
+
+    /// Frees the models. A diarization still running keeps them until it finishes (the actor is reentrant, so this
+    /// can run while one awaits the models): they are dropped then, never under it, and no second copy is loaded
+    /// meanwhile. The next `diarize` loads them again. True when they were dropped now (or were not loaded).
+    @discardableResult
+    func unload() -> Bool {
+        guard backend != nil || loading != nil else { return true }
+        if active > 0 {
+            unloadPending = true
+            return false
         }
-        return Result(turns: turns, embeddings: result.speakerDatabase ?? [:], seconds: seconds)
+        drop()
+        return true
+    }
+
+    /// Meeting work starts again (a recording or a refine pass): an unload asked for while the app was idle no longer
+    /// applies. Without this the models were dropped the next time no call ran, in the middle of that recording or
+    /// refine, and the next call had to load them again (against the 20 s deadline of a live call).
+    func cancelPendingUnload() {
+        unloadPending = false
+    }
+
+    var isUnloadPending: Bool { unloadPending }
+
+    private func acquire() async throws -> DiarizerBackend {
+        active += 1
+        if let backend { return backend }
+        let task: Task<DiarizerBackend, Error>
+        if let loading {
+            task = loading
+        } else {
+            let loader = self.loader
+            task = Task { try await loader() }
+            loading = task
+            loads += 1
+        }
+        do {
+            let fresh = try await task.value
+            if loading == task { loading = nil }
+            if backend == nil { backend = fresh }
+            return fresh
+        } catch {
+            if loading == task { loading = nil }
+            release()
+            throw error
+        }
+    }
+
+    private func release() {
+        active -= 1
+        if active == 0, unloadPending { drop() }
+    }
+
+    private func drop() {
+        backend = nil
+        loading = nil
+        unloadPending = false
+        unloads += 1
     }
 
     /// True for the clustering's "no speech in this audio": an answer, not a failure (a silent system channel during a

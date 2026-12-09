@@ -282,7 +282,8 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var isEnrolling = false
     @Published private(set) var voiceProfile: VoiceProfile? = VoiceProfile.load()
-    private let speakerDiarizer = SpeakerDiarizer()
+    /// The app's one diarizer, shared with the recording and refine workers (see `releaseDiarizerWhenIdle`).
+    private let speakerDiarizer = SpeakerDiarizer.shared
 
     var hasVoiceProfile: Bool { voiceProfile != nil }
 
@@ -304,6 +305,7 @@ final class AppModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 30_000_000_000)
                 enrollRecorder.stop()
                 let samples = enrollRecorder.drain()
+                defer { releaseDiarizerWhenIdle() }
                 let result = try await speakerDiarizer.diarize(samples)
                 guard let dominant = result.seconds.max(by: { $0.value < $1.value }),
                       let embedding = result.embeddings[dominant.key] else {
@@ -343,6 +345,7 @@ final class AppModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 30_000_000_000)
                 recorder.stop()
                 let samples = recorder.drain()
+                defer { releaseDiarizerWhenIdle() }
                 let result = try await speakerDiarizer.diarize(samples)
                 guard let dominant = result.seconds.max(by: { $0.value < $1.value }),
                       let embedding = result.embeddings[dominant.key] else {
@@ -2822,6 +2825,7 @@ final class AppModel: ObservableObject {
         isStartingMeeting = true
         // The live transcript needs the model and the Mac: a refine pass of an earlier meeting waits for this one.
         pauseRefineForRecording()
+        keepDiarizerLoaded()
         Task {
             defer {
                 isStartingMeeting = false
@@ -3080,7 +3084,10 @@ final class AppModel: ObservableObject {
 
     /// Starts the next queued refine pass when none runs and no recording needs the Mac.
     private func pumpRefines() {
-        guard refineRunning == nil, let next = refineQueue.first else { return }
+        guard refineRunning == nil, let next = refineQueue.first else {
+            releaseDiarizerWhenIdle()
+            return
+        }
         if recordingBusy {
             if !refineHoldLogged {
                 refineHoldLogged = true
@@ -3091,6 +3098,32 @@ final class AppModel: ObservableObject {
         refineHoldLogged = false
         refineQueue.removeFirst()
         runRefine(next)
+    }
+
+    /// Frees the speaker diarization models when no meeting work needs them: no recording, no refine running or
+    /// queued. They load again on the next use (a few seconds). Kept loaded for a whole day they held gigabytes
+    /// (2026-12-08: 41.5 GB footprint, dropped to 0.8 GB once the refine worker and its diarizer were released).
+    /// A diarization still running (live call past its deadline, voice learning) keeps them until it ends.
+    private func releaseDiarizerWhenIdle() {
+        guard refineRunning == nil, refineQueue.isEmpty, !recordingBusy else { return }
+        let diarizer = speakerDiarizer
+        Task {
+            let wasLoaded = await diarizer.isLoaded
+            // Checked again: a recording or refine may have started since the check above (this task ran later).
+            guard refineRunning == nil, refineQueue.isEmpty, !recordingBusy else { return }
+            let now = await diarizer.unload()
+            if wasLoaded {
+                Diagnostics.log("mluvčí", now ? "modely diarizace uvolněny (\(Perf.footprintMegabytes()) MB)"
+                                              : "modely diarizace se uvolní po dokončení běžící diarizace")
+            }
+        }
+    }
+
+    /// Meeting work starts (a recording or a refine pass): an unload deferred while the app was idle (a call still ran
+    /// then) must not drop the models between two calls of this work. `releaseDiarizerWhenIdle` asks again at its end.
+    private func keepDiarizerLoaded() {
+        let diarizer = speakerDiarizer
+        Task { await diarizer.cancelPendingUnload() }
     }
 
     /// A recording starts: the running refine pass stops at its next piece and writes nothing; it runs again from the
@@ -3106,6 +3139,7 @@ final class AppModel: ObservableObject {
         let worker = Notetaker(transcriber: transcriber)
         refineRunning = url
         refineWorker = worker
+        keepDiarizerLoaded()
         let title = Self.headingTitle(of: url)
         let startedAt = Self.startDate(of: url) ?? Date()
         Task {
@@ -3937,7 +3971,10 @@ final class AppModel: ObservableObject {
     private func learnVoice(from samples: [Float]) {
         guard samples.count >= 3 * 16_000 else { return }
         Task {
-            guard let result = try? await speakerDiarizer.diarize(samples),
+            let result = try? await speakerDiarizer.diarize(samples)
+            // A dictation outside meetings does not keep the models loaded (each dictation length is a new input shape).
+            releaseDiarizerWhenIdle()
+            guard let result,
                   let dominant = result.seconds.max(by: { $0.value < $1.value }),
                   let embedding = result.embeddings[dominant.key] else { return }
             if var profile = VoiceProfile.load() {

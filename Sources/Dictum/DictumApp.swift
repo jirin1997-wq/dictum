@@ -28,6 +28,14 @@ struct DictumApp: App {
             }
             RunLoop.main.run()
         }
+        // Memory of the speaker diarization over many calls (see LeakHarness.swift). Never opens the UI.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_LEAKTEST"] {
+            Task { @MainActor in
+                await LeakHarness.run(audioPath: path)
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
         // Re-runs the refine pass on one saved meeting (see ReprocessHarness in Eval.swift). Never opens the UI.
         if let path = ProcessInfo.processInfo.environment["DICTUM_REPROCESS"] {
             Task { @MainActor in

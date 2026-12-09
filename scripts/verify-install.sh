@@ -41,7 +41,7 @@ sleep 1
 open "$APP"
 value() { plutil -extract "$1" raw -o - "$STATUS" 2>/dev/null; }
 # Wait for the status file of the new process, including the screen capture probe.
-for _ in $(seq 1 60); do
+for _ in $(seq 1 120); do
     [ -f "$STATUS" ] && [ -n "$(value screenCaptureProbe)" ] && break
     sleep 0.5
 done

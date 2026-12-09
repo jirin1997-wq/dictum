@@ -32,7 +32,7 @@ enum EvalHarness {
         var profile: VoiceProfile?
         if let profilePath = environment["DICTUM_EVAL_PROFILE"],
            let sample = try? AudioFile.read(from: URL(fileURLWithPath: profilePath)),
-           let result = try? await SpeakerDiarizer().diarize(sample.mic),
+           let result = try? await SpeakerDiarizer.shared.diarize(sample.mic),
            let dominant = result.seconds.max(by: { $0.value < $1.value }),
            let embedding = result.embeddings[dominant.key] {
             profile = VoiceProfile(embedding: embedding, seconds: dominant.value)

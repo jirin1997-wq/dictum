@@ -23,7 +23,8 @@ final class Notetaker {
     /// Set while stop runs, so the stream closing on purpose is not taken for a failure.
     private var stopping = false
     private let transcriber: Transcriber
-    private let diarizer = SpeakerDiarizer()
+    /// The app's one diarizer (`SpeakerDiarizer.shared`); the leak harness can hand in its own.
+    let diarizer: SpeakerDiarizer
     private var timer: Timer?
     private var startedAt: Date?
     private var lastFlushOffset: TimeInterval = 0
@@ -77,8 +78,9 @@ final class Notetaker {
     /// The language of the whole meeting once it is clear ("cs"), nil while Whisper decides each piece (MeetingLanguage).
     private(set) var meetingLanguage: String?
 
-    init(transcriber: Transcriber) {
+    init(transcriber: Transcriber, diarizer: SpeakerDiarizer = .shared) {
         self.transcriber = transcriber
+        self.diarizer = diarizer
     }
 
     /// Transcript file of the current or last meeting.

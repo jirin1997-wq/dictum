@@ -76,6 +76,7 @@ enum SelfTest {
         liveVoices()
         shortcuts()
         deadlines()
+        diarizerLifecycle()
         autoStopRules()
         titleFillers()
         bleedGate()

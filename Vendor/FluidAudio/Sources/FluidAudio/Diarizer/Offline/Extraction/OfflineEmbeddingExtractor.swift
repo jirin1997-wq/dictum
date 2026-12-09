@@ -865,6 +865,14 @@ struct OfflineEmbeddingExtractor {
         audioArrays: [MLMultiArray]
     ) throws -> [MLMultiArray] {
         guard !audioArrays.isEmpty else { return [] }
+        // Dictum: Core ML hands its prediction buffers out autoreleased; on these synchronous loops (no run loop
+        // drains them) they piled up until the whole diarization returned.
+        return try autoreleasepool { try runFbankBatchBody(audioArrays: audioArrays) }
+    }
+
+    private func runFbankBatchBody(
+        audioArrays: [MLMultiArray]
+    ) throws -> [MLMultiArray] {
         var providers: [MLFeatureProvider] = []
         providers.reserveCapacity(audioArrays.count)
         for array in audioArrays {
@@ -1013,6 +1021,14 @@ struct OfflineEmbeddingExtractor {
         weightsArray: MLMultiArray
     ) throws -> [[Float]] {
         guard !fbankFeatures.isEmpty else { return [] }
+        // Dictum: see runFbankBatch; the embeddings are copied out into Swift arrays inside the pool.
+        return try autoreleasepool { try runEmbeddingBatchBody(fbankFeatures: fbankFeatures, weightsArray: weightsArray) }
+    }
+
+    private func runEmbeddingBatchBody(
+        fbankFeatures: [MLMultiArray],
+        weightsArray: MLMultiArray
+    ) throws -> [[Float]] {
         let providers: [MLFeatureProvider] = fbankFeatures.map { features in
             ZeroCopyDiarizerFeatureProvider(
                 features: [
