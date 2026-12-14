@@ -26,6 +26,11 @@ enum Perf {
         var refineAudio = 0.0
         var refineCompute = 0.0
         var refineUnits = 0
+        /// Refine pass: voice checks of single turns (`voice(of:)`, a whole diarizer call each) and their time.
+        var voiceCalls = 0
+        var voiceSeconds = 0.0
+        /// Something heavy ran at some point of the interval (`noteBusy`), even if nothing runs at the tick.
+        var busy = false
     }
 
     private static let lock = NSLock()
@@ -45,6 +50,7 @@ enum Perf {
             counters.refineCompute += compute
             counters.refineUnits += 1
         }
+        counters.busy = true
     }
 
     static func liveWaited() {
@@ -59,6 +65,23 @@ enum Perf {
         counters.diarizeCalls += 1
         counters.diarizeSeconds += seconds
         if timedOut { counters.diarizeTimeouts += 1 }
+        counters.busy = true
+    }
+
+    static func voiceChecked(seconds: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        counters.voiceCalls += 1
+        counters.voiceSeconds += seconds
+        counters.busy = true
+    }
+
+    /// Heavy work started or ended: the interval counts as busy, so a minute whose work ended before the tick is not
+    /// logged as an idle app using CPU.
+    static func noteBusy() {
+        lock.lock()
+        defer { lock.unlock() }
+        counters.busy = true
     }
 
     static func diarizationSkipped() {
@@ -130,13 +153,17 @@ enum Perf {
     }
 
     /// The "[výkon]" line. Pure, so the self-test can check it. `cpu`: percent of one core over the interval.
+    /// `load`: memory pressure and Low Power Mode (`LoadGovernor.statusText`). `busyNow`: work runs at the tick; when
+    /// it does not but `c.busy` says some ran earlier in the interval, the line says so.
     static func line(cpu: Double, interval: Double, resident: Int, footprint: Int, threads: Int, thermal: String,
-                     activity: String, counters c: Counters) -> String {
+                     load: String, activity: String, busyNow: Bool, counters c: Counters) -> String {
         var parts = [String(format: "CPU %.0f %% za %.0f s", cpu, interval),
                      "paměť \(resident) MB (footprint \(footprint) MB)",
                      "vlákna \(threads)",
                      "teplota \(thermal)"]
+        if !load.isEmpty { parts.append(load) }
         if !activity.isEmpty { parts.append(activity) }
+        if !busyNow, c.busy { parts.append("práce během intervalu=ano") }
         if c.liveUnits > 0 || c.liveWaits > 0 {
             parts.append(String(format: "živý přepis %.0f s zvuku za %.1f s (RTF %.2f, úseků %d, nedokončeno %d)",
                                 c.liveAudio, c.liveCompute, c.liveAudio > 0 ? c.liveCompute / c.liveAudio : 0,
@@ -149,6 +176,9 @@ enum Perf {
         if c.refineUnits > 0 {
             parts.append(String(format: "zpřesnění %.0f s zvuku za %.1f s (RTF %.2f, úseků %d)",
                                 c.refineAudio, c.refineCompute, c.refineAudio > 0 ? c.refineCompute / c.refineAudio : 0, c.refineUnits))
+        }
+        if c.voiceCalls > 0 {
+            parts.append(String(format: "hlas úseků %d× %.1f s", c.voiceCalls, c.voiceSeconds))
         }
         return parts.joined(separator: " · ")
     }
@@ -163,10 +193,12 @@ enum Perf {
         let percent = 100 * (cpu - last.cpu) / interval
         let state = activity()
         let stages = take()
-        guard state.busy || percent >= idleLogCPU else { return }
+        guard state.busy || stages.busy || percent >= idleLogCPU else { return }
         Diagnostics.log("výkon", line(cpu: percent, interval: interval, resident: Diagnostics.residentMegabytes(),
                                       footprint: footprintMegabytes(), threads: threadCount(),
                                       thermal: thermalText(ProcessInfo.processInfo.thermalState),
-                                      activity: state.text, counters: stages))
+                                      load: LoadGovernor.statusText(pressure: LoadGovernor.currentPressure(),
+                                                                    lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled),
+                                      activity: state.text, busyNow: state.busy, counters: stages))
     }
 }

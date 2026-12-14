@@ -110,6 +110,8 @@ final class VideoTools: ObservableObject {
 
         var errorDescription: String? {
             switch self {
+            // GitHub answers 403 or 429 when its hourly limit per address is used up (common behind a company NAT).
+            case .download(let status) where status == 403 || status == 429: L10n.t("GitHub dočasně omezil stahování, zkus to za hodinu.")
             case .download(let status): L10n.f("server vrátil HTTP %d", status)
             case .untrustedSource(let host): L10n.f("stahování vedlo na nepovolený server %@", host)
             case .tooLarge: L10n.t("soubor je nečekaně velký")
@@ -150,9 +152,14 @@ final class VideoTools: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var manifest: Manifest
+    /// What the last update did ("Nástroje jsou aktuální", "Aktualizováno: yt-dlp …"), for Settings; nil before one.
+    @Published private(set) var lastUpdateResult: String?
 
     let folder: URL
     private var running: Task<Void, Error>?
+    /// Held by `ensureInstalled` or `update` from the end of its wait to its return, so the hash check before
+    /// `perform` (an await) cannot let a second install or update start beside it.
+    private var claimed = false
 
     /// `folder` defaults to Application Support/Dictum/Tools; `DICTUM_VIDEO_TOOLS` overrides it.
     init(folder: URL = VideoTools.defaultFolder) {
@@ -191,10 +198,15 @@ final class VideoTools: ObservableObject {
 
     // MARK: Install and update
 
-    /// Installs whatever is missing. Waits for an install already running.
+    /// Installs whatever is missing, and again a tool whose file no longer matches its recorded hash (it would never
+    /// be run, and nothing else would replace it). An install or update already running is waited for without
+    /// taking on its fate: its failure is checked again here, and cancelling this caller stops only the wait.
     func ensureInstalled() async throws {
-        if let running {
-            return try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() }
+        try await waitForRunning()
+        defer { claimed = false }
+        for tool in await changedTools() {
+            VideoLog.log("\(tool.rawValue) se od instalace změnil, instaluji znovu")
+            manifest.tools[tool.rawValue] = nil
         }
         guard !isInstalled else { return }
         try await perform { tools in
@@ -202,6 +214,28 @@ final class VideoTools: ObservableObject {
                 try await tools.install(tool)
             }
         }
+    }
+
+    /// Stops an install or update running now (the switch went off). Its phase goes back to idle.
+    func cancel() {
+        running?.cancel()
+    }
+
+    /// Sleeps until no install or update runs or is being prepared, then claims the slot (the caller releases it).
+    /// Cancelling the caller ends the wait, not the job.
+    private func waitForRunning() async throws {
+        while running != nil || claimed { try await Task.sleep(nanoseconds: 250_000_000) }
+        claimed = true
+    }
+
+    /// Installed tools whose file fails the hash check of `verifiedPath` (hashed off the main thread).
+    private func changedTools() async -> [Tool] {
+        let installed = Tool.allCases.filter { isInstalled($0) }
+        guard !installed.isEmpty else { return [] }
+        let tools = self
+        return await Task.detached(priority: .utility) {
+            installed.filter { (try? tools.verifiedPath(of: $0)) == nil }
+        }.value
     }
 
     /// Looks for a new yt-dlp release when the last look is more than a week old; installs it when there is one.
@@ -218,18 +252,25 @@ final class VideoTools: ObservableObject {
     }
 
     /// Manual "Aktualizovat": installs the latest release of each tool whose version differs from the installed one.
+    /// A tool whose file changed on disk is installed again even when its version is the latest.
     func update() async throws {
-        if let running { try? await running.value }
-        try Task.checkCancellation()
+        try await waitForRunning()
+        defer { claimed = false }
+        lastUpdateResult = nil
+        let changed = Set(await changedTools())
         try await perform(update: isInstalled) { tools in
+            var updated: [String] = []
             for tool in Tool.allCases {
                 let release = try await Self.latestRelease(of: tool)
-                if !tools.isInstalled(tool) || tools.manifest.tools[tool.rawValue]?.version != release.tag {
+                if !tools.isInstalled(tool) || tools.manifest.tools[tool.rawValue]?.version != release.tag || changed.contains(tool) {
                     try await tools.install(tool, release: release)
+                    updated.append("\(tool.rawValue) \(release.tag)")
                 }
             }
             tools.manifest.lastUpdateCheck = Date()
             try tools.writeManifest()
+            tools.lastUpdateResult = updated.isEmpty ? L10n.t("Nástroje jsou aktuální.")
+                : L10n.f("Aktualizováno: %@", updated.joined(separator: ", "))
         }
     }
 
@@ -439,14 +480,20 @@ final class VideoTools: ObservableObject {
         return result
     }
 
-    /// Runs yt-dlp with deno as its only JavaScript runtime, no user config, its cache in the tools folder.
+    /// Arguments of every yt-dlp run: deno as the only JavaScript runtime, no user config and no plugins (yt-dlp
+    /// loads plugin code from the user's config folders and from beside its binary whatever the config says; that
+    /// code is not covered by the hash check), its cache in the tools folder.
+    nonisolated static func baseArguments(deno: URL, cache: URL) -> [String] {
+        ["--ignore-config", "--no-plugin-dirs", "--no-js-runtimes", "--js-runtimes", "deno:\(deno.path)",
+         "--cache-dir", cache.path, "--no-playlist", "--no-warnings"]
+    }
+
     nonisolated func runYTDLP(_ arguments: [String], timeout: TimeInterval, collectOutput: Bool = false,
                               onLine: (@Sendable (String) -> Void)? = nil) async throws -> ToolRunner.Result {
         let ytdlp = try verifiedPath(of: .ytdlp)
         let deno = try verifiedPath(of: .deno)
-        let base = ["--ignore-config", "--no-js-runtimes", "--js-runtimes", "deno:\(deno.path)",
-                    "--cache-dir", cacheFolder.path, "--no-playlist", "--no-warnings"]
-        return try await ToolRunner.run(ytdlp, base + arguments, environment: Self.toolEnvironment, timeout: timeout,
+        return try await ToolRunner.run(ytdlp, Self.baseArguments(deno: deno, cache: cacheFolder) + arguments,
+                                        environment: Self.toolEnvironment, timeout: timeout,
                                         collectOutput: collectOutput, onLine: onLine)
     }
 }
@@ -633,7 +680,8 @@ enum ToolRunner {
                 // Cancelled while it was starting: the cancellation handler found nothing to stop yet.
                 state.started()
                 if timeout > 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { state.timeOut() }
+                    // Weak: a download's timeout is hours, and the finished run (process, pipes) must not wait for it.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak state] in state?.timeOut() }
                 }
             }
         } onCancel: {
@@ -692,7 +740,8 @@ private final class RunState: @unchecked Sendable {
     }
 
     func started() {
-        if lock.withLock({ cancelled }) { process?.terminate() }
+        let (stop, running) = lock.withLock { (cancelled, process) }
+        if stop { running?.terminate() }
     }
 
     func exited(status: Int32) {
@@ -702,20 +751,20 @@ private final class RunState: @unchecked Sendable {
     }
 
     func timeOut() {
-        let running = lock.withLock { () -> Bool in
-            guard !finished, status == nil else { return false }
+        let running = lock.withLock { () -> Process? in
+            guard !finished, status == nil else { return nil }
             timedOut = true
-            return true
+            return process
         }
-        if running { process?.terminate() }
+        running?.terminate()
     }
 
     func terminate() {
-        let running = lock.withLock { () -> Bool in
+        let running = lock.withLock { () -> Process? in
             cancelled = true
-            return !finished && status == nil
+            return !finished && status == nil ? process : nil
         }
-        if running, process?.isRunning == true { process?.terminate() }
+        if let running, running.isRunning { running.terminate() }
     }
 
     func fail(_ error: Error) {
@@ -728,21 +777,28 @@ private final class RunState: @unchecked Sendable {
     }
 
     private func finishIfDone(force: Bool = false) {
-        let result = lock.withLock { () -> (CheckedContinuation<ToolRunner.Result, Error>, Result<ToolRunner.Result, Error>)? in
+        let result = lock.withLock { () -> (CheckedContinuation<ToolRunner.Result, Error>, Result<ToolRunner.Result, Error>, Process?)? in
             guard !finished, let status, force || ended.count == 2, let continuation else { return nil }
             finished = true
-            if cancelled { return (continuation, .failure(CancellationError())) }
-            let name = process?.executableURL?.lastPathComponent ?? "?"
-            if timedOut { return (continuation, .failure(ToolRunner.Failure.timedOut(name))) }
-            return (continuation, .success(ToolRunner.Result(status: status, output: output,
+            // Released here: the process holds its pipes, and its termination handler holds this state.
+            let finishedProcess = process
+            process = nil
+            self.continuation = nil
+            let collected = output
+            output = Data()
+            if cancelled { return (continuation, .failure(CancellationError()), finishedProcess) }
+            let name = finishedProcess?.executableURL?.lastPathComponent ?? "?"
+            if timedOut { return (continuation, .failure(ToolRunner.Failure.timedOut(name)), finishedProcess) }
+            return (continuation, .success(ToolRunner.Result(status: status, output: collected,
                                                              errorTail: errorLines.suffix(8).joined(separator: "\n"),
-                                                             timedOut: false)))
+                                                             timedOut: false)), finishedProcess)
         }
-        if let (continuation, outcome) = result {
-            if force {
-                (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-                (process?.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        if let (continuation, outcome, finishedProcess) = result {
+            for pipe in [finishedProcess?.standardOutput, finishedProcess?.standardError].compactMap({ $0 as? Pipe }) {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                try? pipe.fileHandleForReading.close()
             }
+            finishedProcess?.terminationHandler = nil
             continuation.resume(with: outcome)
         }
     }

@@ -6,13 +6,18 @@ import SwiftUI
 ///
 /// DICTUM_RENDER_VARIANT:
 /// - `videos`: the whole window with the sidebar, a talk open; DICTUM_RENDER_VIDEO_TAB=summary|transcript|slides|media
-///   picks its tab (slides by default); DICTUM_RENDER_VIDEO=processing opens the video being transcribed instead;
+///   picks its tab (slides by default); DICTUM_RENDER_VIDEO=processing opens the video being transcribed instead,
+///   `failed` the private one, `stopped` the one stopped before its metadata, `noslides` a done talk whose slide
+///   search failed;
 /// - `videos-first`: first use, no videos yet and the tools not installed (the download card);
 /// - `videos-delete`: the delete confirmation's text and buttons, printed (alerts do not draw off screen);
 /// - `videos-settings`: Settings → Obecné → Videa with the switch on.
 extension UIRender {
     static let sampleTalkID = "Rk3vPq9TzXa"
     static let sampleProcessingID = "Qm7Lx2Wd8Yb"
+    static let sampleFailedID = "Fp2Gy8Nm5Qd"
+    static let sampleStoppedID = "Tz5Hn1Bq4Ka"
+    static let sampleNoSlidesID = "Hn4Tz6Ks1Vc"
 
     static func videosPart(_ variant: String, model: AppModel) -> AnyView {
         let env = ProcessInfo.processInfo.environment
@@ -32,7 +37,9 @@ extension UIRender {
         model.previewModelReady()
         model.previewVideos(library)
         let state = VideosViewState.shared
-        state.selectedID = first ? nil : (env["DICTUM_RENDER_VIDEO"] == "processing" ? sampleProcessingID : sampleTalkID)
+        let picked: [String: String] = ["processing": sampleProcessingID, "failed": sampleFailedID, "stopped": sampleStoppedID,
+                                        "noslides": sampleNoSlidesID]
+        state.selectedID = first ? nil : (picked[env["DICTUM_RENDER_VIDEO"] ?? ""] ?? sampleTalkID)
         if let id = state.selectedID {
             state.tabs[id] = VideosViewState.Tab(rawValue: env["DICTUM_RENDER_VIDEO_TAB"] ?? "slides") ?? .slides
             if id == sampleTalkID {
@@ -101,11 +108,17 @@ extension UIRender {
         var processing = record(sampleProcessingID, "SwiftUI: navigace v aplikaci za 20 minut", channel: "Swift Dílna",
                                 duration: 1_236, hoursAgo: 0.2, status: .transcribing, kind: .screen)
         processing.transcriptSource = nil
-        let keynote = record("Hn4Tz6Ks1Vc", "Keynote: e-commerce v roce 2027", channel: "Retail Summit", duration: 2_710,
+        var keynote = record(sampleNoSlidesID, "Keynote: e-commerce v roce 2027", channel: "Retail Summit", duration: 2_710,
                              hoursAgo: 30, status: .done)
-        var failed = record("Fp2Gy8Nm5Qd", "Živě: Q&A o newsletterech", channel: "Newsletter Klub", duration: 0, hoursAgo: 50,
+        keynote.analysisError = VideoAnalysis.AnalysisError.unreadable.localizedDescription
+        var failed = record(sampleFailedID, "Živě: Q&A o newsletterech", channel: "Newsletter Klub", duration: 0, hoursAgo: 50,
                             status: .failed, kind: .other)
-        failed.error = VideoPipeline.Failure.live.localizedDescription
+        failed.error = VideoPipeline.Failure.privateVideo.localizedDescription
+        failed.errorIsPermanent = true
+        // Stopped before its metadata came: no title or channel yet.
+        var stopped = VideoRecord(id: sampleStoppedID, url: "https://www.youtube.com/watch?v=\(sampleStoppedID)",
+                                  addedAt: now.addingTimeInterval(-0.05 * 3_600))
+        stopped.status = .stopped
         let queued = record("Wb9Cv3Xr7Ze", "Excel: kontingenční tabulky prakticky", channel: "Tabulky snadno", duration: 958,
                             hoursAgo: 0.1, status: .queued, kind: .screen)
 
@@ -116,9 +129,9 @@ extension UIRender {
             (NSColor(red: 0.20, green: 0.20, blue: 0.22, alpha: 1), NSColor(red: 0.85, green: 0.85, blue: 0.88, alpha: 1)),
             (NSColor(red: 0.08, green: 0.25, blue: 0.12, alpha: 1), NSColor(red: 0.62, green: 0.90, blue: 0.40, alpha: 1)),
         ]
-        for (index, item) in [talk, processing, keynote, failed, queued].enumerated() {
+        for (index, item) in [stopped, talk, processing, keynote, failed, queued].enumerated() {
             try? VideoStore.save(item, root: root)
-            guard let folder = VideoStore.folder(for: item.id, root: root), item.status != .failed, item.status != .queued else { continue }
+            guard let folder = VideoStore.folder(for: item.id, root: root), ![.failed, .queued, .stopped].contains(item.status) else { continue }
             let colors = palette[index % palette.count]
             if let image = drawCard(title: item.title, subtitle: item.channel ?? "", background: colors.0, accent: colors.1,
                                     size: CGSize(width: 640, height: 360)) {
@@ -126,6 +139,11 @@ extension UIRender {
             }
         }
 
+        // The talk whose slide search failed has its video, so the page offers to look again.
+        if let keynoteFolder = VideoStore.folder(for: sampleNoSlidesID, root: root) {
+            try? FileManager.default.createDirectory(at: VideoStore.mediaFolder(keynoteFolder), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: VideoStore.videoURL(keynoteFolder).path, contents: Data())
+        }
         guard let folder = VideoStore.folder(for: sampleTalkID, root: root) else { return }
         // A stand-in media file, so the snapshot and clip buttons show as they do for a downloaded video.
         try? FileManager.default.createDirectory(at: VideoStore.mediaFolder(folder), withIntermediateDirectories: true)

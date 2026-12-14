@@ -14,6 +14,8 @@ REPO="$(/usr/libexec/PlistBuddy -c "Print :DictumUpdateRepo" "$PLIST")"
 
 [[ -z "$(git status --porcelain)" ]] || { echo "Commit your changes first (git status is not clean)."; exit 1; }
 [[ -z "${DICTUM_NO_SIGNIN:-}" ]] || { echo "Unset DICTUM_NO_SIGNIN: releases always carry the sign-in keys."; exit 1; }
+[[ -z "${DICTUM_BUILD_CONFIG:-}" || "$DICTUM_BUILD_CONFIG" == release ]] || {
+    echo "Unset DICTUM_BUILD_CONFIG: releases ship the optimized release build."; exit 1; }
 # A release without the feedback token would leave colleagues' feedback stuck in their outbox.
 security find-generic-password -a dictum -s dictum-feedback-token >/dev/null 2>&1 || {
     echo "Feedback token missing: security add-generic-password -U -a dictum -s dictum-feedback-token -w"; exit 1; }

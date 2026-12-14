@@ -155,7 +155,8 @@ enum Diagnostics {
     private static func heartbeat() {
         writeMarker()
         // Resident memory alone hid the GPU leak of December 2026 (51 MB resident beside a 22 GB footprint): both.
-        log("tep", "paměť=\(residentMegabytes()) MB footprint=\(Perf.footprintMegabytes()) MB \(status())")
+        let load = LoadGovernor.statusText(pressure: LoadGovernor.currentPressure(), lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        log("tep", "paměť=\(residentMegabytes()) MB footprint=\(Perf.footprintMegabytes()) MB \(load) \(status())")
         // How heavy the app was over the last minute ("[výkon]", docs/VYKON.md).
         Perf.tick()
     }

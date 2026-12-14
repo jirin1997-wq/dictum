@@ -56,8 +56,8 @@ souhlas zeptá znovu.
 Potřeba macOS 14+, Apple Silicon a Command Line Tools.
 
 ```bash
-DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build
-DICTUM_SELFTEST=1 .build/debug/Dictum      # self-test
+DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build -c release
+DICTUM_SELFTEST=1 .build/release/Dictum    # self-test (make-app.sh ships the release build)
 scripts/make-cert.sh                        # jednou: podpisový certifikát, aby macOS držel oprávnění
 scripts/make-app.sh --install               # build/Dictum.app → ~/Applications
 scripts/make-dmg.sh                         # build/Dictum-<verze>.dmg

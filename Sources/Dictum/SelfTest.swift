@@ -102,6 +102,8 @@ enum SelfTest {
         accountRules()
         videoRules()
         loadRules()
+        meetingLoadRules()
+        meetingPeopleRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1758,7 +1760,7 @@ enum SelfTest {
                                                      home: "/u", modelsFolder: nil, log: "/u/log")
         let jobEnvironment = job["EnvironmentVariables"] as? [String: String] ?? [:]
         check(job["ProgramArguments"] as? [String] == ["/u/Applications/Ollama.app/Contents/Resources/ollama", "serve"]
-              && jobEnvironment == ["HOME": "/u", "PATH": "/usr/bin:/bin"]
+              && jobEnvironment == ["HOME": "/u", "PATH": "/usr/bin:/bin", "LLAMA_ARG_CACHE_RAM": "0"]
               && job["KeepAlive"] as? Bool == false && job["Label"] as? String == OllamaServerProcess.label
               && (try? PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)) != nil,
               "ollama server runs as its own launchd job with a minimal environment")
@@ -1870,8 +1872,14 @@ enum SelfTest {
         check(AppModel.snippet(line, query: "zakazniky") != nil, "search snippet: diacritics ignored")
         check(AppModel.snippet(line, query: "Black Friday") == nil, "search snippet: no match gives nil")
 
-        let stems = AppModel.questionStems("Co jsme se dohodli o kampaních na Black Friday?")
-        check(stems.contains("kampa") && stems.contains("black") && !stems.contains("jsme"), "question words: stems, stop words dropped")
+        let stems = MeetingSearch.topicStems("Co jsme se dohodli o kampaních na Black Friday?")
+        check(stems == ["kampa", "black", "frida"], "question words: stems, stop words and words about meetings dropped (\(stems))")
+        check(MeetingSearch.topicStems("schůzky") == ["schuz"] && MeetingSearch.topicStems("schůzka o rozpočtu") == ["rozpo"],
+              "question words: a word about meetings counts only when nothing else is asked")
+        let starts = MeetingSearch.wordStarts("Kampaněmi jsme řešili web")
+        check(starts.contains("kampa") && starts.contains("kam") && starts.contains("web") && !starts.contains("kampan")
+              && MeetingSearch.covered(["kampa", "web", "rozpo"], in: starts) == 2,
+              "topic search: word starts of 2 to 5 letters, looked up per stem")
         let older = AppModel.LibrarySource(title: "Kampaně", date: Date(timeIntervalSince1970: 1_000), transcript:
             "**Jan** _00:01_: Kampaň na Black Friday spustíme v pondělí.\n**Jitka** _00:05_: Počasí je dnes hezké.", summary: "")
         let newer = AppModel.LibrarySource(title: "Rozpočet", date: Date(timeIntervalSince1970: 2_000), transcript:
@@ -1881,6 +1889,20 @@ enum SelfTest {
         check(context.contains("spustíme v pondělí") && !context.contains("Počasí"), "questions across meetings: only matching lines are sent")
         check(AppModel.libraryContext(question: "Kdy spustíme kampaň?", sources: [newer, older], limit: 60).count <= 60,
               "questions across meetings: the context respects its limit")
+        check(!context.contains("Rozpočet"), "questions across meetings: unrelated meetings stay out when some match")
+        // An older meeting with every topic word beats newer ones with one of them.
+        let topic = AppModel.LibrarySource(title: "Plán", date: Date(timeIntervalSince1970: 500), transcript:
+            "**Eva** _00:01_: Rozpočet kampaně na Black Friday je hotový.", summary: "")
+        let noise = (0..<20).map { i in AppModel.LibrarySource(title: "Porada \(i)", date: Date(timeIntervalSince1970: Double(3_000 + i)),
+            transcript: "**Jan** _00:01_: Rozpočet na nábytek.", summary: "Shrnutí: řešili jsme schůzky.") }
+        let ranked = AppModel.libraryContext(question: "Jaký byl rozpočet kampaně na Black Friday na schůzce?", sources: noise + [topic])
+        check(ranked.hasPrefix("### Plán") && !ranked.contains("Porada"),
+              "questions across meetings: the meeting with all topic words first, meetings with one of four left out")
+        let broad = AppModel.libraryContext(question: "Co je nového?", sources: [older, newer])
+        check(broad.hasPrefix("### Rozpočet") && broad.contains("### Kampaně"),
+              "questions across meetings: a question with no topic gets the newest meetings")
+        check(AppModel.libraryContext(question: "rozpočet", sources: noise, maxMeetings: 3).components(separatedBy: "### ").count == 4,
+              "questions across meetings: at most maxMeetings meetings")
 
         check(SummaryCards.readingMinutes(String(repeating: "slovo ", count: 450)) == 3 && SummaryCards.readingMinutes("") == 1,
               "summary reading time: 200 words a minute, at least 1")
@@ -3172,11 +3194,27 @@ extension SelfTest {
         counters.diarizeSeconds = 12.5
         counters.diarizeTimeouts = 2
         let line = Perf.line(cpu: 152.4, interval: 60, resident: 410, footprint: 520, threads: 41, thermal: "normální",
-                             activity: "nahrávání=ano", counters: counters)
+                             load: "tlak=varování úspora=ne", activity: "nahrávání=ano", busyNow: true, counters: counters)
         check(line.contains("CPU 152 % za 60 s") && line.contains("footprint 520 MB") && line.contains("vlákna 41")
               && line.contains("RTF 0.50") && line.contains("diarizace 4× 12.5 s (nedokončeno 2"),
               "the performance line has CPU, memory, threads and the speed of each stage (\(line))")
         check(!line.contains("zpřesnění"), "a stage that did not run is left out")
+        check(line.contains("tlak=varování úspora=ne") && !line.contains("práce během intervalu"),
+              "the performance line has memory pressure and Low Power Mode")
+        var earlier = Perf.Counters()
+        earlier.busy = true
+        earlier.voiceCalls = 3
+        earlier.voiceSeconds = 4.5
+        let idleLine = Perf.line(cpu: 12, interval: 60, resident: 300, footprint: 400, threads: 20, thermal: "normální",
+                                 load: "", activity: "", busyNow: false, counters: earlier)
+        check(idleLine.contains("práce během intervalu=ano") && idleLine.contains("hlas úseků 3× 4.5 s"),
+              "a minute whose work ended before the tick says so, and voice checks are counted (\(idleLine))")
+        _ = Perf.take()
+        Perf.noteBusy()
+        check(Perf.take().busy && !Perf.take().busy, "the busy mark lasts one interval")
+        Perf.voiceChecked(seconds: 2)
+        let voiced = Perf.take()
+        check(voiced.voiceCalls == 1 && voiced.voiceSeconds == 2 && voiced.busy, "a voice check is counted and marks the interval busy")
         Perf.transcribed(.refine, audio: 10, compute: 5, timedOut: false)
         Perf.diarizationSkipped()
         let taken = Perf.take()

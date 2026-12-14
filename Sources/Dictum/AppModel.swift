@@ -100,6 +100,8 @@ final class AppModel: ObservableObject {
         didSet { if !previewOnly { UserDefaults.standard.set(section?.rawValue, forKey: "lastSection") } }
     }
     @Published var meetingQuery = ""
+    /// The person the meeting list is narrowed to (a chip under the search), nil for everyone.
+    @Published var personFilter: String?
 
     // MARK: - Outlook calendar
 
@@ -752,9 +754,13 @@ final class AppModel: ObservableObject {
         didSet { loadSelected() }
     }
     @Published private(set) var entries: [TranscriptEntry] = []
-    @Published private(set) var isMeetingRecording = false
-    @Published private(set) var isFinalizing = false
-    @Published private(set) var isDictating = false
+    // Every change of these marks the minute as busy for the "[výkon]" line (`Perf.noteBusy`): work that ended before
+    // the minute's tick is still counted.
+    @Published private(set) var isMeetingRecording = false { didSet { Perf.noteBusy() } }
+    @Published private(set) var isFinalizing = false { didSet { Perf.noteBusy() } }
+    @Published private(set) var isDictating = false { didSet { Perf.noteBusy() } }
+    /// Dictations being transcribed after the key was released (Whisper runs; `isDictating` is already false).
+    private var transcribingDictation = 0 { didSet { Perf.noteBusy() } }
     @Published private(set) var modelReady = false
     /// The last attempt to load the Whisper model failed (a retry clears it).
     @Published private(set) var modelFailed = false
@@ -824,10 +830,13 @@ final class AppModel: ObservableObject {
     private(set) lazy var videoLibrary: VideoLibrary = {
         libraryMade = true
         return VideoLibrary(
-            // Whisper, the picture analysis and the summary wait while a recording or dictation runs.
+            // Whisper, the picture analysis and the summary wait while a recording or dictation runs, and while a
+            // meeting is refined or summarized: on 2026-12-11 a video's Whisper and Ollama ran beside a meeting's
+            // refine pass, at 147-163 % CPU with the Ollama answers twice as slow. Only a refine that runs counts:
+            // one queued or held by the governor does no work. Meetings never wait for videos, so no deadlock.
             isBusy: { [weak self] in
                 guard let self else { return true }
-                return self.recordingBusy || self.isDictating
+                return self.recordingBusy || self.isDictating || self.refineRunning != nil || !self.summarizing.isEmpty
             },
             transcriber: { [weak self] in
                 // The app's shared Whisper model, once it is loaded (it loads at launch). A failed load is tried once
@@ -1093,6 +1102,9 @@ final class AppModel: ObservableObject {
         }
     }
     private var dismissedTitle: String?
+    /// Call window Dictum stopped recording on its own because the call ended: the window can stay open after the
+    /// call, and is then no call for `loadState`. Cleared when the call window disappears.
+    private var endedCallTitle: String?
     /// Call whose pop-up was already shown. Cleared when the call window disappears.
     private var promptedTitle: String?
 
@@ -1236,9 +1248,10 @@ final class AppModel: ObservableObject {
         Perf.activity = { [weak self] in
             guard let self else { return (false, "") }
             let busy = self.isMeetingRecording || self.isFinalizing || !self.refining.isEmpty || !self.summarizing.isEmpty
-                || self.isDictating || !self.batchBusy.isEmpty
+                || self.isDictating || self.transcribingDictation > 0 || !self.batchBusy.isEmpty
             return (busy, "nahrávání=\(self.isMeetingRecording ? "ano" : "ne") zpřesňování=\(self.refining.count) "
-                    + "souhrny=\(self.summarizing.count) diktování=\(self.isDictating ? "ano" : "ne") dávky=\(self.batchBusy.count)")
+                    + "souhrny=\(self.summarizing.count) diktování=\(self.isDictating ? "ano" : "ne") "
+                    + "přepis diktátu=\(self.transcribingDictation) dávky=\(self.batchBusy.count)")
         }
         watchKeychain()
         // The account's once-per-launch profile update waits while a meeting records or dictation runs.
@@ -1392,7 +1405,7 @@ final class AppModel: ObservableObject {
                 }
                 modelReady = true
                 modelStatus = L10n.t("Model připraven, offline")
-                Diagnostics.log("model", "přepis načten")
+                Diagnostics.log("model", "přepis načten: \(await transcriber.loadedDescription() ?? "-")")
             } catch {
                 modelStatus = "Model selhal"
                 modelFailed = true
@@ -1831,7 +1844,7 @@ final class AppModel: ObservableObject {
                 }
                 Diagnostics.log("import", "\(item.source.lastPathComponent) → \(item.transcript.lastPathComponent)")
                 UserDefaults.standard.set(true, forKey: "importedMeetings")
-                refineMeeting(at: item.transcript)
+                refineMeeting(at: item.transcript, manual: true)
             }
             refreshMeetings()
             panels.showToast(title: L10n.t("Import hotový"),
@@ -2088,7 +2101,7 @@ final class AppModel: ObservableObject {
         try? FileManager.default.removeItem(at: backup)
         try? FileManager.default.copyItem(at: meeting.url, to: backup)
         lastError = nil
-        refineMeeting(at: meeting.url)
+        refineMeeting(at: meeting.url, manual: true)
     }
 
     // MARK: - Summary
@@ -2157,7 +2170,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Meetings whose summary is being made right now.
-    @Published private(set) var summarizing: Set<URL> = []
+    @Published private(set) var summarizing: Set<URL> = [] { didSet { Perf.noteBusy() } }
     /// The selected meeting's summary is being made.
     var isSummarizing: Bool { selected.map { summarizing.contains($0.url) } ?? false }
     /// Meetings already summarized on their own in this run (successfully or not): never tried twice.
@@ -2196,6 +2209,8 @@ final class AppModel: ObservableObject {
                 summarizing.remove(url)
                 // A refine held for the summary (`pumpRefines`) can start now.
                 pumpRefines()
+                // The last summary and its name are done: the local model is freed now, not a minute later.
+                releaseLanguageModelWhenIdle()
             }
             do {
                 let text = try await MeetingSummarizer.summarize(transcript: transcript, notes: notes,
@@ -2207,6 +2222,9 @@ final class AppModel: ObservableObject {
                 if selected?.url == url { summary = text }
                 if !Self.isRuleSummary(text), Self.needsModelTitle(url) {
                     await nameMeeting(at: url, summary: text)
+                } else if Self.isRuleSummary(text) {
+                    // No summary from the model to name it by: named from the transcript (nothing when it has a name).
+                    await nameMeeting(at: url)
                 }
                 if !auto {
                     panels.showToast(title: L10n.t("Souhrn je hotový"),
@@ -2219,31 +2237,138 @@ final class AppModel: ObservableObject {
                     autoSummaryErrorShown = autoSummaryErrorShown || auto
                     lastError = L10n.f("Shrnutí selhalo: %@", error.localizedDescription)
                 }
+                // After a refine the meeting is named from its summary only: without one it is named from the transcript.
+                // Also after a manual summary: one running when the refine ended took the place of the automatic one.
+                await nameMeeting(at: url)
             }
         }
     }
 
     /// Summarizes the meeting on its own when it has no summary yet, or only one made by the rules, and a
     /// language model is available. At most once per meeting and run. Not while the meeting records or refines.
-    func autoSummarizeIfNeeded(_ url: URL) {
+    /// True when the summary started, or waits for the end of a recording or for the Mac (`LoadGovernor`): the meeting
+    /// is then named from it. False when none will be made.
+    @discardableResult
+    func autoSummarizeIfNeeded(_ url: URL) -> Bool {
         // Test and render runs (selftest, UI render, eval, reprocess) never send anything on their own.
         let env = ProcessInfo.processInfo.environment
-        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS"].allSatisfy({ env[$0] == nil }) else { return }
+        guard ["DICTUM_RENDER_UI", "DICTUM_SELFTEST", "DICTUM_EVAL", "DICTUM_REPROCESS"].allSatisfy({ env[$0] == nil }) else { return false }
         guard canWriteSummaries, !autoSummaryTried.contains(url), !summarizing.contains(url),
               !refining.contains(url), !converting.contains(url),
-              !((isMeetingRecording || isFinalizing) && url == notetaker.currentFile) else { return }
+              !((isMeetingRecording || isFinalizing) && url == notetaker.currentFile) else { return false }
         let existing = (try? String(contentsOf: Self.summaryURL(for: url), encoding: .utf8)) ?? ""
-        guard existing.isEmpty || Self.isRuleSummary(existing) else { return }
+        guard existing.isEmpty || Self.isRuleSummary(existing) else { return false }
         // A microphone test or an empty lobby: nothing to summarize, and no error to show for it.
         let transcript = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        guard MeetingSummarizer.hasEnoughContent(transcript) else { return }
+        guard MeetingSummarizer.hasEnoughContent(transcript) else { return false }
         // The language model is heavy: while a meeting records, the summary waits for its end.
         if recordingBusy {
             whenNotRecording("souhrn \(url.lastPathComponent)") { [weak self] in self?.autoSummarizeIfNeeded(url) }
-            return
+            return true
         }
+        // Memory pressure, a call Dictum does not record, Low Power Mode: the summary waits (at most 30 min).
+        if loadHolds("souhrn \(url.lastPathComponent)", category: "souhrn", what: "souhrn") {
+            heldSummaries.insert(url)
+            scheduleLoadRecheck()
+            return true
+        }
+        heldSummaries.remove(url)
         autoSummaryTried.insert(url)
         summarize(url: url, auto: true)
+        return true
+    }
+
+    // MARK: - Automatic work held for the Mac (memory, calls, Low Power Mode)
+
+    /// Automatic summaries waiting for the Mac (`LoadGovernor.startHoldReason`), looked at again by `loadRecheckTimer`.
+    private var heldSummaries: Set<URL> = []
+    /// When each held item first waited, by key ("souhrn <file>", "zpřesnění <file>"); cleared when it starts.
+    private var loadHoldSince: [String: Date] = [:]
+    private var loadRecheckTimer: Timer?
+
+    /// The Mac's state for `LoadGovernor`: memory pressure, temperature, Low Power Mode, and a call window open that
+    /// Dictum does not record (a recorded call holds automatic work through `recordingBusy` already).
+    private func loadState() -> LoadGovernor.State {
+        LoadGovernor.current(callActive: lastCallTitle != nil && lastCallTitle != endedCallTitle && !isMeetingRecording)
+    }
+
+    /// True while automatic work `key` must wait for the Mac. Logs once per item why it waits, and once when it stops
+    /// waiting after `LoadGovernor.maxStartWait`.
+    private func loadHolds(_ key: String, category: String, what: String) -> Bool {
+        let now = Date()
+        switch LoadGovernor.startDecision(loadState(), waitingSince: loadHoldSince[key], now: now) {
+        case .start:
+            if let since = loadHoldSince.removeValue(forKey: key) {
+                Diagnostics.log(category, "\(what) už neodloženo po \(Int(now.timeIntervalSince(since))) s: \(key)")
+            }
+            return false
+        case .giveUp(let reason):
+            let since = loadHoldSince.removeValue(forKey: key) ?? now
+            Diagnostics.log(category, "\(what) spouštím i tak po \(Int(now.timeIntervalSince(since))) s čekání (\(reason)): \(key)")
+            return false
+        case .hold(let reason):
+            if loadHoldSince[key] == nil {
+                loadHoldSince[key] = now
+                Diagnostics.log(category, "\(what) odloženo: \(reason): \(key)")
+            }
+            return true
+        }
+    }
+
+    /// Looks at held work again every `LoadGovernor.recheckInterval` while some waits: summaries first, so a refine
+    /// held at the same time then waits for the summary as usual.
+    private func scheduleLoadRecheck() {
+        guard loadRecheckTimer == nil else { return }
+        loadRecheckTimer = Timer.scheduledTimer(withTimeInterval: LoadGovernor.recheckInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for url in self.heldSummaries.sorted(by: { $0.path < $1.path }) {
+                    // One summary at a time: held ones start one per tick, not all at once when the Mac calms down.
+                    guard self.summarizing.isEmpty else { break }
+                    let started = self.autoSummarizeIfNeeded(url)
+                    let step = Self.heldSummaryStep(started: started, fileBusy: self.isWorking(url))
+                    guard step != .keep else { continue }
+                    self.heldSummaries.remove(url)
+                    self.loadHoldSince["souhrn \(url.lastPathComponent)"] = nil
+                    // Nothing to summarize any more (deleted, summarized by hand): named from the transcript instead.
+                    // Not while its file is busy: the refine or summary running on it names it when it ends.
+                    if step == .dropAndName { Task { await self.nameMeeting(at: url) } }
+                }
+                self.pumpRefines()
+                // Items no longer waiting (removed from the queue, deleted) keep no timer running.
+                let waiting = Set(self.heldSummaries.map { "souhrn \($0.lastPathComponent)" }
+                                  + self.refineQueue.map { "zpřesnění \($0.lastPathComponent)" })
+                self.loadHoldSince = self.loadHoldSince.filter { waiting.contains($0.key) }
+                if self.heldSummaries.isEmpty, self.loadHoldSince.isEmpty {
+                    self.loadRecheckTimer?.invalidate()
+                    self.loadRecheckTimer = nil
+                }
+            }
+        }
+    }
+
+    /// What the recheck timer does with a held summary: `started` is `autoSummarizeIfNeeded`'s answer (true: it
+    /// started or still waits), `fileBusy` is `isWorking`. Pure, for the self-test.
+    enum HeldSummaryStep: Equatable { case keep, drop, dropAndName }
+    nonisolated static func heldSummaryStep(started: Bool, fileBusy: Bool) -> HeldSummaryStep {
+        started ? .keep : fileBusy ? .drop : .dropAndName
+    }
+
+    /// True when the local language model may be freed: no summary or name runs or is still to come. Pure, for the
+    /// self-test. Requests of other parts (library questions, videos, MCP) are covered by `OllamaConnector.unload`.
+    nonisolated static func mayReleaseLanguageModel(summarizing: Bool, modelWorkAfterRefine: Bool, naming: Int, asking: Bool,
+                                                    deferredLabels: [String]) -> Bool {
+        !summarizing && !modelWorkAfterRefine && naming == 0 && !asking
+            && !deferredLabels.contains { $0.hasPrefix("název") || $0.hasPrefix("souhrn") }
+    }
+
+    /// Frees the local language model (`OllamaConnector.unload`) once no summary runs and no name or summary is still
+    /// to come from a finished refine. Held summaries do not keep it: they wait minutes.
+    private func releaseLanguageModelWhenIdle() {
+        guard Self.mayReleaseLanguageModel(summarizing: !summarizing.isEmpty, modelWorkAfterRefine: modelWorkAfterRefine != nil,
+                                           naming: namingInFlight, asking: isAsking,
+                                           deferredLabels: deferredWork.map(\.label)) else { return }
+        OllamaConnector.unload()
     }
 
     // MARK: - Heavy work held during a recording
@@ -2365,6 +2490,52 @@ final class AppModel: ObservableObject {
         return text
     }
 
+    /// Word starts of a meeting's transcript, summary and notes (`MeetingSearch.wordStarts`), kept until they change.
+    private var topicCache: [URL: (stamp: Date, starts: Set<String>)] = [:]
+
+    private func topicStarts(_ url: URL) -> Set<String> {
+        let text = searchableText(url)
+        let stamp = searchCache[url]?.stamp ?? .distantPast
+        if let hit = topicCache[url], hit.stamp == stamp { return hit.starts }
+        let starts = MeetingSearch.wordStarts(text)
+        topicCache[url] = (stamp, starts)
+        return starts
+    }
+
+    /// Whether a meeting belongs in the list for a typed query: its name or a line has the query as typed, every
+    /// topic word of the query occurs somewhere in it in any Czech form ("kampaň black friday" finds "kampaně na
+    /// Black Friday" across lines), or the query names one of its people.
+    func meetingMatches(_ meeting: MeetingFile, query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        if meeting.title.localizedStandardContains(q) || searchSnippet(for: meeting.url, query: q) != nil { return true }
+        let stems = MeetingSearch.topicStems(q)
+        if !stems.isEmpty {
+            let starts = topicStarts(meeting.url).union(MeetingSearch.wordStarts(meeting.title))
+            if MeetingSearch.covered(stems, in: starts) == stems.count { return true }
+        }
+        return personMatching(q, in: meeting.url) != nil
+    }
+
+    /// The line of a meeting with the most topic words of the query, shortened, for a meeting found by its topic.
+    func topicSnippet(for url: URL, query: String) -> String? {
+        let stems = MeetingSearch.topicStems(query)
+        guard !stems.isEmpty else { return nil }
+        var best: (score: Int, line: String)?
+        for raw in searchableText(url).split(separator: "\n") {
+            let line = String(raw)
+            let score = MeetingSearch.covered(stems, in: MeetingSearch.wordStarts(line))
+            if score > (best?.score ?? 0) { best = (score, line) }
+            if score == stems.count { break }
+        }
+        guard let line = best?.line else { return nil }
+        var plain = line.replacingOccurrences(of: "**", with: "")
+        if plain.hasPrefix("# ") { plain.removeFirst(2) }
+        if plain.hasPrefix("- ") { plain.removeFirst(2) }
+        plain = plain.replacingOccurrences(of: " _", with: " ").replacingOccurrences(of: "_: ", with: ": ")
+        return plain.count > 110 ? String(plain.prefix(110)) + "…" : plain
+    }
+
     /// The first line of the meeting that contains the query (case and diacritics ignored), shortened around
     /// the match. Nil when nothing matches or the query is empty.
     func searchSnippet(for url: URL, query: String) -> String? {
@@ -2396,9 +2567,46 @@ final class AppModel: ObservableObject {
     @Published private(set) var libraryAnswer = ""
     @Published private(set) var isAskingLibrary = false
 
+    // MARK: - People of the meetings
+
+    /// `MeetingPeople.index` of the current list, reused while the list stays the same (the view asks on every
+    /// redraw) and for at most 30 s, so a renamed speaker or new participants show soon.
+    private var peopleMemo: (meetings: [MeetingFile], at: Date, index: [URL: [String]])?
+
+    /// Each meeting's people (named speakers, Teams participants, known people in the title).
+    func meetingPeopleIndex() -> [URL: [String]] {
+        if let memo = peopleMemo, memo.meetings == meetings, Date().timeIntervalSince(memo.at) < 30 { return memo.index }
+        let index = MeetingPeople.index(meetings.map { ($0.url, $0.title, $0.date) }, profiles: speakerProfiles.map(\.name))
+        peopleMemo = (meetings, Date(), index)
+        return index
+    }
+
+    func people(of url: URL) -> [String] {
+        meetingPeopleIndex()[url] ?? []
+    }
+
+    /// Everyone met in the meetings, most meetings first.
+    func peopleDirectory() -> [MeetingPeople.Person] {
+        let index = meetingPeopleIndex()
+        return MeetingPeople.directory(meetings.map { ($0.date, index[$0.url] ?? []) })
+    }
+
+    /// Whether the meeting has the person the list is narrowed to (true when none is chosen).
+    func meetingHasFilteredPerson(_ url: URL) -> Bool {
+        guard let person = personFilter else { return true }
+        return people(of: url).contains { MeetingPeople.samePerson($0, person) }
+    }
+
+    /// The meeting's person a typed query names ("Kamily" → "Kamila Malá"), nil if none.
+    func personMatching(_ query: String, in url: URL) -> String? {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return people(of: url).first { MeetingPeople.matches(query, name: $0) }
+    }
+
     /// Lines and summary points of all saved meetings that match `query`, best first (see MeetingSearch).
+    /// With a person chosen, only that person's meetings.
     func searchMeetings(_ query: String, limit: Int = 60) -> [MeetingSearch.Hit] {
-        let sources = meetings.map { meeting -> MeetingSearch.Source in
+        let sources = meetings.filter { meetingHasFilteredPerson($0.url) }.map { meeting -> MeetingSearch.Source in
             let texts = MeetingSearch.texts(of: meeting.url)
             return MeetingSearch.Source(id: meeting.url.deletingPathExtension().lastPathComponent, url: meeting.url,
                                         title: meeting.title, date: meeting.date,
@@ -2438,7 +2646,8 @@ final class AppModel: ObservableObject {
             lastError = L10n.t("Dotazy na schůzky potřebují jazykový model: Ollama, nebo Claude v Nastavení → Propojení.")
             return
         }
-        let sources = meetings.map { meeting in
+        // With a person chosen, only their meetings, like the search card above the question.
+        let sources = meetings.filter { meetingHasFilteredPerson($0.url) }.map { meeting in
             Self.LibrarySource(
                 title: meeting.title,
                 date: meeting.date,
@@ -2446,8 +2655,10 @@ final class AppModel: ObservableObject {
                 summary: (try? String(contentsOf: Self.summaryURL(for: meeting.url), encoding: .utf8)) ?? "")
         }
         // The local model reads less at once than Claude: fewer lines per meeting, smaller total.
+        // The local model reads less at once and answers better from fewer, closer meetings: about 12 000 tokens
+        // of the most relevant 8 (60 000 characters of mostly unrelated meetings until 2026-12-14).
         let context = LanguageModel.chunkLimit.map {
-            Self.libraryContext(question: q, sources: sources, limit: $0, linesPerMeeting: 15)
+            Self.libraryContext(question: q, sources: sources, limit: min($0, 30_000), linesPerMeeting: 15, maxMeetings: 8)
         } ?? Self.libraryContext(question: q, sources: sources)
         libraryQuestion = q
         libraryAnswer = ""
@@ -2479,55 +2690,64 @@ final class AppModel: ObservableObject {
         let summary: String
     }
 
-    /// Words of the question that carry meaning, folded (no case, no diacritics), at most their first 5 letters,
-    /// so Czech word forms still match ("kampaně", "kampaní" → "kampa").
-    nonisolated static func questionStems(_ question: String) -> Set<String> {
-        let stop: Set<String> = ["jsme", "jste", "bylo", "byla", "bude", "které", "ktery", "který", "jaké", "jaký",
-                                 "kdy", "kde", "proč", "jako", "taky", "také", "tom", "tohle", "toho", "něco",
-                                 "about", "what", "when", "which", "with", "that", "this", "have"]
-        return Set(question.lowercased()
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
-            .filter { $0.count >= 4 && !stop.contains($0) }
-            .map { String($0.folding(options: .diacriticInsensitive, locale: nil).prefix(5)) })
-    }
-
-    /// Text sent with a question about all meetings, newest meeting first, at most `limit` characters.
-    /// Each meeting gives its summary (not one made by the rules) and up to `linesPerMeeting` transcript lines
-    /// that share a word with the question. When no line matches anywhere, the newest meetings give their
-    /// summaries and first lines instead, so a broad question ("co je nového?") still has material.
+    /// Text sent with a question about all meetings, at most `limit` characters, the most relevant meetings first.
+    /// - Relevance: how many different topic words of the question a meeting has (title, summary, transcript),
+    ///   then whether its title has them, then how many of its lines do, then the newest. Words about meetings in
+    ///   general ("schůzka", "řešili") do not count (`MeetingSearch.topicStems`).
+    /// - Only meetings close to the best go: at most one topic word fewer than the best one, and at most
+    ///   `maxMeetings`. Until 2026-12-14 every meeting sharing one word went, newest first, so older meetings
+    ///   on the topic fell out of a context full of unrelated ones.
+    /// - Each gives its summary (not one made by the rules) and up to `linesPerMeeting` matching transcript lines.
+    /// - When nothing matches anywhere, the newest meetings give their summaries and first lines instead, so a
+    ///   broad question ("co je nového?") still has material.
     nonisolated static func libraryContext(question: String, sources: [LibrarySource], limit: Int = 60_000,
-                                           linesPerMeeting: Int = 30) -> String {
-        let stems = questionStems(question)
+                                           linesPerMeeting: Int = 30, maxMeetings: Int = 15) -> String {
+        let stems = MeetingSearch.topicStems(question)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "cs_CZ")
         formatter.dateFormat = "d. M. yyyy H:mm"
         func score(_ line: String) -> Int {
-            let words = line.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map { String(String($0).folding(options: .diacriticInsensitive, locale: nil).prefix(5)) }
-            return words.filter { stems.contains($0) }.count
+            MeetingSearch.covered(stems, in: MeetingSearch.wordStarts(line))
         }
-        var blocks: [(matched: Bool, text: String)] = []
-        for source in sources.sorted(by: { $0.date > $1.date }) {
+        struct Block {
+            let covered: Int, titleHit: Int, lineHits: Int, date: Date, text: String
+        }
+        var matched: [Block] = []
+        var rest: [Block] = []
+        for source in sources {
             let lines = RuleSummarizer.usableLines(source.transcript)
             let scored = lines.enumerated().map { (index: $0.offset, line: $0.element, score: score($0.element)) }
             let hits = scored.filter { $0.score > 0 }
+            let chosen = hits
                 .sorted { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
                 .prefix(linesPerMeeting)
                 .sorted { $0.index < $1.index }
                 .map(\.line)
             let summary = isRuleSummary(source.summary) ? "" : source.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let covered = MeetingSearch.covered(stems, in: MeetingSearch.wordStarts(
+                source.title + "\n" + summary + "\n" + hits.map(\.line).joined(separator: "\n")))
             var text = "### \(source.title) · \(formatter.string(from: source.date))\n"
             if !summary.isEmpty { text += "Shrnutí:\n" + String(summary.prefix(2_000)) + "\n" }
-            if !hits.isEmpty {
-                text += "Související řádky přepisu:\n" + hits.joined(separator: "\n") + "\n"
+            if !chosen.isEmpty {
+                text += "Související řádky přepisu:\n" + chosen.joined(separator: "\n") + "\n"
             } else if summary.isEmpty {
                 text += "Začátek přepisu:\n" + lines.prefix(25).joined(separator: "\n") + "\n"
             }
-            blocks.append((!hits.isEmpty || (!summary.isEmpty && score(summary) > 0), text))
+            let block = Block(covered: covered, titleHit: score(source.title), lineHits: hits.count, date: source.date, text: text)
+            if covered > 0 { matched.append(block) } else { rest.append(block) }
         }
-        // Meetings that relate to the question first; the rest fills what room is left, newest first.
-        let ordered = blocks.filter(\.matched) + blocks.filter { !$0.matched }
+        let best = matched.map(\.covered).max() ?? 0
+        let ordered: [Block]
+        if best > 0 {
+            ordered = Array(matched.filter { $0.covered >= max(1, best - 1) }.sorted {
+                if $0.covered != $1.covered { return $0.covered > $1.covered }
+                if $0.titleHit != $1.titleHit { return $0.titleHit > $1.titleHit }
+                if $0.lineHits != $1.lineHits { return $0.lineHits > $1.lineHits }
+                return $0.date > $1.date
+            }.prefix(maxMeetings))
+        } else {
+            ordered = rest.sorted { $0.date > $1.date }
+        }
         var out = ""
         for block in ordered {
             if out.count + block.text.count > limit { continue }
@@ -2656,8 +2876,16 @@ final class AppModel: ObservableObject {
         "Meeting compact view", "Sharing control bar", "Search", "teams.microsoft.com/v2/", "Schůzka v Teams", "Schůzka z Teams"
     ]
 
+    /// Names being asked of the language model right now (`nameMeeting`): the model is not freed under them.
+    private var namingInFlight = 0
+
     /// Gives a meeting with a generic name a short name made from its content.
     private func nameMeeting(at url: URL, replacingRuleTitle: Bool = false) async {
+        namingInFlight += 1
+        defer {
+            namingInFlight -= 1
+            releaseLanguageModelWhenIdle()
+        }
         func wanted() -> Bool {
             MeetingTitles.origin(of: url)?.source != .user
                 && (replacingRuleTitle ? Self.needsModelTitle(url) : Self.headingTitle(of: url) == nil)
@@ -2678,6 +2906,11 @@ final class AppModel: ObservableObject {
     /// in the name; a user's name is never touched. Without an answer from the model, a meeting with no name at all
     /// gets one from the transcript; a Teams name stays.
     private func nameMeeting(at url: URL, summary: String) async {
+        namingInFlight += 1
+        defer {
+            namingInFlight -= 1
+            releaseLanguageModelWhenIdle()
+        }
         guard Self.needsModelTitle(url), let transcript = try? String(contentsOf: url, encoding: .utf8) else { return }
         let original = Self.headingTitle(of: url)
         let known = Self.knownPeople(for: url)
@@ -3180,7 +3413,7 @@ final class AppModel: ObservableObject {
     // MARK: - Refine pass (accurate transcript after the meeting)
 
     /// Meetings whose accurate second pass is running. Their files must not be edited or moved meanwhile.
-    @Published private(set) var refining: Set<URL> = []
+    @Published private(set) var refining: Set<URL> = [] { didSet { Perf.noteBusy() } }
 
     /// Meetings waiting for their refine pass, in order. One pass runs at a time and none while a meeting records: the
     /// live transcript and the refine share the Whisper model, and on 2026-12-03 a refine running beside a recording
@@ -3203,17 +3436,28 @@ final class AppModel: ObservableObject {
     /// has several, so a slow or stuck model must not hold every queued refine for as long as that.
     static let refineModelHoldLimit: TimeInterval = 10 * 60
 
+    /// Queued refines the user asked for: they do not wait for the Mac (`LoadGovernor`), only for recordings.
+    private var manualRefines: Set<URL> = []
+
     /// True while a recording starts, runs or is being saved: no refine pass and no other heavy work of Dictum's own.
     var recordingBusy: Bool { isMeetingRecording || isStartingMeeting || isFinalizing }
 
     /// Queues the second pass of a meeting; it runs in a separate worker when nothing else refines and nothing records.
     /// Afterwards the meeting gets a name from its content.
-    private func refineMeeting(at url: URL) {
+    private func refineMeeting(at url: URL, manual: Bool = false) {
         let audio = Notetaker.audioURL(for: url)
         guard !refining.contains(url), FileManager.default.fileExists(atPath: audio.path) else { return }
+        if manual { manualRefines.insert(url) }
         refining.insert(url)
-        refineQueue.append(url)
+        refineQueue.insert(url, at: Self.refineQueueIndex(queue: refineQueue, manual: manualRefines, isManual: manual))
         pumpRefines()
+    }
+
+    /// Where a new refine joins the queue: one the user asked for goes after the other manual ones but before the
+    /// automatic ones, so it never waits behind an automatic refine held for the Mac. Pure, for the self-test.
+    nonisolated static func refineQueueIndex(queue: [URL], manual: Set<URL>, isManual: Bool) -> Int {
+        guard isManual else { return queue.endIndex }
+        return queue.firstIndex { !manual.contains($0) } ?? queue.endIndex
     }
 
     /// Starts the next queued refine pass when none runs and no recording needs the Mac.
@@ -3244,6 +3488,14 @@ final class AppModel: ObservableObject {
             }
             if let since = refineModelHoldSince, now.timeIntervalSince(since) < Self.refineModelHoldLimit { return }
         }
+        // Memory pressure, a call Dictum does not record, Low Power Mode: an automatic refine waits (at most 30 min);
+        // one the user asked for (again from the audio, an import) starts at once.
+        if !manualRefines.contains(next), loadHolds("zpřesnění \(next.lastPathComponent)", category: "přepis", what: "zpřesnění") {
+            scheduleLoadRecheck()
+            // The wait can last 30 min, often for memory: the diarizer loads again when the refine starts.
+            releaseDiarizerWhenIdle(evenIfQueued: true)
+            return
+        }
         if let since = refineModelHoldSince {
             refineModelHoldSince = nil
             let waited = Int(Date().timeIntervalSince(since))
@@ -3259,13 +3511,14 @@ final class AppModel: ObservableObject {
     /// queued. They load again on the next use (a few seconds). Kept loaded for a whole day they held gigabytes
     /// (2026-12-08: 41.5 GB footprint, dropped to 0.8 GB once the refine worker and its diarizer were released).
     /// A diarization still running (live call past its deadline, voice learning) keeps them until it ends.
-    private func releaseDiarizerWhenIdle() {
-        guard refineRunning == nil, refineQueue.isEmpty, !recordingBusy else { return }
+    /// `evenIfQueued`: also with refines queued, while they wait for the Mac (`LoadGovernor`).
+    private func releaseDiarizerWhenIdle(evenIfQueued: Bool = false) {
+        guard refineRunning == nil, evenIfQueued || refineQueue.isEmpty, !recordingBusy else { return }
         let diarizer = speakerDiarizer
         Task {
             let wasLoaded = await diarizer.isLoaded
             // Checked again: a recording or refine may have started since the check above (this task ran later).
-            guard refineRunning == nil, refineQueue.isEmpty, !recordingBusy else { return }
+            guard refineRunning == nil, evenIfQueued || refineQueue.isEmpty, !recordingBusy else { return }
             let now = await diarizer.unload()
             if wasLoaded {
                 Diagnostics.log("mluvčí", now ? "modely diarizace uvolněny (\(Perf.footprintMegabytes()) MB)"
@@ -3292,14 +3545,21 @@ final class AppModel: ObservableObject {
     private func runRefine(_ url: URL) {
         let audio = Notetaker.audioURL(for: url)
         let worker = Notetaker(transcriber: transcriber)
+        // Between units the pass pauses during a call, critical memory pressure or a hot Mac (`pauseForLoad`).
+        worker.loadState = { [weak self] in self?.loadState() ?? LoadGovernor.State() }
+        // An automatic refine runs at background priority (efficiency cores, throttled I/O); one the user asked for
+        // stays at utility, because the user waits for it. Both the task and its detached children use it: awaiting a
+        // detached task's value would raise it back to the waiting task's priority.
+        let priority: TaskPriority = manualRefines.contains(url) ? .utility : .background
+        worker.workPriority = priority
         refineRunning = url
         refineWorker = worker
         keepDiarizerLoaded()
         let title = Self.headingTitle(of: url)
         let startedAt = Self.startDate(of: url) ?? Date()
-        // Background work: at utility priority it gives way to the foreground (the task inherited user-initiated from
-        // the main actor before 2026-12-09).
-        Task(priority: .utility) {
+        // Background work: it gives way to the foreground (the task inherited user-initiated from the main actor
+        // before 2026-12-09).
+        Task(priority: priority) {
             // A batch over all meetings (cleanup at launch) finishes with this file first.
             while batchBusy.contains(url) { try? await Task.sleep(nanoseconds: 500_000_000) }
             let refined = await worker.refine(audio: audio, transcript: url, title: title, startedAt: startedAt, profile: VoiceProfile.load(),
@@ -3307,6 +3567,7 @@ final class AppModel: ObservableObject {
             if worker.refineAborted, joining.remove(url) != nil {
                 // Stopped because "Pokračovat" joins a new part to it: the joined meeting is refined instead.
                 refining.remove(url)
+                manualRefines.remove(url)
                 refineRunning = nil
                 refineWorker = nil
                 pumpRefines()
@@ -3341,6 +3602,8 @@ final class AppModel: ObservableObject {
             // Named people heard clearly in this meeting refine their saved voices (gated, see SpeakerLearning).
             if let learned = SpeakerLearning.learn(fromTranscript: url) { speakerProfiles = learned }
             refining.remove(url)
+            // Kept until here: one stopped by a recording goes back to the queue still as the user's.
+            manualRefines.remove(url)
             refineRunning = nil
             refineWorker = nil
             voiceProfile = VoiceProfile.load()
@@ -3363,11 +3626,16 @@ final class AppModel: ObservableObject {
             // neither runs beside a recording that started meanwhile.
             whenNotRecording("název a souhrn \(url.lastPathComponent)") { [weak self] in
                 Task { @MainActor in
-                    await self?.nameMeeting(at: url)
-                    self?.autoSummarizeIfNeeded(url)
+                    guard let self else { return }
+                    // The summary names the meeting when it is done (`nameMeeting(at:summary:)`), and from the transcript
+                    // when it fails: a name from the transcript first was a second request beside it, replaced minutes later.
+                    let summaryComes = self.autoSummarizeIfNeeded(url)
+                    if !summaryComes, !self.summarizing.contains(url) { await self.nameMeeting(at: url) }
                     // A summary that started holds the queue on its own (`summarizing`) and pumps it when it ends.
-                    if self?.modelWorkAfterRefine == url { self?.modelWorkAfterRefine = nil }
-                    self?.pumpRefines()
+                    if self.modelWorkAfterRefine == url { self.modelWorkAfterRefine = nil }
+                    self.pumpRefines()
+                    // Naming only (no summary): the local model is freed now.
+                    self.releaseLanguageModelWhenIdle()
                 }
             }
         }
@@ -3451,7 +3719,7 @@ final class AppModel: ObservableObject {
 
     /// True when the file of this meeting is busy: being recorded or refined.
     /// Files a batch run (cleanup, learning, naming over all meetings) is working on; nothing else writes them meanwhile.
-    @Published private(set) var batchBusy: Set<URL> = []
+    @Published private(set) var batchBusy: Set<URL> = [] { didSet { Perf.noteBusy() } }
 
     /// True while something writes the meeting's files: recording, finalizing, refining, converting, a batch, a summary.
     /// Unlike `isBusy` it shows nothing, for work Dictum starts on its own.
@@ -3680,6 +3948,7 @@ final class AppModel: ObservableObject {
             // call window is left, checkTeams clears it, so rejoining the same call later is recorded again.
             dismissedTitle = call?.title
             promptedTitle = call?.title
+            endedCallTitle = call?.title
             stopMeeting(reason: reason, detail: message, resumable: true)
         }
     }
@@ -3694,6 +3963,7 @@ final class AppModel: ObservableObject {
         // As after an automatic stop: a call window still open is not recorded again.
         dismissedTitle = lastCallTitle
         promptedTitle = lastCallTitle
+        endedCallTitle = lastCallTitle
         stopMeeting(reason: "hovor skončil, uživatel diktuje", detail: L10n.t("Hovor skončil. Diktuj znovu, až se schůzka uloží."), resumable: true)
         return true
     }
@@ -3711,6 +3981,7 @@ final class AppModel: ObservableObject {
             lastCallTitle = call?.title
             Diagnostics.log("hovor", call.map { "okno hovoru: \($0.title)" } ?? "okno hovoru zmizelo")
         }
+        if call == nil { endedCallTitle = nil }
 
         lastCallWasTeamsAtCheck = call?.confirmed ?? false
         if isMeetingRecording {
@@ -3978,7 +4249,16 @@ final class AppModel: ObservableObject {
             Diagnostics.log("diktát", "nepřepsáno: zvuk \(String(format: "%.2f", Double(samples.count) / 16_000)) s")
             return
         }
+        let rms = DictationNoise.rms(samples)
+        let seconds = Double(samples.count) / 16_000
+        // A short press that caught only silence: Whisper looped on it for up to 17 s (2026-12-09). Nothing to paste.
+        if DictationNoise.isQuietPress(rms: rms, seconds: seconds) {
+            Diagnostics.log("diktát", "zahozeno: ticho, rms \(String(format: "%.4f", rms)) délka \(String(format: "%.2f", seconds)) s")
+            return
+        }
+        transcribingDictation += 1
         Task {
+            defer { transcribingDictation -= 1 }
             do {
                 let scored = try await transcriber.transcribeScored(samples)
                 let raw = scored.text
@@ -4020,6 +4300,8 @@ final class AppModel: ObservableObject {
                     confidence: scored.confidence
                 )
                 history = DictationHistory.append(text: text, app: app)
+                // rms of every pasted dictation, to check the quiet-press threshold (`DictationNoise.quietPressRMS`) later.
+                Diagnostics.log("diktát", "vloženo, znaků \(text.count) rms=\(String(format: "%.4f", rms)) délka=\(String(format: "%.1f", seconds)) s")
                 if !Paster.paste(text) {
                     lastError = L10n.t("Chybí oprávnění Usnadnění přístupu. Text je ve schránce, vlož ho přes Cmd+V.")
                 }

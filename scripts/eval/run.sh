@@ -13,11 +13,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/build/eval"
-BIN="$ROOT/.build/debug/Dictum"
+BIN="$ROOT/.build/release/Dictum"   # the configuration make-app.sh ships
 PY=/Library/Developer/CommandLineTools/usr/bin/python3
 mkdir -p "$OUT"
 
-DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build 2>&1 | grep -E "error|Build complete" || true
+DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build -c release 2>&1 | grep -E "error|Build complete" || true
 if [ ! -f "$OUT/talk.wav" ]; then (cd "$OUT" && "$PY" "$ROOT/scripts/eval/make_fixtures.py"); fi
 if [ ! -f "$OUT/panel.wav" ]; then (cd "$OUT" && "$PY" "$ROOT/scripts/eval/make_panel.py"); fi
 

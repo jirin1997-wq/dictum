@@ -44,6 +44,16 @@ enum DictationNoise {
     /// buffer arrives 0.1–0.3 s after the key, so a quick "Ano" can deliver little more than this.
     static let minimumSamples = 1_600
 
+    /// A press this quiet and this short is not transcribed at all. Silent presses logged 0.0002-0.0014; speech is
+    /// above `silenceRMS`. The pasted dictations log their rms, so the threshold can be checked against them.
+    static let quietPressRMS: Float = 0.0025
+    static let quietPressSeconds = 1.0
+
+    /// True for a short press that caught only silence. Pure.
+    static func isQuietPress(rms: Float, seconds: Double) -> Bool {
+        rms < quietPressRMS && seconds < quietPressSeconds
+    }
+
     static func isNoise(_ text: String, samples: [Float]) -> Bool {
         if isSoundTag(text) { return true }
         let key = normalized(text)

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import PDFKit
 
 /// Selftests of the "Videa" helpers: links, times, numbering, clip ranges, subtitles, still screens, tool
 /// checksums, the DASH duration repair and the store. No network and no tool is run.
@@ -70,7 +71,8 @@ extension SelfTest {
 
     static func videoTimesAndNumbers() {
         check(VideoTime.clock(0) == "00:00" && VideoTime.clock(65.4) == "01:05" && VideoTime.clock(3599.6) == "1:00:00"
-              && VideoTime.clock(3725) == "1:02:05" && VideoTime.clock(-3) == "00:00" && VideoTime.clock(.nan) == "00:00",
+              && VideoTime.clock(3725) == "1:02:05" && VideoTime.clock(-3) == "00:00" && VideoTime.clock(.nan) == "00:00"
+              && VideoTime.clock(1e20) == "277777:46:40",
               "video time: mm:ss, h:mm:ss from one hour")
         check(VideoTime.fileStamp(3725) == "1-02-05" && VideoTime.fileStamp(83) == "01-23", "video time: file stamp without colons")
         check(VideoTime.seconds("1:02:05") == 3725 && VideoTime.seconds("01:23") == 83 && VideoTime.seconds("90.5") == 90.5
@@ -417,9 +419,14 @@ extension SelfTest {
             try? VideoStore.writeJSON(slides, to: VideoStore.slidesJSONURL(folder))
             let library = VideoLibrary(root: root, tools: VideoTools(folder: root.appendingPathComponent("tools")),
                                        transcriber: { throw VideoPipeline.Failure.cancelled })
-            let pdf = try? library.exportPDF(id: "jNQXAC9IVRw")
-            check(pdf.map { FileManager.default.fileExists(atPath: $0.path) } == true && VideoStore.slides(in: folder).count == 1,
-                  "slides PDF: rebuilt, missing image dropped from slides.json")
+            var pdf: URL?
+            if let sources = try? library.pdfSources(id: "jNQXAC9IVRw") {
+                try? VideoAnalysis.writePDF(images: sources.images, to: sources.pdf)
+                pdf = sources.pdf
+            }
+            check(pdf.map { FileManager.default.fileExists(atPath: $0.path) } == true && VideoStore.slides(in: folder).count == 1
+                  && pdf.flatMap { PDFDocument(url: $0) }.map { $0.pageCount == 1 && $0.page(at: 0)?.bounds(for: .mediaBox).size == CGSize(width: 32, height: 18) } == true,
+                  "slides PDF: rebuilt page by page at the image size, missing image dropped from slides.json")
             check(library.videos.count == 2 && (try? library.add(url: "https://vimeo.com/123")) == nil, "library: lists saved videos, refuses other sites")
             check(library.record("aqz-KE-bpKQ")?.status == .done && library.isIdle, "library: a done video is not queued again")
         }
@@ -432,12 +439,14 @@ extension SelfTest {
             if let previous { UserDefaults.standard.set(previous, forKey: "appLanguage") }
             else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
         }
-        let statuses: [VideoRecord.Status] = [.queued, .downloading, .transcribing, .analyzing, .summarizing, .done, .failed]
+        let statuses: [VideoRecord.Status] = [.queued, .downloading, .transcribing, .analyzing, .summarizing, .done, .failed, .stopped]
         let texts = statuses.map(\.label) + [VideoRecord.Kind.screen.slidesTitle, VideoRecord.Kind.presentation.slidesTitle]
             + [VideoPipeline.Failure.invalidLink, .playlist, .live, .noVideo, .noSpeech, .cancelled, .missingMedia, .whisperModel,
-               .tooLong(4), .diskFull("5 GB")].compactMap(\.errorDescription)
+               .tooLong(4), .diskFull("5 GB"), .tooLarge("6 GB"), .privateVideo, .ageRestricted, .membersOnly, .geoBlocked,
+               .unavailable, .botCheck, .offline].compactMap(\.errorDescription)
             + [ClipRange.Problem.startPastEnd, .endBeforeStart, .tooLong(180)].compactMap(\.errorDescription)
-            + [VideoTools.ToolError.tooLarge, .notInstalled, .unexpectedArchive, .missingAsset("a"), .checksumMismatch("a"), .modified("a")]
+            + [VideoTools.ToolError.tooLarge, .notInstalled, .unexpectedArchive, .missingAsset("a"), .checksumMismatch("a"), .modified("a"),
+               .download(403), .download(429)]
                 .compactMap(\.errorDescription)
             + [VideoTools.Phase.checking, .downloading(.ytdlp, 0.5), .verifying(.deno), .failed("x"), .updateFailed("x")].compactMap(\.label)
         let czech = texts.filter { text in text.contains { "ěščřžýáíéůúňťďĚŠČŘŽÝÁÍÉŮÚ".contains($0) } }

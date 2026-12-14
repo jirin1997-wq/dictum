@@ -57,6 +57,14 @@ enum UIRender {
                 }
             }
         }
+        // The meeting list's search: open with this text, and optionally narrowed to a person.
+        if let query = ProcessInfo.processInfo.environment["DICTUM_RENDER_SEARCH"] {
+            MeetingsLayoutState.shared.searchOpen = true
+            model.meetingQuery = query
+        }
+        if let person = ProcessInfo.processInfo.environment["DICTUM_RENDER_PERSON"] {
+            model.personFilter = person
+        }
         let env = ProcessInfo.processInfo.environment
         // DICTUM_RENDER_SIZE=960x620 checks the default window size; 1180x800 otherwise.
         let parts = (env["DICTUM_RENDER_SIZE"] ?? "1180x800").split(separator: "x").compactMap { Double($0) }

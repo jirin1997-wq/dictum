@@ -27,6 +27,8 @@ enum OllamaConnector {
     /// it instead of reloading for a smaller one.
     nonisolated(unsafe) private static var loadedContext: (tokens: Int, until: Date)?
     private static let contextLock = NSLock()
+    /// Requests to the local model running now (`send`), under `contextLock`: `unload` waits for none.
+    nonisolated(unsafe) private static var requestsInFlight = 0
 
     /// The context window for a request of `characters` (instructions and input) answered in up to `maxTokens`.
     /// Counts 2.2 characters per token (Czech runs 2.5-3, so this errs on the large side) plus a margin. A model still
@@ -44,6 +46,11 @@ enum OllamaConnector {
         defer { contextLock.unlock() }
         let loaded = loadedContext.flatMap { $0.until > now ? $0.tokens : nil }
         return contextWindow(characters: characters, maxTokens: maxTokens, loaded: loaded)
+    }
+
+    /// Moves `requestsInFlight` by `step` (synchronous: NSLock is not for async contexts).
+    private static func countRequest(_ step: Int) {
+        contextLock.withLock { requestsInFlight += step }
     }
 
     /// Remembers the window only once Ollama answered with it: a failed request loaded nothing.
@@ -89,6 +96,13 @@ enum OllamaConnector {
     static var model: String {
         let stored = UserDefaults.standard.string(forKey: modelDefaultsKey)?.trimmingCharacters(in: .whitespaces) ?? ""
         return stored.isEmpty ? defaultModel : stored
+    }
+
+    /// Ollama's cloud models ("gpt-oss:120b-cloud", "qwen3-coder:480b-cloud", "…:cloud") are listed like local ones
+    /// but run on ollama.com: whatever they are sent leaves this Mac.
+    static func isCloudModel(_ name: String) -> Bool {
+        let model = name.trimmingCharacters(in: .whitespaces).lowercased()
+        return model.hasSuffix("-cloud") || model.hasSuffix(":cloud") || model.contains("-cloud:")
     }
 
     /// The Ollama app, in /Applications or ~/Applications (where OllamaInstaller puts it). Nil when it is not installed.
@@ -184,6 +198,8 @@ enum OllamaConnector {
     /// `temperature`: 0.4 by default; summaries ask 0.2, which invents fewer details.
     static func send(system: String, user: String, maxTokens: Int, temperature: Double? = nil) async throws -> String {
         try await ensureRunning()
+        countRequest(+1)
+        defer { countRequest(-1) }
         var request = URLRequest(url: server.appendingPathComponent("api/chat"))
         request.httpMethod = "POST"
         // A long transcript on a laptop can take minutes, mostly while the model reads the input.
@@ -224,6 +240,38 @@ enum OllamaConnector {
         Diagnostics.log("ollama", "odpověď, znaků \(text.count), za \(Int(Date().timeIntervalSince(started))) s, "
                         + "načteno tokenů \(read)/\(context)\(read > context * 9 / 10 ? " – vstup možná oříznutý" : "")")
         return stripThinking(text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Body of the request that frees the model now: an empty generate with keep_alive 0. Ollama unloads the model
+    /// once its running requests end, and does not load it for this. Pure, for the self-test.
+    static func unloadBody(model: String) -> [String: Any] {
+        ["model": model, "keep_alive": 0]
+    }
+
+    /// Frees the local model right away instead of a minute after the last request (`keepAliveSeconds`): the model,
+    /// its KV cache and the server's caches held several GB after every summary (2026-12-10). Fire and forget, short
+    /// timeout; only when the local Ollama provider is in use. Never starts Ollama.
+    static func unload() {
+        guard LanguageModel.provider == .ollama else { return }
+        let name = model
+        guard !isCloudModel(name) else { return }
+        // Another request still runs (a library question, a video summary part, MCP): it keeps the model, and the
+        // keep-alive frees it a minute after the last one.
+        contextLock.lock()
+        let busy = requestsInFlight > 0
+        if !busy { loadedContext = nil }
+        contextLock.unlock()
+        guard !busy else { return }
+        Task.detached(priority: .utility) {
+            var request = URLRequest(url: server.appendingPathComponent("api/generate"))
+            request.httpMethod = "POST"
+            request.timeoutInterval = 5
+            request.setValue("application/json", forHTTPHeaderField: "content-type")
+            guard let body = try? JSONSerialization.data(withJSONObject: unloadBody(model: name)) else { return }
+            request.httpBody = body
+            let status = ((try? await URLSession.shared.data(for: request))?.1 as? HTTPURLResponse)?.statusCode
+            if status == 200 { Diagnostics.log("ollama", "model \(name) uvolněn z paměti") }
+        }
     }
 
     // MARK: - Downloading the model

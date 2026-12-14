@@ -670,6 +670,12 @@ struct VideoToolsRow: View {
         if let label = tools.phase.label {
             Text(label)
                 .font(.fig(12))
+                .foregroundStyle(failed ? Theme.red : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        } else if let result = tools.lastUpdateResult {
+            Text(result)
+                .font(.fig(12))
                 .foregroundStyle(.secondary)
         }
         if tools.isInstalled {
@@ -678,6 +684,19 @@ struct VideoToolsRow: View {
             }
             .buttonStyle(PaletteButtonStyle(prominent: false))
             .disabled(tools.phase.isActive)
+        } else if !tools.phase.isActive {
+            Button(failed ? L10n.t("Zkusit znovu") : L10n.t("Stáhnout nástroje")) {
+                Task { try? await tools.ensureInstalled() }
+            }
+            .buttonStyle(PaletteButtonStyle(prominent: false))
+        }
+    }
+
+    /// An install or update failed: said in red, like on the Videa page.
+    private var failed: Bool {
+        switch tools.phase {
+        case .failed, .updateFailed: true
+        default: false
         }
     }
 }

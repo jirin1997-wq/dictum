@@ -161,6 +161,9 @@ struct MeetingsView: View {
             if layout.searchOpen {
                 searchField
             }
+            if layout.searchOpen || model.personFilter != nil {
+                peopleChips
+            }
 
             if layout.tab == 0 {
                 folderChips
@@ -360,9 +363,16 @@ struct MeetingsView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
-            TextField(L10n.t("Hledat v názvech i přepisech"), text: $model.meetingQuery)
+            TextField(L10n.t("Hledat ve schůzkách a lidech"), text: $model.meetingQuery)
                 .textFieldStyle(.plain)
                 .font(.fig(14))
+                // Enter on a query that is one person's name, word for word, narrows the list to that person. A word
+                // that only looks like a form of a name ("nové" and Eva Nová) stays a text search.
+                .onSubmit {
+                    guard model.personFilter == nil else { return }
+                    let found = model.peopleDirectory().filter { MeetingPeople.namesExactly(model.meetingQuery, name: $0.name) }
+                    if found.count == 1 { choosePerson(found[0].name) }
+                }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -370,6 +380,76 @@ struct MeetingsView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.secondary.opacity(0.08))
         )
+    }
+
+    /// People under the search: the chosen person (a click clears it); otherwise the people the query names, or,
+    /// before anything is typed, the people of most meetings. A click narrows the list to that person's meetings.
+    @ViewBuilder private var peopleChips: some View {
+        if let person = model.personFilter {
+            HStack(spacing: 6) {
+                Button {
+                    model.personFilter = nil
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(person)
+                            .font(.fig(12, .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .foregroundStyle(Theme.accentDeep)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Theme.accentDeep.opacity(0.13)))
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("Zrušit filtr osoby"))
+                Spacer(minLength: 0)
+            }
+        } else {
+            let query = model.meetingQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let directory = model.peopleDirectory()
+            let shown = query.isEmpty ? Array(directory.prefix(8)) : MeetingPeople.matching(query, in: directory)
+            if !shown.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.2")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .help(L10n.t("Lidé ze schůzek"))
+                        ForEach(shown) { person in
+                            Button {
+                                choosePerson(person.name)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(person.name)
+                                        .font(.fig(12, .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text("\(person.meetings)")
+                                        .font(.fig(11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.secondary.opacity(0.08)))
+                            }
+                            .buttonStyle(.plain)
+                            .help(L10n.t("Jen schůzky s touto osobou") + " · " + L10n.f("Schůzek: %d", person.meetings))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Narrows the list to a person. A query that only named that person has done its job and is cleared, so the
+    /// list shows all their meetings; a query about something else stays and searches within them.
+    private func choosePerson(_ name: String) {
+        if MeetingPeople.matches(model.meetingQuery, name: name) { model.meetingQuery = "" }
+        model.personFilter = name
     }
 
     /// Folder filter: "Vše" plus one chip per folder, and a "+" chip to create one.
@@ -587,13 +667,25 @@ struct MeetingsView: View {
                                 .background(Capsule().fill(Color.secondary.opacity(0.12)))
                         }
                     }
-                    // Searching: the line of the transcript, summary or notes that matched.
-                    if let snippet = model.searchSnippet(for: meeting.url, query: model.meetingQuery),
-                       !meeting.title.localizedStandardContains(model.meetingQuery.trimmingCharacters(in: .whitespaces)) {
-                        Text(snippet)
-                            .font(.fig(11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                    // Searching: the line of the transcript, summary or notes that matched, or else the person the query
+                    // names.
+                    if !meeting.title.localizedStandardContains(model.meetingQuery.trimmingCharacters(in: .whitespaces)) {
+                        if let snippet = model.searchSnippet(for: meeting.url, query: model.meetingQuery) {
+                            Text(snippet)
+                                .font(.fig(11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        } else if let snippet = model.topicSnippet(for: meeting.url, query: model.meetingQuery) {
+                            Text(snippet)
+                                .font(.fig(11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        } else if let person = model.personMatching(model.meetingQuery, in: meeting.url) {
+                            Text(L10n.f("S osobou: %@", person))
+                                .font(.fig(11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
@@ -1883,14 +1975,16 @@ struct MeetingsView: View {
         if let folder = model.folderFilter {
             items = items.filter { $0.url.deletingLastPathComponent().lastPathComponent == folder }
         }
+        if model.personFilter != nil {
+            items = items.filter { model.meetingHasFilteredPerson($0.url) }
+        }
         let query = model.meetingQuery
         guard !query.isEmpty else { return items }
-        // Name first, then the content: transcript, summary and notes (case and diacritics ignored).
+        // Name, the query as typed in the content, its topic words in any form across the meeting, then the people
+        // (speakers, Teams participants), also in Czech word forms ("Pavlíny"). See AppModel.meetingMatches.
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return items }
-        return items.filter {
-            $0.title.localizedStandardContains(q) || model.searchSnippet(for: $0.url, query: q) != nil
-        }
+        return items.filter { model.meetingMatches($0, query: q) }
     }
 
     private var groupedMeetings: [MeetingGroup] {

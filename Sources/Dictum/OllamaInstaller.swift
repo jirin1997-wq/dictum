@@ -672,7 +672,7 @@ private final class DownloadProgress: NSObject, URLSessionTaskDelegate, @uncheck
 /// The Ollama server Dictum started itself (`ollama serve` from the bundle it installed), without the Ollama app's
 /// window or menu bar item. It runs as a launchd job of its own, not as a child of Dictum: macOS would otherwise count
 /// Dictum as responsible for it, and a server listening on a port would run with Dictum's microphone, accessibility
-/// and screen recording grants. The job gets only HOME, PATH and OLLAMA_MODELS, writes its output to a log file
+/// and screen recording grants. The job gets only HOME, PATH, OLLAMA_MODELS and LLAMA_ARG_CACHE_RAM, writes its output to a log file
 /// (closing Dictum never breaks its pipe), and is stopped when Dictum quits. A server someone else started is never
 /// touched.
 @MainActor
@@ -704,7 +704,9 @@ final class OllamaServerProcess {
     /// The launchd job: the verified binary with "serve", a minimal environment, run once when loaded (it is loaded
     /// only by `start`), never restarted by launchd (Dictum starts it again when it needs it).
     nonisolated static func jobDescription(binary: URL, home: String, modelsFolder: String?, log: String) -> [String: Any] {
-        var environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+        // LLAMA_ARG_CACHE_RAM=0: no prompt cache in RAM. llama-server kept one after every request (about 320 MB each,
+        // 2.9-3.6 GB after one summary, 2026-12-10), and Dictum's requests never share a prompt that could reuse it.
+        var environment = ["HOME": home, "PATH": "/usr/bin:/bin", "LLAMA_ARG_CACHE_RAM": "0"]
         if let modelsFolder, !modelsFolder.isEmpty { environment["OLLAMA_MODELS"] = modelsFolder }
         return [
             "Label": label,

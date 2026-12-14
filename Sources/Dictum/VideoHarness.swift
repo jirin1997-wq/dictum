@@ -113,7 +113,7 @@ enum VideoHarness {
                 report["clipInvalidRangeAccepted"] = invalid.lastPathComponent
             }
             do {
-                let pdf = try library.exportPDF(id: id)
+                let pdf = try await library.exportPDF(id: id)
                 report["pdfPages"] = FileManager.default.fileExists(atPath: pdf.path) ? (PDFDocument(url: pdf)?.pageCount ?? -1) : 0
             } catch {
                 report["pdfError"] = error.localizedDescription

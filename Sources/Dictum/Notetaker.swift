@@ -610,6 +610,33 @@ final class Notetaker {
     /// The same flag, readable off the main actor, so a long model call can stop being waited for (`withDeadline`).
     private let abortSignal = AbortSignal()
     private(set) var refineAborted = false
+    /// Refine workers only: the Mac's state (memory, temperature, a call Dictum does not record), set by AppModel.
+    /// Nil: the refine never pauses (evaluation, reprocessing).
+    var loadState: (@MainActor () -> LoadGovernor.State)?
+    /// Priority of the refine pass's heavy work (reading the WAV, the speaker-in-microphone check, diarization,
+    /// Whisper). AppModel runs an automatic refine at `.background`, so it stays on the efficiency cores and gives way
+    /// to everything else; a refine the user started, the eval and the harnesses keep `.utility`.
+    var workPriority: TaskPriority = .utility
+    /// Time this refine pass has paused between units so far (`pauseForLoad`), capped at `LoadGovernor.maxRefinePause`.
+    private var refinePaused: TimeInterval = 0
+
+    /// Between two refine units: sleeps in `LoadGovernor.pauseStep` steps while a call runs, memory pressure is critical
+    /// or the Mac is hot, up to `LoadGovernor.maxRefinePause` per pass in total. Keeps every unit done so far; a recording
+    /// that starts meanwhile (`abortRefine`) ends the pause at the next step.
+    private func pauseForLoad() async {
+        guard let loadState, var reason = LoadGovernor.refinePause(loadState(), pausedSoFar: refinePaused) else { return }
+        let began = Date()
+        Diagnostics.log("přepis", "zpřesnění pozastaveno: \(reason)")
+        while !abortRefine {
+            try? await Task.sleep(nanoseconds: UInt64(LoadGovernor.pauseStep * 1_000_000_000))
+            let paused = refinePaused + Date().timeIntervalSince(began)
+            guard let still = LoadGovernor.refinePause(loadState(), pausedSoFar: paused) else { break }
+            reason = still
+        }
+        let waited = Date().timeIntervalSince(began)
+        refinePaused += waited
+        Diagnostics.log("přepis", "zpřesnění pokračuje po pauze \(Int(waited)) s (\(reason)\(refinePaused >= LoadGovernor.maxRefinePause ? ", limit pauz vyčerpán" : ""))")
+    }
 
     /// Live voice diarization of a piece, with the deadline and the back-off. Nil: skipped (back-off, a call still
     /// running) or not finished in time; `.some(nil)`: it ran and failed.
@@ -753,13 +780,14 @@ final class Notetaker {
     func refine(audio: URL, transcript: URL, title: String?, startedAt: Date, profile: VoiceProfile?, participants names: [String] = []) async -> Bool {
         participants = names
         guard !isRecording else { return false }
+        refinePaused = 0
         if abortRefine { refineAborted = true; return false }
         // Decoding a long WAV takes seconds: not on the main thread (it stalled the app after every stop).
         // Scoped, so no second reference to the channels outlives this block: one kept the system channel for the whole
         // refine, and made the microphone's silencing below copy the whole channel instead of working in place.
         var audioRead = false
         do {
-            let read = await Task.detached(priority: .utility) { try? AudioFile.read(from: audio) }.value
+            let read = await Task.detached(priority: workPriority) { try? AudioFile.read(from: audio) }.value
             if let read {
                 sessionMic = read.mic
                 sessionSystem = read.system
@@ -801,7 +829,7 @@ final class Notetaker {
         do {
             // In its own scope, so this reference does not keep the system channel alive once it is released below.
             let systemSamples = sessionSystem
-            check = await Task.detached(priority: .utility) { () -> (loud: Int, bleed: BleedGate.Analysis?) in
+            check = await Task.detached(priority: workPriority) { () -> (loud: Int, bleed: BleedGate.Analysis?) in
                 let loud = MicVoices.loudBlocks(systemSamples)
                 guard loud > 0 else { return (loud, nil) }
                 let bleed = BleedGate.analyse(mic: box.samples, system: systemSamples)
@@ -923,7 +951,7 @@ final class Notetaker {
         }
         // A recording that starts meanwhile stops the wait at once (the clustering call itself cannot be cancelled and
         // finishes in the background); no retry then, so an aborted refine never starts a second whole-channel pass.
-        var outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: .utility, attempt)
+        var outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: workPriority, attempt)
         if abortRefine { return output }
         if case .noSpeech? = outcome {
             // Not a failure: there is nobody to tell apart, and a second try would find nobody either.
@@ -932,7 +960,7 @@ final class Notetaker {
             // A failed clustering (a GPU timeout while the Mac was busy, 2026-11-30) turned the whole channel into
             // "Osoba 1" / "Ostatní" without a word in the log. One more try, and a line in the log either way.
             Diagnostics.log("mluvčí", "diarizace \(side) selhala (\(outcome?.reason ?? "časový limit")), zkouším znovu")
-            outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: .utility, attempt)
+            outcome = await Self.withDeadline(deadline, "diarizace schůzky", abort: abortSignal, priority: workPriority, attempt)
             if abortRefine { return output }
             if outcome?.result == nil {
                 Diagnostics.log("mluvčí", "diarizace \(side) selhala i podruhé (\(outcome?.reason ?? "časový limit")), mluvčí na tomto kanálu nebudou rozlišeni")
@@ -1014,8 +1042,17 @@ final class Notetaker {
         // Clusters that gave at least one line. A cluster without lines keeps no voice sample: on 2026-11-23 a
         // loudspeaker-only mic cluster was saved as "Jan Šebek" and could later be merged and learned from.
         var spoke = Set<String>()
-        for unit in Self.units(samples, turns: clustering?.turns ?? [], minRMS: minRMS) {
+        // Each Whisper call costs ~0.8 s however short the unit (the encoder always reads a 30 s window); on 2026-12-11
+        // the refine averaged 5.5 s of audio per call. Turns stay apart on both channels all the same: joining a
+        // system cluster's turns across pauses hid echoes from the cleanup, which compares line starts and whole-line
+        // text (review of 2026-12-11). The count is logged so a later change can be measured.
+        let units = Self.units(samples, turns: clustering?.turns ?? [], minRMS: minRMS)
+        Diagnostics.log("přepis", "zpřesnění \(source == .mic ? "mikrofon" : "systém"): úseků \(units.count)")
+        for unit in units {
             // A recording started: every further piece (a voice check is a whole diarizer call) waits for the next run.
+            if abortRefine { break }
+            // A call, critical memory pressure or a hot Mac: wait here, between two units and outside every timed call.
+            await pauseForLoad()
             if abortRefine { break }
             let slice = Array(samples[unit.start..<unit.end])
             guard slice.count >= minSamples, Self.audible(slice, minRMS: minRMS) else { continue }
@@ -1200,6 +1237,8 @@ final class Notetaker {
 
     /// Voice embedding of a short stretch of audio (its dominant speaker), or nil when none is found.
     private func voice(of samples: [Float]) async -> [Float]? {
+        let began = Date()
+        defer { Perf.voiceChecked(seconds: Date().timeIntervalSince(began)) }
         guard let result = try? await diarizer.diarize(samples),
               let dominant = result.seconds.max(by: { $0.value < $1.value }) else { return nil }
         return result.embeddings[dominant.key]
@@ -1222,7 +1261,10 @@ final class Notetaker {
         let flight = liveTranscribeFlight
         let owned = isRecording && flight.begin()
         // The refine pass is background work; live pieces keep the default priority (they must keep up with the call).
-        let transcribed = await Self.withDeadline(60, "přepis úseku", priority: isRecording ? nil : .utility, { [meetingLanguage] in
+        // A refine unit gets 120 s: at background priority a unit may wait for the efficiency cores, and a unit past
+        // its deadline loses its text.
+        let transcribed = await Self.withDeadline(isRecording ? 60 : 120, "přepis úseku",
+                                                  priority: isRecording ? nil : workPriority, { [meetingLanguage] in
             defer { if owned { flight.end() } }
             return try? await transcriber.transcribeSmart(samples, prompt: false, meetingLanguage: meetingLanguage)
         })

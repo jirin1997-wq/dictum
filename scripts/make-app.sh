@@ -7,8 +7,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR=/Library/Developer/CommandLineTools
 
-swift build -c debug
-BIN_DIR="$(swift build -c debug --show-bin-path)"
+# Release (-O) by default: a debug build runs the Swift parts of WhisperKit, FluidAudio and Dictum's own audio loops
+# unoptimized, many times slower, and that showed as long high-CPU stretches after every meeting.
+# DICTUM_BUILD_CONFIG=debug builds the quick unoptimized variant for development.
+CONFIG="${DICTUM_BUILD_CONFIG:-release}"
+swift build -c "$CONFIG"
+BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 
 APP="build/Dictum.app"
 rm -rf "$APP"

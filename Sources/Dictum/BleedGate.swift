@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// Loudspeaker bleed: with speakers instead of headphones the microphone hears the other side of the call a
@@ -53,13 +54,17 @@ enum BleedGate {
     /// Log RMS per frame (floor 1e-4, about −80 dBFS).
     static func envelope(_ samples: ArraySlice<Float>, frame: Int) -> [Float] {
         let count = samples.count / frame
+        guard count > 0 else { return [] }
         var out = [Float](repeating: 0, count: count)
-        var index = samples.startIndex
-        for i in 0..<count {
-            var sum: Float = 0
-            for j in index..<(index + frame) { sum += samples[j] * samples[j] }
-            out[i] = Foundation.log((sum / Float(frame)).squareRoot() + 1e-4)
-            index += frame
+        // vDSP instead of scalar loops: this runs over whole meetings, several times per sample (21 s for a 26 min
+        // meeting on 2026-12-11).
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for i in 0..<count {
+                var meanSquare: Float = 0
+                vDSP_measqv(base + i * frame, 1, &meanSquare, vDSP_Length(frame))
+                out[i] = Foundation.log(meanSquare.squareRoot() + 1e-4)
+            }
         }
         return out
     }
@@ -68,19 +73,27 @@ enum BleedGate {
     static func pearson(_ a: ArraySlice<Float>, _ b: ArraySlice<Float>) -> Float {
         let n = min(a.count, b.count)
         guard n >= 10 else { return -1 }
-        var meanA: Float = 0, meanB: Float = 0
-        for k in 0..<n {
-            meanA += a[a.startIndex + k]
-            meanB += b[b.startIndex + k]
-        }
-        meanA /= Float(n)
-        meanB /= Float(n)
+        // Centred copies on the stack, then vDSP sums: the same arithmetic as a two-pass loop, so a flat series
+        // still reads aa ≈ 0 (a one-pass sum-of-squares formula would not, through cancellation).
         var ab: Float = 0, aa: Float = 0, bb: Float = 0
-        for k in 0..<n {
-            let x = a[a.startIndex + k] - meanA, y = b[b.startIndex + k] - meanB
-            ab += x * y
-            aa += x * x
-            bb += y * y
+        let length = vDSP_Length(n)
+        a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                guard let a0 = pa.baseAddress, let b0 = pb.baseAddress else { return }
+                withUnsafeTemporaryAllocation(of: Float.self, capacity: 2 * n) { scratch in
+                    guard let x = scratch.baseAddress else { return }
+                    let y = x + n
+                    var meanA: Float = 0, meanB: Float = 0
+                    vDSP_meanv(a0, 1, &meanA, length)
+                    vDSP_meanv(b0, 1, &meanB, length)
+                    var negA = -meanA, negB = -meanB
+                    vDSP_vsadd(a0, 1, &negA, x, 1, length)
+                    vDSP_vsadd(b0, 1, &negB, y, 1, length)
+                    vDSP_dotpr(x, 1, y, 1, &ab, length)
+                    vDSP_svesq(x, 1, &aa, length)
+                    vDSP_svesq(y, 1, &bb, length)
+                }
+            }
         }
         guard aa > 1e-4, bb > 1e-4 else { return -1 }
         return ab / (aa * bb).squareRoot()
@@ -88,9 +101,12 @@ enum BleedGate {
 
     static func decibels(_ samples: ArraySlice<Float>) -> Float {
         guard !samples.isEmpty else { return -120 }
-        var sum: Float = 0
-        for sample in samples { sum += sample * sample }
-        return 20 * Foundation.log10((sum / Float(samples.count)).squareRoot() + 1e-6)
+        var meanSquare: Float = 0
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            vDSP_measqv(base, 1, &meanSquare, vDSP_Length(buffer.count))
+        }
+        return 20 * Foundation.log10(meanSquare.squareRoot() + 1e-6)
     }
 
     /// Where the system channel sits against the mic, every 30 s (20 s windows, 100 ms envelopes, ±40 s).

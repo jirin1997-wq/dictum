@@ -113,8 +113,13 @@ enum MeetingSummarizer {
     /// The model a summary of `subject` may use when `available` is the app's choice. A video never goes to Claude:
     /// the "Videa" switch promises that everything stays on this Mac, so a video uses Ollama, else Apple's on-device
     /// model or the rules.
-    static func provider(for subject: Subject, available: LanguageModel.Provider?) -> LanguageModel.Provider? {
-        subject == .video && available == .claude ? nil : available
+    /// An Ollama cloud model counts as off the Mac too (see `OllamaConnector.isCloudModel`).
+    static func provider(for subject: Subject, available: LanguageModel.Provider?,
+                         ollamaModel: String = OllamaConnector.model) -> LanguageModel.Provider? {
+        guard subject == .video else { return available }
+        if available == .claude { return nil }
+        if available == .ollama, OllamaConnector.isCloudModel(ollamaModel) { return nil }
+        return available
     }
 
     /// `pause` runs before every model request (videos: waits while a recording or dictation runs).

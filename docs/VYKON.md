@@ -2,7 +2,7 @@
 
 Dictum jednou za minutu zapíše do `~/Library/Application Support/Dictum/diagnostics.log` řádek `[výkon]`,
 pokud právě nahrává, zpřesňuje přepis, dělá souhrn, diktuje nebo běží hromadná úprava schůzek.
-Když nic z toho neběží, zapíše ho jen tehdy, když proces za minutu spotřeboval aspoň 80 % jednoho jádra.
+Když nic z toho neběží, zapíše ho jen tehdy, když proces za minutu spotřeboval aspoň 5 % jednoho jádra.
 
 Příklad:
 
@@ -70,6 +70,17 @@ a aplikace v 16:11 spadla.
 - Kontrola „reproduktory v mikrofonu“ (`BleedGate.analyse`) a test tichého systémového zvuku běží při zpřesnění
   mimo hlavní vlákno.
 - Hledání ozvěny v přepisu (běží při každém zápisu, tj. každých 6 s) už nestaví množiny slov O(n²).
+- Aplikace se instaluje jako release build (`scripts/make-app.sh`, od 2026-12-11). Do té doby to byl debug build bez
+  optimalizací, takže Swift části WhisperKitu, FluidAudia (diarizace) a vlastní zvukové smyčky běžely mnohonásobně
+  pomaleji. Debug jen pro vývoj: `DICTUM_BUILD_CONFIG=debug scripts/make-app.sh`.
+- Automatické zpřesnění a souhrn čekají, dokud je tlak na paměť aspoň 2 minuty normální (`LoadGovernor.calmNeeded`),
+  nejvýš 30 minut. Dřív je pustilo první minutové „normální“ čtení.
+- Automatické zpřesnění běží s prioritou `.background` (úsporná jádra, I/O se brzdí). Zpřesnění spuštěné ručně
+  zůstává na `.utility`.
+- Každé volání Whisperu při zpřesnění stojí asi 0,8 s bez ohledu na délku úseku. Počet úseků je v logu jako
+  `[přepis] zpřesnění systém: úseků N`. Spojování tahů přes pauzy zatím ne: zhoršilo by mazání ozvěny.
+- Videa čekají i na zpřesnění a souhrn schůzky, ne jen na nahrávání a diktát.
+- `BleedGate` počítá hladiny a korelace přes Accelerate (vDSP).
 
 ## Tři další opatření podle toho, co ukážou řádky `[výkon]`
 

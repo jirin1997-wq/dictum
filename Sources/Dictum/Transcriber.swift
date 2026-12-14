@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 import WhisperKit
 
@@ -43,6 +44,25 @@ actor Transcriber {
             }
         }
         throw lastError ?? NSError(domain: "Dictum", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.t("Načtení modelu selhalo")])
+    }
+
+    /// The loaded model and where its parts run, for the "[model]" log line; nil before it is loaded.
+    func loadedDescription() -> String? {
+        guard let pipe else { return nil }
+        let compute = pipe.modelCompute
+        return "model=\(modelName) mel=\(Self.computeLabel(compute.melCompute)) "
+            + "enkodér=\(Self.computeLabel(compute.audioEncoderCompute)) dekodér=\(Self.computeLabel(compute.textDecoderCompute))"
+    }
+
+    /// Short name of Core ML compute units for the log. Pure, for the self-test.
+    static func computeLabel(_ units: MLComputeUnits) -> String {
+        switch units {
+        case .cpuOnly: return "CPU"
+        case .cpuAndGPU: return "CPU+GPU"
+        case .cpuAndNeuralEngine: return "CPU+ANE"
+        case .all: return "vše"
+        @unknown default: return "?"
+        }
     }
 
     /// Where WhisperKit.download keeps `variant` (~/Documents/huggingface/models/argmaxinc/whisperkit-coreml/<variant>),
@@ -214,6 +234,9 @@ actor Transcriber {
             firstTokenLogProbThreshold: nil,
             noSpeechThreshold: 0.6
         )
+        // At most as many tokens as the clip can hold: a 0.3 s silent dictation decoded 224 tokens of a looping name, times
+        // the fallbacks, for 12-17 s (2026-12-09). Speech stays far below 15 tokens a second.
+        options.sampleLength = Self.sampleLength(seconds: Double(samples.count) / 16_000, limit: options.sampleLength)
         // Learned vocabulary as a decoder prompt: names and jargon the user says often.
         let words = prompt && ProcessInfo.processInfo.environment["DICTUM_EVAL_NO_PROMPT"] == nil ? LearnedVocabulary.promptWords() : []
         if !words.isEmpty, let tokenizer = pipe.tokenizer {
@@ -232,6 +255,12 @@ actor Transcriber {
             )
         }
         return (segments: segments, language: results.first?.language)
+    }
+
+    /// Most tokens Whisper may sample for a clip of `seconds`: 24 plus 15 a second, never above `limit` (WhisperKit's
+    /// 224 per 30 s window). Pure, for the self-test.
+    static func sampleLength(seconds: Double, limit: Int) -> Int {
+        min(limit, 24 + Int(max(0, seconds) * 15))
     }
 
     /// Evaluation tool: decodes the same audio with several option sets, to find which setting loses text.

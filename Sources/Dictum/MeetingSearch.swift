@@ -54,6 +54,36 @@ enum MeetingSearch {
             .filter { seen.insert($0).inserted }
     }
 
+    /// Starts of words that ask about meetings in general ("schůzka", "téma", "co jsme řešili", "kdo mluvil"): every
+    /// meeting has them, so they say nothing about which one is meant.
+    static let genericPrefixes = ["schuz", "meeti", "porad", "tema", "resil", "probi", "bavil", "mluvi", "rikal",
+                                  "rekl", "zmin", "domlu", "dohod"]
+
+    /// `stems` without the words about meetings in general; all of them when nothing else is left
+    /// ("schůzky o kampani" → "kampa").
+    static func topicStems(_ query: String) -> [String] {
+        let all = stems(query)
+        let topic = all.filter { stem in !genericPrefixes.contains { stem.hasPrefix($0) } }
+        return topic.isEmpty ? all : topic
+    }
+
+    /// Every start of 2 to 5 letters of the words of `text`, so `stems` are looked up without scanning the words
+    /// ("kampaněmi" gives "ka", "kam", "kamp", "kampa").
+    static func wordStarts(_ text: String) -> Set<String> {
+        var starts = Set<String>()
+        for word in words(text) {
+            for length in 2...min(5, max(2, word.count)) where word.count >= length {
+                starts.insert(String(word.prefix(length)))
+            }
+        }
+        return starts
+    }
+
+    /// How many of the stems a meeting's word starts contain.
+    static func covered(_ stems: [String], in starts: Set<String>) -> Int {
+        stems.filter { starts.contains($0) }.count
+    }
+
     /// Lower case, no diacritics, split on everything that is not a letter or digit.
     static func words(_ text: String) -> [String] {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "cs_CZ"))

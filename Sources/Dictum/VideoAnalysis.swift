@@ -24,6 +24,9 @@ enum VideoAnalysis {
     static let differentBits = 24
     /// More new screens than this per minute (in a video over two minutes) means a screen recording, not slides.
     static let screenRecordingPerMinute: Double = 3
+    /// Most still screens saved of one video; more are thinned evenly over its length (a three-hour screen recording
+    /// can have hundreds, each a full-resolution grab with OCR and a PDF page).
+    static let maximumSlides = 150
 
     struct SlidePick: Equatable {
         /// Index of the sample to grab (the last still one of its run: builds and animations are finished there).
@@ -123,6 +126,21 @@ enum VideoAnalysis {
         return picks
     }
 
+    /// At most `limit` picks spread over the video: its span from the first to the last pick in `limit` equal
+    /// slots, the first pick of each slot kept (as the reference script's max_frames does).
+    static func thinned(_ picks: [SlidePick], times: [Double], limit: Int) -> [SlidePick] {
+        guard limit > 0, picks.count > limit, let first = picks.first, let last = picks.last,
+              times.indices.contains(first.start), times.indices.contains(last.start) else { return picks }
+        let t0 = times[first.start], span = times[last.start] - t0
+        guard span > 0 else { return Array(picks.prefix(limit)) }
+        var used = Set<Int>()
+        return picks.filter { pick in
+            let t = times.indices.contains(pick.start) ? times[pick.start] : t0
+            let slot = min(limit - 1, max(0, Int((t - t0) / span * Double(limit))))
+            return used.insert(slot).inserted
+        }
+    }
+
     /// Slides of a talk, a screen recording (many new screens a minute in a video over two minutes), or neither
     /// (fewer than two still screens).
     static func kind(newScreens: Int, duration: Double) -> VideoRecord.Kind {
@@ -150,7 +168,9 @@ enum VideoAnalysis {
         let work = Task.detached(priority: .utility) { () async throws -> (frames: [[UInt8]], times: [Double]) in
             let reader = try AVAssetReader(asset: asset)
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                // Video range, as YouTube's H.264 is: the luma stays 16-235 like the reference script's ffmpeg gray
+                // frames, so `stillThreshold` means the same (full range stretched every difference by 16 %).
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             ])
             output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { throw AnalysisError.unreadable }
@@ -245,6 +265,25 @@ enum VideoAnalysis {
         return try await generator.image(at: time).image
     }
 
+    /// Exact frames of one video for many grabs: one asset and one generator instead of one per frame.
+    final class Grabber: @unchecked Sendable {
+        private let generator: AVAssetImageGenerator
+        private let duration: Double
+
+        init(video: URL) async throws {
+            let asset = AVURLAsset(url: video)
+            duration = try await asset.load(.duration).seconds
+            generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        }
+
+        func image(at t: Double) async throws -> CGImage {
+            try await generator.image(at: CMTime(seconds: clamped(t, duration: duration), preferredTimescale: 600)).image
+        }
+    }
+
     static func writeJPEG(_ image: CGImage, to url: URL, quality: Double = 0.9) throws {
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw AnalysisError.writeFailed
@@ -253,15 +292,35 @@ enum VideoAnalysis {
         guard CGImageDestinationFinalize(destination) else { throw AnalysisError.writeFailed }
     }
 
-    /// Text on an image (Vision, accurate, Czech and English where this macOS supports them), line by line.
-    static func recognizeText(in image: CGImage) async -> String {
+    /// Vision's languages for slides of a video spoken in `language` (a two-letter code): that language and English;
+    /// Czech and English when the language is unknown.
+    static func ocrLanguages(for language: String?) -> [String] {
+        let vision = ["cs": "cs-CZ", "sk": "sk-SK", "en": "en-US", "de": "de-DE", "fr": "fr-FR", "es": "es-ES", "it": "it-IT",
+                      "pt": "pt-BR", "pl": "pl-PL", "nl": "nl-NL", "uk": "uk-UA", "ru": "ru-RU", "sv": "sv-SE", "da": "da-DK",
+                      "no": "no-NO", "nb": "nb-NO", "tr": "tr-TR", "id": "id-ID", "vi": "vi-VT", "th": "th-TH", "ar": "ar-SA",
+                      "zh": "zh-Hans", "ja": "ja-JP", "ko": "ko-KR"]
+        guard let language, let code = vision[language.lowercased()] else { return ["cs-CZ", "en-US"] }
+        return code == "en-US" ? ["en-US"] : [code, "en-US"]
+    }
+
+    /// What to ask Vision for: the wanted languages it supports, and whether English correction may run. When the
+    /// video's own language is not supported, Vision detects the language itself and nothing is "corrected" into
+    /// English (a Czech slide read with English correction loses its diacritics).
+    static func ocrSettings(wanted: [String], supported: [String]) -> (languages: [String], correction: Bool, detect: Bool) {
+        let languages = wanted.filter { supported.contains($0) }
+        let missing = wanted.contains { !$0.hasPrefix("en") && !supported.contains($0) }
+        return (languages, !missing, missing)
+    }
+
+    /// Text on an image (Vision, accurate, in `languages` where this macOS supports them), line by line.
+    static func recognizeText(in image: CGImage, languages: [String] = ocrLanguages(for: nil)) async -> String {
         await Task.detached(priority: .utility) { () -> String in
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let supported = (try? request.supportedRecognitionLanguages()) ?? []
-            let wanted = ["cs-CZ", "en-US"].filter { supported.contains($0) }
-            if !wanted.isEmpty { request.recognitionLanguages = wanted }
+            let settings = ocrSettings(wanted: languages, supported: (try? request.supportedRecognitionLanguages()) ?? [])
+            request.usesLanguageCorrection = settings.correction
+            request.automaticallyDetectsLanguage = settings.detect
+            if !settings.languages.isEmpty { request.recognitionLanguages = settings.languages }
             let handler = VNImageRequestHandler(cgImage: image, options: [:])
             guard (try? handler.perform([request])) != nil else { return "" }
             let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
@@ -269,18 +328,34 @@ enum VideoAnalysis {
         }.value
     }
 
-    /// One page per image, in order. Removes the PDF when there are no images.
+    /// One page per image, in order, each page the image's size. Removes the PDF when there are no images. The pages
+    /// are drawn one at a time straight into the file (a JPEG goes in still compressed), so a few hundred
+    /// full-resolution slides never sit in memory together; the file replaces the old one only when complete.
     static func writePDF(images: [URL], to url: URL) throws {
         guard !images.isEmpty else {
             try? FileManager.default.removeItem(at: url)
             return
         }
-        let document = PDFDocument()
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent)-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        var firstBox = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        guard let context = CGContext(temporary as CFURL, mediaBox: &firstBox, nil) else { throw AnalysisError.writeFailed }
+        var pages = 0
         for image in images {
-            guard let picture = NSImage(contentsOf: image), let page = PDFPage(image: picture) else { continue }
-            document.insert(page, at: document.pageCount)
+            autoreleasepool {
+                guard let source = CGImageSourceCreateWithURL(image as CFURL, nil),
+                      let picture = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+                var box = CGRect(x: 0, y: 0, width: picture.width, height: picture.height)
+                context.beginPage(mediaBox: &box)
+                context.draw(picture, in: box)
+                context.endPage()
+                pages += 1
+            }
         }
-        guard document.pageCount > 0, document.write(to: url) else { throw AnalysisError.writeFailed }
+        context.closePDF()
+        guard pages > 0 else { throw AnalysisError.writeFailed }
+        // rename(2) swaps the file in one step, so a failed or concurrent write never leaves the video without a PDF.
+        guard rename(temporary.path, url.path) == 0 else { throw AnalysisError.writeFailed }
     }
 
     // MARK: Player and clips

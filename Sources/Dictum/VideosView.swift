@@ -40,6 +40,8 @@ final class VideosViewState: ObservableObject {
     @Published var dropTargeted = false
     /// Bumped when files of the open video change (a snapshot or clip saved), so the detail reloads.
     @Published var revision = 0
+    /// The transcript scrolls along with the line being played.
+    @Published var followPlayback = true
 
     static func key(_ id: String, _ action: String) -> String { id + ":" + action }
 
@@ -145,6 +147,7 @@ final class VideoPlayback: ObservableObject {
         }
         let id = videoID
         loading?.cancel()
+        failure = nil
         loading = Task { [weak self] in
             do {
                 let composition = try await VideoAnalysis.composition(video: VideoStore.videoURL(folder),
@@ -155,7 +158,9 @@ final class VideoPlayback: ObservableObject {
                 if let t { self.seek(t) }
                 self.player.play()
             } catch {
-                self?.failure = error.localizedDescription
+                // A load of a video no longer open (or cancelled) says nothing about the one shown now.
+                guard let self, !Task.isCancelled, id == self.videoID, !VideoTools.isCancellation(error) else { return }
+                self.failure = error.localizedDescription
             }
         }
     }
@@ -178,7 +183,12 @@ final class VideoPlayback: ObservableObject {
 /// Small cached thumbnails of the saved images (full-size slides are large).
 @MainActor
 enum VideoImages {
-    private static let cache = NSCache<NSString, NSImage>()
+    /// About 96 MB of decoded thumbnails at most; NSCache alone keeps everything until the system runs short.
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 96 << 20
+        return cache
+    }()
 
     static func image(_ url: URL, maxPixel: Int) -> NSImage? {
         let key = "\(url.path)#\(maxPixel)" as NSString
@@ -188,7 +198,7 @@ enum VideoImages {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
         let result = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-        cache.setObject(result, forKey: key)
+        cache.setObject(result, forKey: key, cost: image.width * image.height * 4)
         return result
     }
 }
@@ -234,7 +244,7 @@ struct VideosView: View {
             Button(L10n.t("Přesunout do Koše"), role: .destructive) { delete(record.id) }
             Button(L10n.t("Zrušit"), role: .cancel) { state.pendingDelete = nil }
         } message: { record in
-            Text(L10n.f("„%@“: video, přepis, slidy, snímky i výstřižky se přesunou do Koše.", record.title))
+            Text(L10n.f("„%@“: video, přepis, slidy, snímky i výstřižky se přesunou do Koše.", record.displayTitle))
         }
     }
 
@@ -287,6 +297,10 @@ struct VideosView: View {
         .onDrop(of: [.url, .plainText], isTargeted: $state.dropTargeted) { providers in
             handleDrop(providers)
         }
+        // Delete key (⌘⌫ in the Edit menu) asks to delete the open video, like the menu item.
+        .onDeleteCommand {
+            if let id = state.selectedID, library.record(id) != nil { state.pendingDelete = id }
+        }
     }
 
     private var linkField: some View {
@@ -294,7 +308,11 @@ struct VideosView: View {
             HStack(spacing: 8) {
                 TextField(L10n.t("Odkaz na YouTube video"), text: $state.link)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { add(state.link) }
+                    .onSubmit {
+                        if !state.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { add(state.link) }
+                    }
+                    // The message was about the text before the edit.
+                    .onChange(of: state.link) { _, _ in state.linkError = nil }
                 Button(L10n.t("Přidat")) { add(state.link) }
                     .buttonStyle(PaletteButtonStyle(prominent: true))
                     .disabled(state.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -363,16 +381,20 @@ struct VideosView: View {
                     .frame(width: 72, height: 41)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(record.title)
+                    Text(record.displayTitle)
                         .font(.fig(13, selected ? .semibold : .medium))
                         .foregroundStyle(selected ? Theme.accentDeep : .primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text([record.channel, record.duration > 0 ? VideoTime.clock(record.duration) : nil]
-                        .compactMap { $0 }.joined(separator: " · "))
-                        .font(.fig(11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    let details = [record.channel, record.duration > 0 ? VideoTime.clock(record.duration) : nil]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    // No metadata yet: no empty line under the title.
+                    if !details.isEmpty {
+                        Text(details)
+                            .font(.fig(11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     if record.status != .done {
                         statusChip(record)
                     }
@@ -391,26 +413,7 @@ struct VideosView: View {
         .onHover { inside in
             if inside { state.hoveredID = record.id } else if state.hoveredID == record.id { state.hoveredID = nil }
         }
-        .contextMenu { actions(record) }
-    }
-
-    @ViewBuilder
-    private func actions(_ record: VideoRecord) -> some View {
-        Button(L10n.t("Otevřít na YouTube")) {
-            // Rebuilt from the validated id, never the URL stored in video.json.
-            if YouTubeLink.isValidID(record.id), let url = URL(string: YouTubeLink(id: record.id).url) { NSWorkspace.shared.open(url) }
-        }
-        Button(L10n.t("Zobrazit ve Finderu")) {
-            if let folder = library.folder(record.id) { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-        }
-        if record.status == .failed {
-            Button(L10n.t("Zkusit znovu")) { library.retry(id: record.id) }
-        }
-        if record.status.isActive {
-            Button(L10n.t("Zastavit zpracování")) { library.cancel(id: record.id) }
-        }
-        Divider()
-        Button(L10n.t("Smazat video…"), role: .destructive) { state.pendingDelete = record.id }
+        .contextMenu { VideoActions(record: record, library: library, state: state) }
     }
 
     @ViewBuilder
@@ -422,20 +425,22 @@ struct VideosView: View {
         } else {
             ZStack {
                 Color.primary.opacity(0.06)
-                Image(systemName: record.status == .failed ? "exclamationmark.triangle" : "play.rectangle")
+                Image(systemName: record.status == .failed ? "exclamationmark.triangle"
+                      : record.status == .stopped ? "pause.rectangle" : "play.rectangle")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
             }
         }
     }
 
-    /// "Stahuji 42 %", "Přepisuji 3/12 · čeká na konec nahrávání", "Selhalo".
+    /// "Stahuji 42 %", "Přepisuji 3/12 · čeká na schůzku", "Selhalo".
     private func statusChip(_ record: VideoRecord) -> some View {
         let progress = library.progress[record.id]
         var text = record.status.label
         if let fraction = progress?.fraction, record.status.isActive { text += " \(Int(fraction * 100)) %" }
-        if progress?.waitingForRecording == true { text += " · " + L10n.t("čeká na konec nahrávání") }
-        let failed = record.status == .failed
+        if progress?.waitingForRecording == true { text += " · " + L10n.t("čeká na schůzku") }
+        // Failed in red; stopped by the user in gray (not an error); working in the accent.
+        let color: Color = record.status == .failed ? Theme.red : (record.status == .stopped ? .secondary : Theme.accentDeep)
         return HStack(spacing: 5) {
             if record.status.isActive && record.status != .queued {
                 ProgressView().controlSize(.mini)
@@ -444,10 +449,10 @@ struct VideosView: View {
                 .font(.fig(10, .semibold))
                 .lineLimit(1)
         }
-        .foregroundStyle(failed ? Theme.red : Theme.accentDeep)
+        .foregroundStyle(color)
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
-        .background(Capsule().fill((failed ? Theme.red : Theme.accentDeep).opacity(0.12)))
+        .background(Capsule().fill(color.opacity(0.12)))
     }
 
     // MARK: Right column
@@ -478,7 +483,8 @@ struct VideosView: View {
 
     private func add(_ text: String) {
         do {
-            let id = try library.add(url: text)
+            // Pasted or dropped with words around it ("Koukni: https://youtu.be/…"): the link alone.
+            let id = try library.add(url: YouTubeLink.extract(text))
             state.link = ""
             state.linkError = nil
             state.select(id)
@@ -517,9 +523,42 @@ struct VideosView: View {
                 try await library.delete(id: id)
                 if state.selectedID == id { state.select(library.videos.first?.id) }
             } catch {
+                // Still there and still open: its page comes back (it was cleared for the delete).
+                if state.selectedID == id, let record = library.record(id), let folder = library.folder(id) {
+                    VideoPlayback.shared.show(id)
+                    store.load(record, folder: folder)
+                }
                 state.notice = .init(text: L10n.f("Video se nepodařilo smazat: %@", error.localizedDescription), isError: true)
             }
         }
+    }
+}
+
+/// What can be done with one video: in its row's context menu and in the "…" menu of its page.
+private struct VideoActions: View {
+    let record: VideoRecord
+    @ObservedObject var library: VideoLibrary
+    @ObservedObject var state: VideosViewState
+
+    var body: some View {
+        Button(L10n.t("Otevřít na YouTube")) {
+            // Rebuilt from the validated id, never the URL stored in video.json.
+            if YouTubeLink.isValidID(record.id), let url = URL(string: YouTubeLink(id: record.id).url) { NSWorkspace.shared.open(url) }
+        }
+        Button(L10n.t("Zobrazit ve Finderu")) {
+            if let folder = library.folder(record.id) { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+        }
+        if record.status == .failed {
+            Button(L10n.t("Zkusit znovu")) { library.retry(id: record.id) }
+        }
+        if record.status == .stopped {
+            Button(L10n.t("Pokračovat")) { library.retry(id: record.id) }
+        }
+        if record.status.isActive {
+            Button(L10n.t("Zastavit zpracování")) { library.cancel(id: record.id) }
+        }
+        Divider()
+        Button(L10n.t("Smazat video…"), role: .destructive) { state.pendingDelete = record.id }
     }
 }
 
@@ -579,15 +618,31 @@ private struct VideoDetail: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(record.title)
-                .font(.fig(22, .semibold))
-                .lineLimit(2)
-                .textSelection(.enabled)
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(record.displayTitle)
+                    .font(.fig(22, .semibold))
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                // The row's context menu, for whoever does not right-click.
+                Menu {
+                    VideoActions(record: record, library: library, state: state)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n.t("Další akce"))
+                .accessibilityLabel(L10n.t("Další akce"))
+            }
             HStack(spacing: 8) {
-                Text(subtitle)
-                    .font(.fig(12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 if record.status != .done {
                     statusLine
                 }
@@ -601,8 +656,11 @@ private struct VideoDetail: View {
                         .lineLimit(3)
                         .textSelection(.enabled)
                     Spacer(minLength: 0)
-                    Button(L10n.t("Zkusit znovu")) { library.retry(id: record.id) }
-                        .buttonStyle(PaletteButtonStyle(prominent: true))
+                    // Trying again cannot open a private or blocked video (the row's menu still offers it).
+                    if record.errorIsPermanent != true {
+                        Button(L10n.t("Zkusit znovu")) { library.retry(id: record.id) }
+                            .buttonStyle(PaletteButtonStyle(prominent: true))
+                    }
                 }
                 .padding(10)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.08)))
@@ -636,16 +694,21 @@ private struct VideoDetail: View {
         let progress = library.progress[record.id]
         var text = record.status.label
         if let fraction = progress?.fraction, record.status.isActive { text += " \(Int(fraction * 100)) %" }
-        if progress?.waitingForRecording == true { text += " · " + L10n.t("čeká na konec nahrávání") }
+        if progress?.waitingForRecording == true { text += " · " + L10n.t("čeká na schůzku") }
         return HStack(spacing: 8) {
             if record.status.isActive {
                 ProgressView().controlSize(.mini)
             }
             Text(text)
                 .font(.fig(11, .semibold))
-                .foregroundStyle(record.status == .failed ? Theme.red : Theme.accentDeep)
+                .foregroundStyle(record.status == .failed ? Theme.red : (record.status == .stopped ? .secondary : Theme.accentDeep))
             if record.status.isActive {
                 Button(L10n.t("Zastavit")) { library.cancel(id: record.id) }
+                    .buttonStyle(.borderless)
+                    .font(.fig(11, .medium))
+            }
+            if record.status == .stopped {
+                Button(L10n.t("Pokračovat")) { library.retry(id: record.id) }
                     .buttonStyle(.borderless)
                     .font(.fig(11, .medium))
             }
@@ -665,7 +728,8 @@ private struct VideoDetail: View {
             Text(notice.text)
                 .font(.fig(12))
                 .foregroundStyle(notice.isError ? Theme.red : .secondary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             if let file = notice.file {
                 Button(L10n.t("Zobrazit ve Finderu")) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                     .buttonStyle(.borderless)
@@ -733,7 +797,7 @@ private struct VideoDetail: View {
                         summaryButton(L10n.t("Znovu shrnout"), prominent: false)
                     }
                 }
-            } else if record.status.isActive {
+            } else if record.status.isActive || record.status == .stopped {
                 placeholder(L10n.t("Shrnutí se napíše, až bude video zpracované."))
             } else {
                 VStack(alignment: .leading, spacing: 12) {
@@ -795,7 +859,24 @@ private struct VideoDetail: View {
     @ViewBuilder
     private func slidesTab(_ detail: VideoDetailStore.Detail?) -> some View {
         let slides = detail?.slides ?? []
-        if slides.isEmpty {
+        if slides.isEmpty, let error = record.analysisError, !record.status.isActive {
+            // The search failed; the rest of the video is done. A retry runs only the search.
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.red)
+                    Text(L10n.f("Slidy se nepodařilo najít: %@", error))
+                        .font(.fig(12))
+                        .foregroundStyle(Theme.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if detail?.hasVideo == true {
+                    Button(L10n.t("Znovu hledat slidy")) { library.retry(id: record.id) }
+                        .buttonStyle(PaletteButtonStyle(prominent: true))
+                        .fixedSize()
+                }
+            }
+        } else if slides.isEmpty {
             placeholder(record.status.isActive
                         ? L10n.t("Slidy se hledají, až se video stáhne.")
                         : L10n.t("Ve videu nejsou nehybné obrazovky (slidy)."))
@@ -901,16 +982,22 @@ private struct VideoDetail: View {
         }
     }
 
+    /// Written off the main thread; the button is off and the spinner shows meanwhile.
     private func exportPDF() {
-        let key = VideosViewState.key(record.id, "pdf")
+        let id = record.id
+        let key = VideosViewState.key(id, "pdf")
         state.working.insert(key)
-        defer { state.working.remove(key) }
-        do {
-            let url = try library.exportPDF(id: record.id)
-            state.notice = .init(text: L10n.f("PDF uloženo: %@", url.lastPathComponent), isError: false, file: url)
-            NSWorkspace.shared.open(url)
-        } catch {
-            state.notice = .init(text: L10n.f("PDF se nepodařilo uložit: %@", error.localizedDescription), isError: true)
+        Task {
+            defer { state.working.remove(key) }
+            do {
+                let url = try await library.exportPDF(id: id)
+                guard state.selectedID == id else { return }
+                state.notice = .init(text: L10n.f("PDF uloženo: %@", url.lastPathComponent), isError: false, file: url)
+                NSWorkspace.shared.open(url)
+            } catch {
+                guard state.selectedID == id else { return }
+                state.notice = .init(text: L10n.f("PDF se nepodařilo uložit: %@", error.localizedDescription), isError: true)
+            }
         }
     }
 
@@ -1133,7 +1220,17 @@ private struct VideoActionRow: View {
         .accessibilityLabel(L10n.t("Uložit výstřižek"))
         .buttonStyle(PaletteButtonStyle(prominent: true))
         .fixedSize()
-        .disabled(!hasVideo || state.clipStart == nil || state.clipEnd == nil || state.isWorking(record.id, "clip"))
+        .disabled(!hasVideo || state.clipStart == nil || state.clipEnd == nil || clipProblem != nil
+                  || state.isWorking(record.id, "clip"))
+    }
+
+    /// What is wrong with the marked range (too long, end before start), before the save is clicked.
+    private var clipProblem: String? {
+        guard let start = state.clipStart, let end = state.clipEnd else { return nil }
+        if case .failure(let problem) = ClipRange.validate(start: start, end: end, duration: record.duration) {
+            return problem.localizedDescription
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -1141,10 +1238,17 @@ private struct VideoActionRow: View {
         if let start = state.clipStart {
             Text(VideoDetail.clipLabel(start: start, end: state.clipEnd))
                 .font(.fig(12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(clipProblem == nil ? Color.secondary : Theme.red)
                 .lineLimit(1)
                 .monospacedDigit()
                 .fixedSize()
+                .help(clipProblem ?? "")
+            if let clipProblem {
+                Text(clipProblem)
+                    .font(.fig(12))
+                    .foregroundStyle(Theme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         if state.isWorking(record.id) {
             ProgressView().controlSize(.small)
@@ -1294,18 +1398,39 @@ private struct VideoTranscriptList: View {
         return detail.starts.lastIndex { start in start.map { $0 <= t } ?? false }
     }
 
+    @ObservedObject private var state = VideosViewState.shared
+
     var body: some View {
         let current = currentIndex
-        LazyVStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(detail.paragraphs.enumerated()), id: \.offset) { index, item in
-                switch item {
-                case .chapter(let chapter):
-                    chapterHeading(chapter, silent: false)
-                case .silentChapter(let chapter):
-                    chapterHeading(chapter, silent: true)
-                case .text(let start, let text):
-                    line(start: start, text: text, current: index == current)
+        // Inside the page's scroll view: the reader scrolls that one.
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 6) {
+                if playback.loaded, playback.videoID == detail.id {
+                    Toggle(L10n.t("Posouvat s přehráváním"), isOn: $state.followPlayback)
+                        .toggleStyle(.checkbox)
+                        .font(.fig(12))
+                        .foregroundStyle(.secondary)
                 }
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(detail.paragraphs.enumerated()), id: \.offset) { index, item in
+                        Group {
+                            switch item {
+                            case .chapter(let chapter):
+                                chapterHeading(chapter, silent: false)
+                            case .silentChapter(let chapter):
+                                chapterHeading(chapter, silent: true)
+                            case .text(let start, let text):
+                                line(start: start, text: text, current: index == current)
+                            }
+                        }
+                        .id(index)
+                    }
+                }
+            }
+            // The line being played stays in view (it moves on about every half minute).
+            .onChange(of: current) { _, index in
+                guard let index, state.followPlayback else { return }
+                withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(index, anchor: .center) }
             }
         }
     }

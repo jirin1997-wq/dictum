@@ -6,9 +6,11 @@ import Foundation
 struct VideoRecord: Codable, Identifiable, Equatable, Sendable {
     enum Status: String, Codable, Sendable {
         case queued, downloading, transcribing, analyzing, summarizing, done, failed
+        /// Stopped by the user ("Zastavit"): not an error; "Pokračovat" picks it up where it stopped.
+        case stopped
 
         /// True while the video waits in the queue or one of its steps runs.
-        var isActive: Bool { ![.done, .failed].contains(self) }
+        var isActive: Bool { ![.done, .failed, .stopped].contains(self) }
 
         /// What the status chip says.
         var label: String {
@@ -20,6 +22,7 @@ struct VideoRecord: Codable, Identifiable, Equatable, Sendable {
             case .summarizing: L10n.t("Píšu shrnutí")
             case .done: L10n.t("Hotovo")
             case .failed: L10n.t("Selhalo")
+            case .stopped: L10n.t("Zastaveno")
             }
         }
     }
@@ -55,6 +58,13 @@ struct VideoRecord: Codable, Identifiable, Equatable, Sendable {
     var status: Status
     var error: String?
     var kind: Kind
+    /// A new summary was asked for ("Shrnout" / "Znovu shrnout") and is not written yet; kept on disk, so a quit or
+    /// crash does not drop the request. Optional, so older video.json files still load.
+    var summaryRequested: Bool?
+    /// The failure cannot go away by trying again (a private, age-restricted, members-only or blocked video).
+    var errorIsPermanent: Bool?
+    /// Why the slide search failed; the video is still done (transcript and summary), the message is in its tab.
+    var analysisError: String?
 
     init(id: String, url: String, addedAt: Date = Date()) {
         self.id = id
@@ -65,6 +75,11 @@ struct VideoRecord: Codable, Identifiable, Equatable, Sendable {
         self.chapters = []
         self.status = .queued
         self.kind = .other
+    }
+
+    /// The title, or the short link while the metadata is not there yet (a bare 11-character id says nothing).
+    var displayTitle: String {
+        title == id && channel == nil ? "youtu.be/" + id : title
     }
 }
 
@@ -127,6 +142,8 @@ enum VideoStore {
     nonisolated static func transcriptJSONURL(_ folder: URL) -> URL { folder.appendingPathComponent("transcript.json") }
     nonisolated static func transcriptMarkdownURL(_ folder: URL) -> URL { folder.appendingPathComponent("transcript.md") }
     nonisolated static func summaryURL(_ folder: URL) -> URL { folder.appendingPathComponent("summary.txt") }
+    /// Whisper's pieces done so far, while the transcript is not finished (see `WhisperCheckpoint`).
+    nonisolated static func transcriptCheckpointURL(_ folder: URL) -> URL { folder.appendingPathComponent("transcript.partial.json") }
     nonisolated static func slidesFolder(_ folder: URL) -> URL { folder.appendingPathComponent("slides", isDirectory: true) }
     nonisolated static func slidesJSONURL(_ folder: URL) -> URL { folder.appendingPathComponent("slides.json") }
     nonisolated static func slidesPDFURL(_ folder: URL) -> URL { folder.appendingPathComponent("slidy.pdf") }
@@ -179,6 +196,19 @@ enum VideoStore {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[0] == "slides", let name = parts.last, !name.isEmpty, !name.hasPrefix(".") else { return false }
         return name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "_-.".unicodeScalars.contains($0)) }
+    }
+
+    /// Where a local transcription stopped: the segments so far, the sample (16 kHz) where the next piece starts, the
+    /// language Whisper settled on, and the size of the sound file it was made from (another file starts over).
+    struct WhisperCheckpoint: Codable, Equatable, Sendable {
+        var segments: [VideoSegment]
+        var offset: Int
+        var spoken: String?
+        var audioBytes: Int64
+    }
+
+    nonisolated static func checkpoint(in folder: URL) -> WhisperCheckpoint? {
+        (try? Data(contentsOf: transcriptCheckpointURL(folder))).flatMap { try? decoder.decode(WhisperCheckpoint.self, from: $0) }
     }
 
     nonisolated static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
@@ -306,6 +336,15 @@ struct YouTubeLink: Equatable, Sendable {
         return components.queryItems?.contains { $0.name == "list" && !($0.value ?? "").isEmpty } == true
     }
 
+    /// The link in pasted or dropped text that has more than the link ("Koukni: https://youtu.be/…"): the first
+    /// word that is a video link; the text itself when there is none (it is then refused with its own message).
+    nonisolated static func extract(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains(where: \.isWhitespace) else { return trimmed }
+        let words = trimmed.split(whereSeparator: \.isWhitespace).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "<>()[]\"'.,;")) }
+        return words.first { parse($0) != nil } ?? trimmed
+    }
+
     nonisolated static func parse(_ text: String) -> YouTubeLink? {
         var raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, !raw.contains(" ") else { return nil }
@@ -342,7 +381,8 @@ struct YouTubeLink: Equatable, Sendable {
 enum VideoTime {
     /// "mm:ss", or "h:mm:ss" from one hour on (rounded to whole seconds).
     nonisolated static func clock(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds.isFinite ? seconds.rounded() : 0))
+        // Clamped before the conversion: Int(_:) traps above Int.max, and `from` in get_video comes from a client.
+        let total = Int(seconds.isFinite ? min(max(seconds.rounded(), 0), 1e9) : 0)
         let hours = total / 3600, minutes = total % 3600 / 60, rest = total % 60
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%02d:%02d", minutes, rest)
     }
