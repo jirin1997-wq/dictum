@@ -83,6 +83,7 @@ enum MeetingMerge {
         var partSamples: [[SpeakerSample]] = []
         var people: [String] = []
         var notes: [String] = []
+        var screenParts: [(transcript: URL, offset: Double)] = []
 
         for part in ordered {
             // Audio of this part, read before anything is written.
@@ -101,6 +102,7 @@ enum MeetingMerge {
 
             let markdown = (try? String(contentsOf: part.transcript, encoding: .utf8)) ?? ""
             markdownParts.append((markdown, Double(startSample) / rate))
+            screenParts.append((part.transcript, Double(startSample) / rate))
 
             if let data = try? Data(contentsOf: SpeakerSample.sidecarURL(for: part.transcript)),
                let list = try? JSONDecoder().decode([SpeakerSample].self, from: data) {
@@ -148,6 +150,9 @@ enum MeetingMerge {
         if !notes.isEmpty {
             try notes.joined(separator: "\n\n").write(to: notesURL, atomically: true, encoding: .utf8)
         }
+
+        // Screenshots of the later parts move onto the merged timeline before their folders go to the Trash.
+        try? MeetingScreens.merge(parts: screenParts, into: first.transcript)
 
         for part in ordered.dropFirst() {
             for file in [part.transcript] + AppModel.companionFiles(of: part.transcript) {

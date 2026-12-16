@@ -745,6 +745,15 @@ final class AppModel: ObservableObject {
     @Published var autoRecordTeams: Bool = UserDefaults.standard.bool(forKey: "autoRecordTeams") {
         didSet { UserDefaults.standard.set(autoRecordTeams, forKey: "autoRecordTeams") }
     }
+    /// Screenshots of a screen shared in the call while a meeting records (`ScreenWatch`). On unless turned off.
+    @Published var captureSharedScreens: Bool = UserDefaults.standard.object(forKey: "captureSharedScreens") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(captureSharedScreens, forKey: "captureSharedScreens")
+            if captureSharedScreens { startScreenWatch() } else { screenWatch.finish() }
+        }
+    }
+    /// Shared-screen screenshots of the open meeting, in time order.
+    @Published private(set) var screens: [MeetingScreen] = []
     @Published var meetings: [MeetingFile] = []
     /// Folder names under the transcript directory. Empty when there are none.
     @Published private(set) var folders: [String] = []
@@ -1425,6 +1434,8 @@ final class AppModel: ObservableObject {
         folders = items
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
             .map { $0.lastPathComponent }
+            // A meeting's screenshots, not a folder of meetings.
+            .filter { !MeetingScreens.isScreensFolder($0) }
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
@@ -1745,6 +1756,67 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The whole transcript of a meeting as plain text for other people (`MeetingShare.plainText`), nil when
+    /// the file cannot be read or has no transcript lines yet (an error says so).
+    private func shareableTranscript(_ meeting: MeetingFile) -> String? {
+        guard let markdown = try? String(contentsOf: meeting.url, encoding: .utf8) else {
+            lastError = L10n.t("Přepis se nepodařilo načíst.")
+            return nil
+        }
+        let text = MeetingShare.plainText(title: meeting.title, date: meeting.date, markdown: markdown,
+                                          draft: isWorking(meeting.url))
+        guard !text.isEmpty else {
+            lastError = L10n.t("Přepis je zatím prázdný.")
+            return nil
+        }
+        return text
+    }
+
+    /// Starts the shared-screen screenshots of the current recording, when they are on and not running yet.
+    private func startScreenWatch() {
+        guard captureSharedScreens, isMeetingRecording, !screenWatch.isRunning, let file = notetaker.currentFile else { return }
+        // People of the call from the saved participants and the known voices: no accessibility walk per screen.
+        let known = speakerProfiles.map(\.name)
+        screenWatch.begin(transcript: file, startedAt: notetaker.recordingStartedAt ?? Date(),
+                          names: { TeamsParticipants.load(for: file) + known })
+    }
+
+    /// Moves one shared-screen screenshot of the open meeting to the Trash.
+    func removeScreen(_ screen: MeetingScreen) {
+        guard let url = selected?.url else { return }
+        do {
+            try MeetingScreens.remove(screen, for: url)
+            Diagnostics.log("obrazovka", "smazán snímek \(screen.file)")
+        } catch {
+            lastError = L10n.f("Snímek se nepodařilo smazat: %@", error.localizedDescription)
+        }
+        screens = MeetingScreens.load(for: url)
+    }
+
+    /// Copies the whole transcript of a meeting to the clipboard as plain text.
+    func copyTranscript(_ meeting: MeetingFile) {
+        guard let text = shareableTranscript(meeting) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        Diagnostics.log("sdílení", "přepis zkopírován, znaků \(text.count)")
+        panels.showToast(title: L10n.t("Přepis zkopírován"), message: meeting.title, primary: nil, secondary: nil)
+    }
+
+    /// Opens the macOS share menu (Mail, Messages, AirDrop, Notes…) with the whole transcript as a .txt file.
+    func shareTranscript(_ meeting: MeetingFile) {
+        guard let text = shareableTranscript(meeting) else { return }
+        do {
+            let url = try MeetingShare.writeFile(text: text, title: meeting.title)
+            Diagnostics.log("sdílení", "přepis jako soubor, znaků \(text.count)")
+            // After the menu that asked for it has closed, so the share menu opens at the pointer.
+            DispatchQueue.main.async { [weak self] in
+                if !MeetingShare.showPicker(for: url) { self?.lastError = L10n.t("Okno Dictum není otevřené, sdílení nejde ukázat.") }
+            }
+        } catch {
+            lastError = L10n.f("Sdílení selhalo: %@", error.localizedDescription)
+        }
+    }
+
     /// Saves the open meeting as one Markdown file: the transcript, then the summary when there is one.
     func exportSelected() {
         guard let meeting = selected,
@@ -2048,7 +2120,8 @@ final class AppModel: ObservableObject {
             SpeakingWatch.fileURL(for: transcript),
             MeetingTitles.originURL(for: transcript),
             summaryURL(for: transcript).appendingPathExtension("bak"),
-            transcript.appendingPathExtension("pre-cleanup-V5")
+            transcript.appendingPathExtension("pre-cleanup-V5"),
+            MeetingScreens.folder(for: transcript)
         ].filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
@@ -2070,6 +2143,7 @@ final class AppModel: ObservableObject {
             entries = []
             meetingNotes = ""
             summary = ""
+            screens = []
             return
         }
         let text = (try? String(contentsOf: selected.url, encoding: .utf8)) ?? ""
@@ -2080,6 +2154,7 @@ final class AppModel: ObservableObject {
         meetingNotes = (try? String(contentsOf: Self.notesURL(for: selected.url), encoding: .utf8)) ?? ""
         summary = (try? String(contentsOf: Self.summaryURL(for: selected.url), encoding: .utf8)) ?? ""
         hasAudio = FileManager.default.fileExists(atPath: Notetaker.audioURL(for: selected.url).path)
+        screens = MeetingScreens.load(for: selected.url)
         // An older meeting without a real summary gets one when it is opened (Claude or the on-device model).
         if !entries.isEmpty { autoSummarizeIfNeeded(selected.url) }
     }
@@ -2214,7 +2289,8 @@ final class AppModel: ObservableObject {
             }
             do {
                 let text = try await MeetingSummarizer.summarize(transcript: transcript, notes: notes,
-                                                                 participants: TeamsParticipants.load(for: url))
+                                                                 participants: TeamsParticipants.load(for: url),
+                                                                 screenText: MeetingScreens.summaryText(MeetingScreens.load(for: url)))
                 // The meeting may have been renamed or moved meanwhile: write only where it still is.
                 guard FileManager.default.fileExists(atPath: url.path) else { return }
                 try text.write(to: Self.summaryURL(for: url), atomically: true, encoding: .utf8)
@@ -2497,36 +2573,53 @@ final class AppModel: ObservableObject {
         let text = searchableText(url)
         let stamp = searchCache[url]?.stamp ?? .distantPast
         if let hit = topicCache[url], hit.stamp == stamp { return hit.starts }
-        let starts = MeetingSearch.wordStarts(text)
+        let starts = MeetingSearch.wordStarts(MeetingSearch.withoutTimes(text))
         topicCache[url] = (stamp, starts)
         return starts
     }
 
-    /// Whether a meeting belongs in the list for a typed query: its name or a line has the query as typed, every
-    /// topic word of the query occurs somewhere in it in any Czech form ("kampaň black friday" finds "kampaně na
-    /// Black Friday" across lines), or the query names one of its people.
+    /// The typed query weighted over the current meetings (`MeetingSearch.Query`), kept while both stay the same:
+    /// the list asks for every meeting on every redraw.
+    private var queryMemo: (query: String, meetings: [MeetingFile], weighted: MeetingSearch.Query)?
+
+    func weightedQuery(_ query: String) -> MeetingSearch.Query {
+        if let memo = queryMemo, memo.query == query, memo.meetings == meetings { return memo.weighted }
+        var weighted = MeetingSearch.Query(query)
+        if !weighted.isEmpty { weighted.weigh(meetings.map { topicStarts($0.url).union(MeetingSearch.wordStarts($0.title)) }) }
+        queryMemo = (query, meetings, weighted)
+        return weighted
+    }
+
+    /// Whether a meeting belongs in the list for a typed query: its name or a line has the query as typed, the
+    /// meeting has the topic words of the query in any Czech form, anywhere in it ("kampaň black friday" finds
+    /// "kampaně na Black Friday" across lines), or the query names one of its people. A long query need not have
+    /// every word: three quarters of its weight do, so "jak jsou nastavené kampaně na media streaming package"
+    /// finds the meetings about the package without "nastavené" (common words weigh little).
     func meetingMatches(_ meeting: MeetingFile, query: String) -> Bool {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return true }
         if meeting.title.localizedStandardContains(q) || searchSnippet(for: meeting.url, query: q) != nil { return true }
-        let stems = MeetingSearch.topicStems(q)
-        if !stems.isEmpty {
+        let weighted = weightedQuery(q)
+        if !weighted.isEmpty {
             let starts = topicStarts(meeting.url).union(MeetingSearch.wordStarts(meeting.title))
-            if MeetingSearch.covered(stems, in: starts) == stems.count { return true }
+            let covered = weighted.covered(starts)
+            let total = weighted.total
+            if covered >= total - 0.000_1 || (weighted.stems.count >= 3 && covered >= total * 0.75) { return true }
         }
         return personMatching(q, in: meeting.url) != nil
     }
 
-    /// The line of a meeting with the most topic words of the query, shortened, for a meeting found by its topic.
+    /// The line of a meeting with the most weight of the query's topic words, shortened, for a meeting found by
+    /// its topic.
     func topicSnippet(for url: URL, query: String) -> String? {
-        let stems = MeetingSearch.topicStems(query)
-        guard !stems.isEmpty else { return nil }
-        var best: (score: Int, line: String)?
+        let weighted = weightedQuery(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !weighted.isEmpty else { return nil }
+        var best: (score: Double, line: String)?
         for raw in searchableText(url).split(separator: "\n") {
             let line = String(raw)
-            let score = MeetingSearch.covered(stems, in: MeetingSearch.wordStarts(line))
+            let score = weighted.score(line)
             if score > (best?.score ?? 0) { best = (score, line) }
-            if score == stems.count { break }
+            if score >= weighted.total * 1.5 { break }
         }
         guard let line = best?.line else { return nil }
         var plain = line.replacingOccurrences(of: "**", with: "")
@@ -2562,10 +2655,17 @@ final class AppModel: ObservableObject {
         return cut
     }
 
-    /// Last question asked about all meetings, and its answer.
+    /// Last question asked about all meetings, its answer and the places it comes from.
     @Published private(set) var libraryQuestion = ""
     @Published private(set) var libraryAnswer = ""
     @Published private(set) var isAskingLibrary = false
+    @Published private(set) var libraryExcerpts: [LibraryExcerpt] = []
+    /// Meetings the last question read.
+    @Published private(set) var librarySearched = 0
+    /// False when nothing matched the last question and the newest summaries stood in.
+    @Published private(set) var libraryDirect = true
+    /// Questions asked in this session, newest first, to ask again with one click.
+    @Published private(set) var libraryRecent: [String] = []
 
     // MARK: - People of the meetings
 
@@ -2633,12 +2733,24 @@ final class AppModel: ObservableObject {
     }
 
     func clearLibraryAnswer() {
+        libraryAsk = nil
+        libraryTask?.cancel()
+        libraryTask = nil
         libraryQuestion = ""
         libraryAnswer = ""
+        libraryExcerpts = []
+        isAskingLibrary = false
     }
 
-    /// Question about all meetings ("Co jsme se dohodli o Black Friday?"), answered by Claude from the summaries
-    /// and the transcript lines that share words with the question. Needs a language model (Ollama, or Claude).
+    /// The running question about all meetings and its token (see `askAllMeetings`).
+    private var libraryTask: Task<Void, Never>?
+    private var libraryAsk: UUID?
+
+    /// Question about all meetings ("Jak jsou nastavené kampaně na media streaming package?").
+    /// - First the places that answer it (`libraryExcerpts`): shown at once as numbered sources, so the user sees
+    ///   where to look even before the model answers, and a click opens the meeting at that line.
+    /// - Then the model answers from those excerpts only and cites them as [1], [2].
+    /// Needs a language model (Ollama, or Claude).
     func askAllMeetings(_ question: String) {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !isAskingLibrary else { return }
@@ -2646,48 +2758,359 @@ final class AppModel: ObservableObject {
             lastError = L10n.t("Dotazy na schůzky potřebují jazykový model: Ollama, nebo Claude v Nastavení → Propojení.")
             return
         }
-        // With a person chosen, only their meetings, like the search card above the question.
-        let sources = meetings.filter { meetingHasFilteredPerson($0.url) }.map { meeting in
-            Self.LibrarySource(
-                title: meeting.title,
-                date: meeting.date,
-                transcript: (try? String(contentsOf: meeting.url, encoding: .utf8)) ?? "",
-                summary: (try? String(contentsOf: Self.summaryURL(for: meeting.url), encoding: .utf8)) ?? "")
-        }
-        // The local model reads less at once than Claude: fewer lines per meeting, smaller total.
-        // The local model reads less at once and answers better from fewer, closer meetings: about 12 000 tokens
-        // of the most relevant 8 (60 000 characters of mostly unrelated meetings until 2026-12-14).
-        let context = LanguageModel.chunkLimit.map {
-            Self.libraryContext(question: q, sources: sources, limit: min($0, 30_000), linesPerMeeting: 15, maxMeetings: 8)
-        } ?? Self.libraryContext(question: q, sources: sources)
         libraryQuestion = q
         libraryAnswer = ""
+        libraryExcerpts = []
+        libraryDirect = true
+        libraryRecent.removeAll { $0 == q }
+        libraryRecent.insert(q, at: 0)
+        if libraryRecent.count > 6 { libraryRecent.removeLast(libraryRecent.count - 6) }
         isAskingLibrary = true
-        Diagnostics.log("dotaz", "napříč schůzkami, znaků kontextu \(context.count)")
-        Task {
-            defer { isAskingLibrary = false }
+        let inputs = libraryInputs()
+        let budget = Self.libraryBudget()
+        // One ask at a time: closing the card or a new question makes the running one stale (asking the same
+        // question again must not revive it, so a token, not the text).
+        let ask = UUID()
+        libraryAsk = ask
+        libraryTask?.cancel()
+        libraryTask = Task {
+            defer { if libraryAsk == ask { isAskingLibrary = false } }
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.libraryExcerpts(question: q, sources: inputs.sources, starts: inputs.starts, limit: budget.limit,
+                                     maxExcerpts: budget.excerpts, perMeeting: budget.perMeeting)
+            }.value
+            guard libraryAsk == ask else { return }
+            libraryExcerpts = found.excerpts
+            librarySearched = found.searched
+            libraryDirect = found.direct
+            Diagnostics.log("dotaz", "napříč schůzkami: prohledáno \(found.searched), výpisů \(found.excerpts.count), "
+                + "schůzek \(Set(found.excerpts.map(\.url)).count), přímo=\(found.direct), znaků kontextu \(found.text.count)")
+            guard !found.excerpts.isEmpty else {
+                libraryAnswer = L10n.t("Ve schůzkách jsem k tomu nic nenašel. Zkus jiná slova, třeba název kampaně nebo jméno.")
+                return
+            }
             do {
-                let reply = try await LanguageModel.send(
-                    system: """
-                    Odpovídej česky, stručně a věcně. Dostaneš výpisy ze schůzek uživatele: název, datum, shrnutí \
-                    a řádky přepisu, které souvisí s otázkou. Odpovídej jen z nich. U každého faktu uveď v závorce \
-                    název schůzky a datum. Když odpověď ve výpisech není, napiš to. Přepis může obsahovat chyby rozpoznání.
-                    """ + " " + Self.userAddressRule(),
-                    user: context + "\n\nOtázka: " + q,
-                    maxTokens: 1_500)
-                guard libraryQuestion == q else { return }
-                libraryAnswer = reply
+                let reply = try await LanguageModel.send(system: Self.libraryInstructions(),
+                                                         user: Self.libraryPrompt(question: q, context: found),
+                                                         maxTokens: 1_500, temperature: 0.1)
+                guard libraryAsk == ask else { return }
+                let cleaned = Self.cleanedLibraryAnswer(reply, excerpts: found.excerpts.count)
+                // The places found stay useful when the model says nothing usable.
+                libraryAnswer = cleaned.isEmpty ? L10n.t("Model neodpověděl. Nalezená místa jsou níže.") : cleaned
             } catch {
-                lastError = L10n.f("Dotaz selhal: %@", error.localizedDescription)
+                guard libraryAsk == ask, !Task.isCancelled else { return }
+                libraryAnswer = L10n.f("Model neodpověděl (%@). Nalezená místa jsou níže.", error.localizedDescription)
             }
         }
     }
 
-    struct LibrarySource {
+    /// The meetings a question about all meetings reads (with a person chosen, only theirs), with their word starts
+    /// from the search cache, gathered on the main actor; the excerpts are cut from them off it.
+    private func libraryInputs() -> (sources: [LibrarySource], starts: [Set<String>]) {
+        let chosen = meetings.filter { meetingHasFilteredPerson($0.url) }
+        let sources = chosen.map { meeting in
+            LibrarySource(title: meeting.title, date: meeting.date,
+                          transcript: (try? String(contentsOf: meeting.url, encoding: .utf8)) ?? "",
+                          summary: (try? String(contentsOf: Self.summaryURL(for: meeting.url), encoding: .utf8)) ?? "",
+                          url: meeting.url)
+        }
+        let starts = chosen.map { topicStarts($0.url).union(MeetingSearch.wordStarts($0.title)) }
+        return (sources, starts)
+    }
+
+    /// How much a question about all meetings sends: the local model reads less at once and answers better from
+    /// fewer, closer excerpts (gemma3:4b mixed in a summary of another meeting from 29 000 characters, 2026-12-16).
+    nonisolated static func libraryBudget(chunkLimit: Int? = LanguageModel.chunkLimit) -> (limit: Int, excerpts: Int, perMeeting: Int) {
+        chunkLimit == nil ? (45_000, 60, 14) : (9_000, 14, 6)
+    }
+
+    /// The request a question about all meetings sends: instructions, and the excerpts with the question.
+    func libraryRequest(for question: String) -> (system: String, user: String, context: LibraryContext) {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputs = libraryInputs()
+        let budget = Self.libraryBudget()
+        let found = Self.libraryExcerpts(question: q, sources: inputs.sources, starts: inputs.starts, limit: budget.limit,
+                                         maxExcerpts: budget.excerpts, perMeeting: budget.perMeeting)
+        return (Self.libraryInstructions(), Self.libraryPrompt(question: q, context: found), found)
+    }
+
+    /// Instructions for a question about all meetings. Steps and the citation format: gemma3:4b with rules only put
+    /// "[1][5]" in front of each line and retold every excerpt in turn; with an example sentence it copied the
+    /// sentence into answers (2026-12-16), so the example has no content.
+    nonisolated static func libraryInstructions(userName: String = NSFullUserName()) -> String {
+        let first = userName.split(separator: " ").first.map(String.init) ?? ""
+        let owner = first.isEmpty ? "uživatel" : "uživatel (\(first))"
+        // A short address rule: the full one names grammatical cases ("5. pád"), and gemma3:4b then wrote
+        // citations as "[7. pád]" (2026-12-16).
+        return """
+        Odpovídáš na otázku jen z očíslovaných výpisů ze schůzek. Mluvčí Já je \(owner); o něm piš \
+        ve 2. osobě (ty, tobě), ne jeho jménem.
+        Jak odpovědět:
+        - Nejdřív jedna až dvě věty s přímou odpovědí na otázku. Pak nejvýš 4 krátké odrážky s podrobnostmi.
+        - Za každou větu dej číslo výpisu, ze kterého je, v hranaté závorce na konec věty: „… [4].“
+        - Ber jen výpisy, které se otázky týkají; ostatní vynech. Nepřepisuj výpisy jeden po druhém.
+        - Piš jen to, co ve výpisech stojí. Nic nedomýšlej a nespojuj věci z různých schůzek.
+        - Když výpisy odpovídají jen zčásti, napiš to v první větě a shrň, co o tématu říkají.
+        - Když odpověď ve výpisech vůbec není, napiš jen: Ve schůzkách jsem odpověď nenašel.
+        Přepis je strojový a má chyby rozpoznání; anglické názvy bývají zkomolené.
+        """
+    }
+
+    nonisolated static func libraryPrompt(question: String, context: LibraryContext, today: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "cs_CZ")
+        formatter.dateFormat = "d. M. yyyy"
+        let intro = context.direct
+            ? "Výpisy ze schůzek, které se otázky týkají (prohledáno \(context.searched) schůzek):"
+            : "Nic přímo neodpovídá; tady jsou shrnutí nejnovějších schůzek (prohledáno \(context.searched)):"
+        // The question before and after the excerpts: a small model keeps to it better (2026-12-16).
+        return "Otázka: " + question + "\nDnes je \(formatter.string(from: today)).\n\n" + intro + "\n\n" + context.text
+            + "\nOtázka: " + question + "\nOdpověz podle pokynů, s čísly výpisů."
+    }
+
+    /// The answer without citations of excerpts that were not sent ("[31]" of 24) and without empty brackets.
+    nonisolated static func cleanedLibraryAnswer(_ answer: String, excerpts: Int) -> String {
+        var out = answer
+        // "Nothing found" after an answer that found something (gemma3:4b adds it out of habit).
+        let none = "Ve schůzkách jsem odpověď nenašel."
+        if out.contains(none), out.replacingOccurrences(of: none, with: "").trimmingCharacters(in: .whitespacesAndNewlines).count > 12 {
+            out = out.replacingOccurrences(of: none, with: "")
+        }
+        // Citations as [n], one per number: "[2, 5]", "[2;5]" and "[3–4]" become "[2][5]", "[3][4]"; numbers of
+        // excerpts not sent go, and a bracket with none left goes.
+        out = out.replacing(citationPattern) { match in
+            let numbers = citationNumbers(String(match.output.1)).filter { $0 >= 1 && $0 <= excerpts }
+            return numbers.map { "[\($0)]" }.joined()
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// "[3]", "[2, 5]", "[2;5]", "[3–4]".
+    nonisolated static var citationPattern: Regex<(Substring, Substring)> {
+        // swiftlint:disable:next force_try
+        try! Regex(#"\[(\d+(?:\s*[,;–-]\s*\d+)*)\]"#)
+    }
+
+    /// Numbers of one citation; a range "3–4" gives its ends and what lies between (at most 10).
+    nonisolated static func citationNumbers(_ inside: String) -> [Int] {
+        var out: [Int] = []
+        for part in inside.split(whereSeparator: { $0 == "," || $0 == ";" }) {
+            let ends = part.split(whereSeparator: { $0 == "–" || $0 == "-" })
+                .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            if ends.count == 2, ends[0] <= ends[1], ends[1] - ends[0] < 10 {
+                out += Array(ends[0]...ends[1])
+            } else {
+                out += ends
+            }
+        }
+        return out
+    }
+
+    /// Render only (UIRender): the answer card for `question` with its real sources and the given answer.
+    func previewLibraryAnswer(question: String, answer: String, asking: Bool = false, earlier: [String] = []) {
+        let found = libraryRequest(for: question).context
+        libraryQuestion = question
+        libraryExcerpts = found.excerpts
+        librarySearched = found.searched
+        libraryDirect = found.direct
+        libraryAnswer = asking ? "" : Self.cleanedLibraryAnswer(answer, excerpts: found.excerpts.count)
+        isAskingLibrary = asking
+        libraryRecent = [question] + earlier
+    }
+
+    /// Opens a source of the answer: its meeting, on the transcript at that line (or on the summary).
+    func openLibraryExcerpt(_ excerpt: LibraryExcerpt) {
+        guard let meeting = meetings.first(where: { $0.url == excerpt.url }) else { return }
+        section = .meetings
+        if selected?.url != meeting.url { selected = meeting }
+        if excerpt.isSummary {
+            MeetingDetailTab.shared.select(.summary, for: meeting.url)
+            return
+        }
+        MeetingDetailTab.shared.select(.transcript, for: meeting.url)
+        TranscriptSearch.shared.query = ""
+        let target = entries.first { $0.time == excerpt.time && $0.text == excerpt.text }
+            ?? entries.min { abs($0.index - excerpt.index) < abs($1.index - excerpt.index) }
+        TranscriptFocus.shared.focus(target?.index)
+    }
+
+    /// The answer with its sources as plain text, for the clipboard.
+    func copyLibraryAnswer() {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "cs_CZ")
+        formatter.dateFormat = "d. M. yyyy"
+        var text = libraryQuestion + "\n\n" + libraryAnswer
+        if !libraryExcerpts.isEmpty {
+            text += "\n\n" + L10n.t("Zdroje") + ":\n" + libraryExcerpts.map { e in
+                "[\(e.number)] \(e.title), \(formatter.string(from: e.date))"
+                    + (e.isSummary ? "" : ", \(e.speaker) \(e.time)") + ": " + e.text
+            }.joined(separator: "\n")
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        panels.showToast(title: L10n.t("Odpověď zkopírována"), message: libraryQuestion, primary: nil, secondary: nil)
+    }
+
+    /// One place an answer comes from: a transcript line (with its neighbours sent for context) or a summary point.
+    struct LibraryExcerpt: Identifiable, Equatable, Sendable {
+        let number: Int
+        let url: URL
+        let title: String
+        let date: Date
+        /// Speaker label; empty for a summary point.
+        let speaker: String
+        /// "mm:ss" in the meeting; empty for a summary point.
+        let time: String
+        /// The line that matched (shown in the list of sources).
+        let text: String
+        /// Position among the transcript lines (as the meeting view counts them), -1 for a summary point.
+        let index: Int
+        var id: Int { number }
+        var isSummary: Bool { index < 0 }
+    }
+
+    struct LibraryContext: Sendable {
+        /// Numbered excerpts as sent to the model.
+        let text: String
+        let excerpts: [LibraryExcerpt]
+        /// Meetings read.
+        let searched: Int
+        /// False when nothing matched and the newest meetings' summaries stand in.
+        let direct: Bool
+    }
+
+    /// The places of all meetings that answer a question, numbered, the best meetings first.
+    /// - Lines: with at least half of the question's weight (`MeetingSearch.Query`, rare words weigh more,
+    ///   words together more), else at least 30 %; the best `maxExcerpts`, at most `perMeeting` from one meeting.
+    ///   Summary points the same way. Whole summaries are not sent: an unrelated summary next to the right
+    ///   lines was answered as if it were about the question (2026-12-16).
+    /// - Each line goes with the line before and after (shortened), so "tohle je media streaming package" keeps
+    ///   what "tohle" is; lines close together in one meeting make one excerpt.
+    /// - Nothing matches: the newest meetings' summaries (`direct` false), so a broad question still gets material.
+    /// `starts`: word starts of each source (same order), for the weights; computed when not given.
+    nonisolated static func libraryExcerpts(question: String, sources: [LibrarySource], starts: [Set<String>]? = nil,
+                                            limit: Int = 14_000, maxExcerpts: Int = 24, perMeeting: Int = 8) -> LibraryContext {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "cs_CZ")
+        formatter.dateFormat = "d. M. yyyy"
+        var query = MeetingSearch.Query(question)
+        if !query.isEmpty {
+            let meetingStarts = starts.map { $0.count == sources.count ? $0 : nil } ?? nil
+            query.weigh(meetingStarts ?? sources.map {
+                MeetingSearch.cachedStarts(url: $0.url, text: $0.title + "\n" + $0.summary + "\n" + $0.transcript)
+            })
+        }
+        struct Candidate { let source: Int; let index: Int; let summaryLine: String?; let points: Double }
+        let parsed = sources.map { parse($0.transcript) }
+        var candidates: [Candidate] = []
+        if !query.isEmpty {
+            for share in [0.5, 0.3] {
+                for (s, source) in sources.enumerated() {
+                    for entry in parsed[s] where query.matches(entry.text, share: share) {
+                        candidates.append(Candidate(source: s, index: entry.index, summaryLine: nil, points: query.score(entry.text)))
+                    }
+                    guard !isRuleSummary(source.summary) else { continue }
+                    for raw in source.summary.split(separator: "\n") where !raw.hasPrefix("#") {
+                        let text = raw.trimmingCharacters(in: CharacterSet(charactersIn: "-*# ").union(.whitespaces))
+                        guard !text.isEmpty, query.matches(text, share: share) else { continue }
+                        candidates.append(Candidate(source: s, index: -1, summaryLine: text, points: query.score(text) * 1.1))
+                    }
+                }
+                if !candidates.isEmpty { break }
+            }
+        }
+        // The best places, at most `perMeeting` from one meeting.
+        var perSource: [Int: Int] = [:]
+        var picked: [Candidate] = []
+        for candidate in candidates.sorted(by: {
+            if $0.points != $1.points { return $0.points > $1.points }
+            return sources[$0.source].date > sources[$1.source].date
+        }) {
+            guard picked.count < maxExcerpts, perSource[candidate.source, default: 0] < perMeeting else { continue }
+            perSource[candidate.source, default: 0] += 1
+            picked.append(candidate)
+        }
+        guard !picked.isEmpty else {
+            return newestSummaries(sources, searched: sources.count, limit: limit, formatter: formatter)
+        }
+        // Meetings in the order of their best place; inside one, summary points first, then lines in time order.
+        var meetingOrder: [Int] = []
+        for candidate in picked where !meetingOrder.contains(candidate.source) { meetingOrder.append(candidate.source) }
+        func shortened(_ text: String, _ max: Int) -> String {
+            text.count > max ? String(text.prefix(max)) + "…" : text
+        }
+        var text = ""
+        var excerpts: [LibraryExcerpt] = []
+        for s in meetingOrder {
+            let source = sources[s]
+            let entries = parsed[s]
+            let mine = picked.filter { $0.source == s }
+            var blocks: [(header: String, body: String, excerpt: (speaker: String, time: String, text: String, index: Int))] = []
+            for point in mine where point.summaryLine != nil {
+                let line = point.summaryLine ?? ""
+                blocks.append(("\(source.title) · \(formatter.string(from: source.date)) · shrnutí", shortened(line, 600),
+                               ("", "", line, -1)))
+            }
+            // Lines close together (two lines apart at most) make one excerpt with one line around.
+            let lines = mine.filter { $0.summaryLine == nil }.map(\.index).sorted()
+            var groups: [[Int]] = []
+            for index in lines {
+                if let last = groups.last?.last, index - last <= 2 { groups[groups.count - 1].append(index) } else { groups.append([index]) }
+            }
+            for group in groups {
+                guard let first = group.first, let last = group.last else { continue }
+                let from = max(0, first - 1), to = min(entries.count - 1, last + 1)
+                guard from <= to, first < entries.count else { continue }
+                let body = (from...to).map { i -> String in
+                    let entry = entries[i]
+                    let main = group.contains(i)
+                    return "\(entry.speaker) (\(entry.time)): " + shortened(entry.text, main ? 700 : 220)
+                }.joined(separator: "\n")
+                let hit = entries[first]
+                blocks.append(("\(source.title) · \(formatter.string(from: source.date)) · \(hit.speaker) \(hit.time)", body,
+                               (hit.speaker, hit.time, hit.text, hit.index)))
+            }
+            for block in blocks {
+                let number = excerpts.count + 1
+                let piece = "[\(number)] \(block.header)\n\(block.body)\n\n"
+                if text.count + piece.count > limit { continue }
+                text += piece
+                excerpts.append(LibraryExcerpt(number: number, url: source.url ?? URL(fileURLWithPath: "/"), title: source.title,
+                                               date: source.date, speaker: block.excerpt.speaker, time: block.excerpt.time,
+                                               text: block.excerpt.text, index: block.excerpt.index))
+            }
+        }
+        return LibraryContext(text: text, excerpts: excerpts, searched: sources.count, direct: true)
+    }
+
+    /// The newest meetings' summaries (those not made by the rules), numbered like excerpts.
+    private nonisolated static func newestSummaries(_ sources: [LibrarySource], searched: Int, limit: Int,
+                                                    formatter: DateFormatter) -> LibraryContext {
+        var text = ""
+        var excerpts: [LibraryExcerpt] = []
+        for source in sources.sorted(by: { $0.date > $1.date }) {
+            let summary = isRuleSummary(source.summary) ? "" : source.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty else { continue }
+            let number = excerpts.count + 1
+            let piece = "[\(number)] \(source.title) · \(formatter.string(from: source.date)) · shrnutí\n"
+                + String(summary.prefix(1_500)) + "\n\n"
+            if text.count + piece.count > limit { break }
+            text += piece
+            let first = summary.split(separator: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-*# ")) }
+                .first { !$0.isEmpty } ?? ""
+            excerpts.append(LibraryExcerpt(number: number, url: source.url ?? URL(fileURLWithPath: "/"), title: source.title,
+                                           date: source.date, speaker: "", time: "", text: first, index: -1))
+            if excerpts.count >= 6 { break }
+        }
+        return LibraryContext(text: text, excerpts: excerpts, searched: searched, direct: false)
+    }
+
+    struct LibrarySource: Sendable {
         let title: String
         let date: Date
         let transcript: String
         let summary: String
+        var url: URL? = nil
     }
 
     /// Text sent with a question about all meetings, at most `limit` characters, the most relevant meetings first.
@@ -2782,7 +3205,7 @@ final class AppModel: ObservableObject {
     /// Compiled once: as a computed property every line of every parse compiled it again (16× slower, 2026-12-09).
     nonisolated static var linePattern: Regex<(Substring, Substring, Substring, Substring)> { MeetingMerge.linePattern }
 
-    static func parse(_ markdown: String) -> [TranscriptEntry] {
+    nonisolated static func parse(_ markdown: String) -> [TranscriptEntry] {
         var index = 0
         return markdown.split(separator: "\n", omittingEmptySubsequences: true).compactMap { (line: Substring) -> TranscriptEntry? in
             guard let match = String(line).firstMatch(of: linePattern) else { return nil }
@@ -3258,6 +3681,7 @@ final class AppModel: ObservableObject {
                 }
                 Self.logMeeting("start titul=\(title ?? "ručně/kalendář") auto=\(autoStarted) soubor=\(notetaker.currentFile?.lastPathComponent ?? "-")")
                 speakingWatch.begin(at: Date())
+                startScreenWatch()
                 if autoStarted {
                     // Visible without looking at the handle: the recording started by itself, with a stop button.
                     panels.showToast(
@@ -3317,6 +3741,7 @@ final class AppModel: ObservableObject {
         resetAutoStopState()
         recordingHearsOtherSide = false
         speakingWatch.finish(transcript: notetaker.currentFile)
+        screenWatch.finish()
         Self.logMeeting("stop důvod=\(reason) délka=\(Int(meetingStartedAt.map { Date().timeIntervalSince($0) } ?? 0)) s soubor=\(notetaker.currentFile?.lastPathComponent ?? "-")")
         if let started = meetingStartedAt {
             usage.addMeeting(seconds: Int(Date().timeIntervalSince(started)))
@@ -3771,6 +4196,15 @@ final class AppModel: ObservableObject {
     private var liveTicks = 0
     /// Speaker timeline of the Teams call for the current recording.
     private let speakingWatch = SpeakingWatch()
+    /// Screenshots of a screen shared in the current recording's call.
+    private lazy var screenWatch: ScreenWatch = {
+        let watch = ScreenWatch()
+        watch.onSaved = { [weak self] url in
+            guard let self, self.selected?.url == url else { return }
+            self.screens = MeetingScreens.load(for: url)
+        }
+        return watch
+    }()
 
     // MARK: - Teams detection (window titles, local only)
 

@@ -104,6 +104,7 @@ enum SelfTest {
         loadRules()
         meetingLoadRules()
         meetingPeopleRules()
+        meetingScreensRules()
         print("\(passes) passed, \(failures) failed")
         return failures == 0 ? 0 : 1
     }
@@ -1904,6 +1905,94 @@ enum SelfTest {
         check(AppModel.libraryContext(question: "rozpočet", sources: noise, maxMeetings: 3).components(separatedBy: "### ").count == 4,
               "questions across meetings: at most maxMeetings meetings")
 
+        // Weighted questions: rare words weigh more, words together more, whole summaries stay out.
+        let rareText = "**Petr** _00:10_: Media streaming package v listopadu spuštěný.\n**Jan** _00:15_: Dobře."
+        let commonText = "**Eva** _00:01_: Kampaně jsou nastavené automaticky, jak jsou.\n**Jan** _00:05_: Jo."
+        var askSources = (0..<12).map { i in AppModel.LibrarySource(title: "Kampaně \(i)", date: Date(timeIntervalSince1970: Double(5_000 + i)),
+            transcript: commonText, summary: "## Shrnutí\n- Kampaně jsou nastavené, jak jsou.\n- Nesouvisející věc o rozpočtu.",
+            url: URL(fileURLWithPath: "/tmp/k\(i).md")) }
+        askSources.append(AppModel.LibrarySource(title: "Status", date: Date(timeIntervalSince1970: 100), transcript: rareText,
+            summary: "", url: URL(fileURLWithPath: "/tmp/status.md")))
+        var weighted = MeetingSearch.Query("jak jsou nastavené automatické kampaně na media streaming package")
+        weighted.weigh(askSources.map { MeetingSearch.wordStarts($0.title + "\n" + $0.transcript + "\n" + $0.summary) })
+        check((weighted.weights["strea"] ?? 0) > 5 * (weighted.weights["kampa"] ?? 1),
+              "question weights: a word of one meeting weighs far more than a word of every meeting")
+        check(weighted.matches("Media streaming package v listopadu spuštěný.") && !weighted.matches("Kampaně jsou nastavené automaticky."),
+              "question weights: the line with the rare words answers, the line with only common words does not")
+        check(weighted.score("media streaming package") > weighted.score("package of media, later streaming"),
+              "question weights: words together score more than the same words apart")
+        let excerptsFound = AppModel.libraryExcerpts(question: "jak jsou nastavené automatické kampaně na media streaming package",
+                                                     sources: askSources)
+        check(excerptsFound.direct && excerptsFound.excerpts.first?.title == "Status"
+              && excerptsFound.excerpts.first?.text.hasPrefix("Media streaming package") == true,
+              "question across meetings: the rare topic's line is the first source")
+        check(!excerptsFound.text.contains("rozpočtu") && excerptsFound.text.contains("[1] Status"),
+              "question across meetings: numbered excerpts, no whole summaries of other meetings")
+        check(excerptsFound.text.contains("Jan (00:15): Dobře."), "question across meetings: an excerpt keeps the next line for context")
+        let excerptsBroad = AppModel.libraryExcerpts(question: "co je nového?", sources: askSources)
+        check(!excerptsBroad.direct && excerptsBroad.excerpts.first?.title == "Kampaně 11",
+              "question across meetings: nothing matches, the newest summaries stand in")
+        let capped = AppModel.libraryExcerpts(question: "kampaně", sources: askSources, maxExcerpts: 5, perMeeting: 1)
+        check(capped.excerpts.count == 5 && Set(capped.excerpts.map(\.url)).count == 5,
+              "question across meetings: at most maxExcerpts sources, perMeeting from one meeting")
+        check(AppModel.libraryExcerpts(question: "kampaně", sources: askSources, limit: 300).text.count <= 300,
+              "question across meetings: the excerpts respect their limit")
+        check(AppModel.cleanedLibraryAnswer("Běží od listopadu [2][31].\nVe schůzkách jsem odpověď nenašel.", excerpts: 3)
+              == "Běží od listopadu [2].",
+              "question answer: citations of excerpts not sent go, a stray 'nothing found' after an answer goes")
+        check(AppModel.cleanedLibraryAnswer("Ve schůzkách jsem odpověď nenašel.", excerpts: 3) == "Ve schůzkách jsem odpověď nenašel.",
+              "question answer: 'nothing found' alone stays")
+        check(AppModel.cleanedLibraryAnswer("Běží [2, 5] a [1–2], viz [7; 9].", excerpts: 5) == "Běží [2][5] a [1][2], viz .",
+              "question answer: grouped citations become one per number, numbers not sent go")
+        let bang = MeetingsView.linkedAnswer("Zapnuté![3]", sources: 3)
+        check(bang.runs.contains { $0.link?.absoluteString == "dictum-zdroj://3" }, "question answer: a citation after '!' is a link")
+        var pairQuery = MeetingSearch.Query("media streaming")
+        pairQuery.weigh([MeetingSearch.wordStarts("media streaming"), MeetingSearch.wordStarts("social media"), MeetingSearch.wordStarts("x")])
+        check(pairQuery.matches("Media streaming package běží.") && !pairQuery.matches("Social media plán."),
+              "question weights: two words both needed in the line")
+        var numberQuery = MeetingSearch.Query("rozpočet 21")
+        numberQuery.weigh((0..<10).map { i in MeetingSearch.cachedStarts(url: nil, text: "**Jan** _00:21_: Text \(i).\n**Eva** _01:\(10 + i)_: Další.") }
+            + [MeetingSearch.cachedStarts(url: nil, text: "**Jan** _00:05_: Rozpočet 21 milionů.")])
+        check((numberQuery.weights["21"] ?? 0) > 1 && !numberQuery.matches("Rozpočet 210 milionů.") && numberQuery.matches("Rozpočet 21 milionů."),
+              "question weights: line times do not count, a number matches only as a whole")
+        var typoQuery = MeetingSearch.Query("media streemink package")
+        typoQuery.weigh([MeetingSearch.wordStarts("media streaming package"), MeetingSearch.wordStarts("jiné")])
+        check(typoQuery.matches("Media streaming package běží."), "question weights: a word no meeting has does not block the others")
+        let linked = MeetingsView.linkedAnswer("Běží [2], viz [9].", sources: 3)
+        check(linked.runs.contains { $0.link?.absoluteString == "dictum-zdroj://2" } && String(linked.characters).contains("[9]")
+              && !linked.runs.contains { $0.link?.absoluteString == "dictum-zdroj://9" },
+              "question answer: [n] of a source is a link, a number without a source stays text")
+
+        // Sharing the whole transcript: plain text, "Já" as the owner's name, no Markdown, a safe file name.
+        let shareMd = "# Schůzka · 1. 1. 2026 9:00\n\n**Já** _00:01_: Začneme rozpočtem.\n\n**Eva Tichá** _00:07_: Dobře, mám čísla.\n\n**Já** _01:02_: Díky."
+        let shared = MeetingShare.plainText(title: "Rozpočet", date: Date(timeIntervalSince1970: 0), markdown: shareMd, owner: "Karel Dvořák")
+        let sharedLines = shared.components(separatedBy: "\n")
+        check(sharedLines.first == "Rozpočet" && shared.contains("Karel Dvořák, Eva Tichá")
+              && shared.contains("Karel Dvořák (00:01): Začneme rozpočtem.") && shared.contains("Eva Tichá (00:07): Dobře, mám čísla.")
+              && !shared.contains("**") && !shared.contains("_00") && !shared.contains("Já ") && !shared.contains("# "),
+              "share transcript: plain text, speakers in order, the owner's name for Já")
+        check(MeetingShare.plainText(title: "X", date: Date(), markdown: "# Schůzka\n\nPoznámka", owner: "A").isEmpty,
+              "share transcript: nothing to share without transcript lines")
+        check(MeetingShare.plainText(title: "X", date: Date(), markdown: shareMd, owner: " ").contains("Já (00:01)"),
+              "share transcript: Já stays when the owner has no name")
+        let shareName = MeetingShare.fileName(title: "Q1/Q2: plán")
+        check(!shareName.contains("/") && !shareName.contains(":") && shareName.hasSuffix(".txt") && shareName.hasPrefix("Q1-Q2- plán"),
+              "share transcript: file name without / and :")
+        check(!MeetingShare.fileName(title: "..tajné? \"x\"").hasPrefix(".") && !MeetingShare.fileName(title: "a?b").contains("?")
+              && MeetingShare.fileName(title: String(repeating: "字", count: 120)).utf8.count <= 255,
+              "share transcript: no hidden file, no forbidden characters, fits a file name")
+        check(MeetingShare.plainText(title: "X", date: Date(), markdown: shareMd, owner: "A", draft: true).contains("\n")
+              && MeetingShare.plainText(title: "X", date: Date(), markdown: shareMd, owner: "A", draft: true)
+                .components(separatedBy: "\n").count == sharedLines.count + 1,
+              "share transcript: a draft says so under the heading")
+        if let file = try? MeetingShare.writeFile(text: shared, title: "Rozpočet") {
+            check((try? String(contentsOf: file, encoding: .utf8)) == shared && file.path.hasPrefix(MeetingShare.folder.path),
+                  "share transcript: the file holds the text, in the share folder")
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        } else {
+            check(false, "share transcript: the file is written")
+        }
+
         check(SummaryCards.readingMinutes(String(repeating: "slovo ", count: 450)) == 3 && SummaryCards.readingMinutes("") == 1,
               "summary reading time: 200 words a minute, at least 1")
         check(AppModel.isRuleTitle("Thank · Psala · Samozřejmě") && !AppModel.isRuleTitle("Marketing sync"),
@@ -2201,8 +2290,8 @@ enum SelfTest {
             """, summary: ""),
         ]
         let bf = MeetingSearch.search("black friday kampaně", in: sources)
-        check(bf.first?.isSummary == true && bf.contains { $0.speaker == "Simona Horáková" } && bf.contains { $0.id == "b" },
-              "search: summary point first, then lines of every meeting with most words")
+        check(bf.first?.speaker == "Simona Horáková" && bf.contains { $0.isSummary } && bf.contains { $0.id == "b" },
+              "search: the line with the query's words in its order first, then the summary point and other meetings")
         check(!bf.contains { $0.text.hasPrefix("Fridge") }, "search: a word start must open a word ('fri' in Fridge is not Friday)")
         check(MeetingSearch.search("path optimizer", in: sources).first?.before == nil
               && MeetingSearch.search("path optimizer", in: sources).first?.after?.hasPrefix("Simona Horáková:") == true,

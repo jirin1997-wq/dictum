@@ -23,6 +23,12 @@ enum TeamsDetector {
     /// The windows judged to be the call at the last check. Speaker and participant scans read only these.
     /// A window with the meeting name but without call controls (the meeting chat popped out) is left out.
     private(set) static var callWindows: [AXUIElement] = []
+    /// Screen frames of `callWindows` (top-left origin, points), so a screenshot finds the call window and not a
+    /// popped-out chat with the same title (ScreenWatch).
+    private(set) static var callFrames: [CGRect] = []
+    /// Windows seen with call controls (a Leave button, the meeting toolbar) during the current call. Only these
+    /// give `callFrames`: a popped-out meeting chat carries the same title but never shows the controls.
+    private static var provenCallWindows: [AXUIElement] = []
     /// Name of the call confirmed at the last check (new Teams), so a heading with it is never taken for a person.
     static var currentMeeting: String? { tracker.current }
 
@@ -34,11 +40,16 @@ enum TeamsDetector {
 
     /// Returns the meeting name if the user is in a Teams call, otherwise nil.
     static func activeMeetingTitle(now: Date = Date()) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+        guard AXIsProcessTrusted() else {
+            callFrames = []
+            return nil
+        }
         guard let app = NSWorkspace.shared.runningApplications.first(where: {
             bundleIDs.contains($0.bundleIdentifier ?? "")
         }) else {
             callWindows = []
+            callFrames = []
+            provenCallWindows = []
             tracker = Tracker()
             return nil
         }
@@ -52,7 +63,11 @@ enum TeamsDetector {
         var value: CFTypeRef?
         // Teams busy (no answer within 0.5 s): keep the last verdict instead of reporting the call gone.
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return app.bundleIdentifier == "com.microsoft.teams2" ? tracker.current : nil }
+              let windows = value as? [AXUIElement] else {
+            // Window frames are not known now: no screenshot of a window that may have moved or closed.
+            callFrames = []
+            return app.bundleIdentifier == "com.microsoft.teams2" ? tracker.current : nil
+        }
 
         var titled: [(title: String, window: AXUIElement)] = []
         for window in windows {
@@ -73,6 +88,8 @@ enum TeamsDetector {
         guard app.bundleIdentifier == "com.microsoft.teams2" else {
             let hit = titled.first { isMeetingTitle($0.title) }
             callWindows = hit.map { [$0.window] } ?? []
+            // Classic Teams names its call windows "Meeting …"/"Call …": the title is the proof.
+            callFrames = callWindows.compactMap(frame(of:))
             return hit.map { cleanTitle($0.title) }
         }
 
@@ -94,11 +111,34 @@ enum TeamsDetector {
         callWindows = zip(titled, observed)
             .filter { tracker.callTitles.contains($0.0.title) && $0.1.controls != .chat }
             .map { $0.0.window }
+        if name == nil {
+            provenCallWindows = []
+        } else {
+            for (item, seen) in zip(titled, observed) where seen.controls == .inCall
+                && !provenCallWindows.contains(where: { CFEqual($0, item.window) }) {
+                provenCallWindows.append(item.window)
+            }
+        }
+        callFrames = callWindows
+            .filter { window in provenCallWindows.contains { CFEqual($0, window) } }
+            .compactMap(frame(of:))
         if name != before {
             let detail = observed.map { "\(classify($0.title).logLabel)=\($0.controls)" }.joined(separator: ", ")
             Diagnostics.log("teams", "hovor: \(name ?? "žádný") mikrofon=\(mic.map { $0 ? "ano" : "ne" } ?? "?") [\(detail)]")
         }
         return name
+    }
+
+    /// Position and size of a window (accessibility, top-left origin), nil when it does not say.
+    static func frame(of window: AXUIElement) -> CGRect? {
+        var position: CFTypeRef?, size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+              let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
+        else { return nil }
+        var origin = CGPoint.zero, extent = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin), AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+        return CGRect(origin: origin, size: extent)
     }
 
     // MARK: - Window titles (pure)

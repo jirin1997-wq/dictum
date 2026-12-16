@@ -743,6 +743,9 @@ struct MeetingsView: View {
     /// Actions for one meeting. Shared by the row's context menu and its "..." button.
     @ViewBuilder
     private func meetingActions(_ meeting: AppModel.MeetingFile) -> some View {
+        Button(L10n.t("Sdílet celý přepis…")) { model.shareTranscript(meeting) }
+        Button(L10n.t("Kopírovat celý přepis")) { model.copyTranscript(meeting) }
+        Divider()
         Menu(L10n.t("Sloučit s…")) {
             ForEach(model.meetings.filter { $0 != meeting }.prefix(40)) { other in
                 Button("\(other.title) · \(other.date.formatted(date: .abbreviated, time: .shortened))") {
@@ -793,18 +796,32 @@ struct MeetingsView: View {
     /// Detail of the open meeting, one page: title, chips, tabs (own notes, transcript, summary) and the
     /// question box at the bottom. Only the open tab is shown, so the summary or the transcript gets the
     /// whole height instead of sharing it with every other panel.
+    /// The height measured is the space the column is given, not its content: measured on the content, an
+    /// answer card that overflowed made the column taller and its own limit higher (review of 2026-12-16).
     private var detailColumn: some View {
+        GeometryReader { geometry in
+            detailStack
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+                .onChange(of: geometry.size.height, initial: true) { libraryDraft.detailHeight = geometry.size.height }
+        }
+    }
+
+    private var detailStack: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let title = model.detectedMeeting {
                 teamsBanner(title)
                     .padding(.bottom, 14)
             }
-            if model.isAskingLibrary || !model.libraryAnswer.isEmpty {
+            // The cards take the height they need first (up to their scroll limits), the open meeting the rest:
+            // without the priority the answer was cut after four lines and showed one source (2026-12-16).
+            if !model.libraryQuestion.isEmpty {
                 libraryAnswerCard
+                    .layoutPriority(1)
                     .padding(.bottom, 16)
             }
             if libraryDraft.text.trimmingCharacters(in: .whitespaces).count >= 2 {
                 librarySearchCard(query: libraryDraft.text)
+                    .layoutPriority(1)
                     .padding(.bottom, 16)
             }
 
@@ -907,7 +924,15 @@ struct MeetingsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 unnamedSpeakersCard(for: meeting)
                 speakerStrip(for: meeting)
-                transcriptSearchField
+                HStack(spacing: 6) {
+                    transcriptSearchField
+                    summaryBarButton("doc.on.doc", help: L10n.t("Kopírovat celý přepis")) { model.copyTranscript(meeting) }
+                        .foregroundStyle(.secondary)
+                        .disabled(model.entries.isEmpty)
+                    summaryBarButton("square.and.arrow.up", help: L10n.t("Sdílet celý přepis…")) { model.shareTranscript(meeting) }
+                        .foregroundStyle(.secondary)
+                        .disabled(model.entries.isEmpty)
+                }
                 ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -923,10 +948,15 @@ struct MeetingsView: View {
                                 model.entries.first { "line:\($0.index)" == key }
                             }
                             let suggestions = renaming.map { model.speakerSuggestions(for: $0.speaker) } ?? []
+                            // Shared-screen screenshots between the lines, where they were taken (not while searching).
+                            let slots = transcriptSearch.query.isEmpty ? MeetingScreens.slots(model.screens, entries: entries) : [:]
                             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                                ForEach(slots[index] ?? []) { screen in
+                                    screenCard(screen, meeting: meeting)
+                                }
                                 TranscriptBubble(
                                     entry: entry,
-                                    showHeader: index == 0 || entries[index - 1].speaker != entry.speaker,
+                                    showHeader: index == 0 || entries[index - 1].speaker != entry.speaker || slots[index] != nil,
                                     onEdit: { editDialog.open(entry, url: meeting.url) },
                                     onDelete: { model.deleteEntry(entry) },
                                     onInlineSave: { text in model.editEntry(entry, in: meeting.url, text: text, learn: false) },
@@ -944,6 +974,9 @@ struct MeetingsView: View {
                                         .fill(Theme.accent.opacity(transcriptFocus.index == entry.index ? 0.16 : 0))
                                         .padding(-4)
                                 )
+                            }
+                            ForEach(slots[entries.count] ?? []) { screen in
+                                screenCard(screen, meeting: meeting)
                             }
                         }
                     }
@@ -1119,6 +1152,45 @@ struct MeetingsView: View {
         .padding(.vertical, 6)
         .background(Capsule().fill(Color.primary.opacity(0.06)))
         .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 1))
+    }
+
+    /// A screenshot of a screen shared in the meeting, between the transcript lines of its time. A click opens it;
+    /// the text read from it shows on hover.
+    private func screenCard(_ screen: MeetingScreen, meeting: AppModel.MeetingFile) -> some View {
+        let url = MeetingScreens.imageURL(screen, for: meeting.url)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.system(size: 11, weight: .medium))
+                Text(L10n.f("Sdílená obrazovka · %@", screen.time))
+                    .font(.fig(11, .semibold))
+            }
+            .foregroundStyle(.secondary)
+            if let image = VideoImages.image(MeetingScreens.thumbnailURL(screen, for: meeting.url), maxPixel: 800) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 400, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+            }
+        }
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture { NSWorkspace.shared.open(url) }
+        .help(screen.ocrText.isEmpty ? L10n.t("Otevřít snímek") : String(screen.ocrText.prefix(400)))
+        .contextMenu {
+            Button(L10n.t("Otevřít snímek")) { NSWorkspace.shared.open(url) }
+            Button(L10n.t("Zobrazit ve Finderu")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            if !screen.ocrText.isEmpty {
+                Button(L10n.t("Kopírovat text ze snímku")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(screen.ocrText, forType: .string)
+                }
+            }
+            Divider()
+            Button(L10n.t("Smazat snímek"), role: .destructive) { model.removeScreen(screen) }
+        }
     }
 
     /// Search box above the transcript. Filters the lines by text or speaker, case and diacritics ignored.
@@ -1741,6 +1813,11 @@ struct MeetingsView: View {
                 NSPasteboard.general.setString(model.summary, forType: .string)
             }
             .disabled(model.summary.isEmpty)
+            Button(L10n.t("Kopírovat celý přepis")) { model.copyTranscript(meeting) }
+                .disabled(model.entries.isEmpty)
+            Button(L10n.t("Sdílet celý přepis…")) { model.shareTranscript(meeting) }
+                .disabled(model.entries.isEmpty)
+                .help(L10n.t("Pošle celý přepis jako textový soubor: Mail, Zprávy, AirDrop, Poznámky…"))
             Button(model.summary.isEmpty ? L10n.t("Shrnout") : L10n.t("Znovu shrnout")) {
                 detailTab.select(.summary, for: meeting.url)
                 model.summarizeSelected()
@@ -1789,6 +1866,7 @@ struct MeetingsView: View {
         let canSend = !model.isAskingLibrary && !libraryDraft.text.trimmingCharacters(in: .whitespaces).isEmpty
         let send = {
             guard canSend else { return }
+            libraryDraft.showAllSources = false
             model.askAllMeetings(libraryDraft.text)
             libraryDraft.text = ""
         }
@@ -1834,9 +1912,17 @@ struct MeetingsView: View {
                 Text(hits.isEmpty ? L10n.t("Nic nenalezeno") : L10n.f("Nalezeno %d míst ve %d schůzkách", hits.count, meetingsCount))
                     .font(.fig(14, .semibold))
                 Spacer(minLength: 8)
-                Text(L10n.t("Enter: odpověď z modelu"))
-                    .font(.fig(11))
-                    .foregroundStyle(.secondary)
+                Button {
+                    model.askAllMeetings(query)
+                    libraryDraft.text = ""
+                } label: {
+                    Label(L10n.t("Zeptat se ↵"), systemImage: "sparkles")
+                        .font(.fig(11, .semibold))
+                        .foregroundStyle(Theme.accentDeep)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isAskingLibrary)
+                .help(L10n.t("Odpověď z modelu z nalezených míst, s odkazy na ně"))
                 Button {
                     libraryDraft.text = ""
                 } label: {
@@ -1893,9 +1979,15 @@ struct MeetingsView: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 1))
     }
 
-    /// Answer to a question about all meetings: the question, the answer (scrolls when long), a close button.
+    /// Answer to a question about all meetings.
+    /// - The places it comes from show first, as soon as they are found (before the model answers): numbered,
+    ///   meeting, date, speaker and time, the line; a click opens the meeting there.
+    /// - The answer cites them as [n]; a click on [n] opens that place.
+    /// - Copy (answer with sources), earlier questions of this session to ask again, close.
     private var libraryAnswerCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let excerpts = model.libraryExcerpts
+        let meetingsCount = Set(excerpts.map(\.url)).count
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "sparkles")
                     .font(.system(size: 12, weight: .semibold))
@@ -1903,7 +1995,19 @@ struct MeetingsView: View {
                 Text(model.libraryQuestion)
                     .font(.fig(14, .semibold))
                     .lineLimit(2)
+                    .textSelection(.enabled)
                 Spacer(minLength: 8)
+                Button {
+                    model.copyLibraryAnswer()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.libraryAnswer.isEmpty)
+                .help(L10n.t("Kopírovat odpověď a zdroje"))
                 Button {
                     model.clearLibraryAnswer()
                 } label: {
@@ -1918,24 +2022,174 @@ struct MeetingsView: View {
             if model.isAskingLibrary {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(L10n.t("Hledám ve schůzkách…"))
+                    Text(excerpts.isEmpty
+                         ? L10n.t("Hledám ve schůzkách…")
+                         : L10n.f("Našel jsem %d míst ve %d schůzkách, píšu odpověď…", excerpts.count, meetingsCount))
                         .font(.fig(13))
                         .foregroundStyle(.secondary)
                 }
-            } else {
+            }
+            // Answer and sources scroll together, at most about 40 % of the column, so the open meeting keeps
+            // its room in a small window (review of 2026-12-16). A scroll view takes only the height it is
+            // given: the estimate of its content, up to that limit.
+            let showAnswer = !model.isAskingLibrary && !model.libraryAnswer.isEmpty
+            let shown = libraryDraft.showAllSources ? excerpts.count : min(4, excerpts.count)
+            let answerHeight = showAnswer
+                ? Self.textHeight(model.libraryAnswer, charactersPerLine: max(30, Int(libraryDraft.cardWidth / 7.6)),
+                                  lineHeight: 22, limit: .infinity) + 12
+                : 0
+            let sourcesHeight = excerpts.isEmpty ? 0 : CGFloat(shown) * 58 + 28
+            if answerHeight + sourcesHeight > 0 {
                 ScrollView {
-                    Text(.init(model.libraryAnswer))
-                        .font(.fig(14))
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if showAnswer {
+                            Text(Self.linkedAnswer(model.libraryAnswer, sources: excerpts.count))
+                                .font(.fig(14))
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .environment(\.openURL, OpenURLAction { url in
+                                    guard url.scheme == Self.sourceScheme, let number = Int(url.host ?? ""),
+                                          let excerpt = model.libraryExcerpts.first(where: { $0.number == number })
+                                    else { return .systemAction }
+                                    model.openLibraryExcerpt(excerpt)
+                                    return .handled
+                                })
+                        }
+                        if !excerpts.isEmpty {
+                            librarySources(excerpts)
+                        }
+                    }
                 }
-                .frame(maxHeight: 240)
+                .frame(height: min(answerHeight + sourcesHeight, libraryDraft.bodyLimit))
+            }
+            let earlier = model.libraryRecent.filter { $0 != model.libraryQuestion }.prefix(3)
+            if !earlier.isEmpty && !model.isAskingLibrary {
+                HStack(spacing: 6) {
+                    Text(L10n.t("Dříve:"))
+                        .font(.fig(11))
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(earlier), id: \.self) { question in
+                        Button {
+                            model.askAllMeetings(question)
+                        } label: {
+                            Text(question)
+                                .font(.fig(11))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("Zeptat se znovu"))
+                    }
+                }
             }
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.accent.opacity(0.08)))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.accent.opacity(0.2), lineWidth: 1))
+        .onGeometryChange(for: CGFloat.self) { $0.size.width - 28 } action: { libraryDraft.cardWidth = $0 }
+        .onChange(of: model.libraryQuestion) { libraryDraft.showAllSources = false }
+    }
+
+    /// Link scheme of the [n] citations in an answer.
+    static let sourceScheme = "dictum-zdroj"
+
+    /// The answer with each [n] (of `sources`) as a link to that source, in the accent colour.
+    static func linkedAnswer(_ answer: String, sources: Int) -> AttributedString {
+        // Each number its own link; a space after "!" so "![3]" is no Markdown image.
+        let markdown = answer.replacing(AppModel.citationPattern) { match in
+            let numbers = AppModel.citationNumbers(String(match.output.1)).filter { $0 >= 1 && $0 <= sources }
+            guard !numbers.isEmpty else { return String(match.output.0) }
+            return numbers.map { "[\\[\($0)\\]](\(sourceScheme)://\($0))" }.joined()
+        }.replacingOccurrences(of: "![\\[", with: "! [\\[")
+        var text = (try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(answer)
+        for run in text.runs where run.link != nil {
+            text[run.range].foregroundColor = Theme.accentDeep
+            text[run.range].font = .fig(12, .semibold)
+        }
+        return text
+    }
+
+    /// Numbered places of the answer: the first four, or all when opened.
+    private func librarySources(_ excerpts: [AppModel.LibraryExcerpt]) -> some View {
+        let shown = libraryDraft.showAllSources ? excerpts : Array(excerpts.prefix(4))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: L10n.language == "en" ? "en_US" : "cs_CZ")
+        formatter.dateFormat = "d. M. yyyy"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(model.libraryDirect ? L10n.f("Zdroje (%d)", excerpts.count)
+                                         : L10n.t("Nic přímo neodpovídá, beru shrnutí nejnovějších schůzek"))
+                    .font(.fig(11, .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if excerpts.count > 4 {
+                    Button(libraryDraft.showAllSources ? L10n.t("Méně") : L10n.f("Všechny (%d)", excerpts.count)) {
+                        libraryDraft.showAllSources.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.fig(11, .semibold))
+                    .foregroundStyle(Theme.accentDeep)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                    ForEach(shown) { excerpt in
+                        Button {
+                            model.openLibraryExcerpt(excerpt)
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("\(excerpt.number)")
+                                    .font(.fig(11, .semibold))
+                                    .foregroundStyle(Theme.accentDeep)
+                                    .frame(minWidth: 18)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Theme.accent.opacity(0.15)))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(excerpt.title)
+                                            .font(.fig(12, .semibold))
+                                            .lineLimit(1)
+                                        Text(formatter.string(from: excerpt.date))
+                                            .font(.fig(11))
+                                            .foregroundStyle(.secondary)
+                                        if !excerpt.isSummary {
+                                            Text("\(excerpt.speaker) \(excerpt.time)")
+                                                .font(.fig(11, .medium))
+                                                .foregroundStyle(TranscriptBubble.color(for: excerpt.speaker))
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(L10n.t("Souhrn"))
+                                                .font(.fig(11, .medium))
+                                                .foregroundStyle(Theme.accentDeep)
+                                        }
+                                    }
+                                    Text(excerpt.text)
+                                        .font(.fig(12))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("Otevřít schůzku na tomto místě"))
+                    }
+            }
+        }
+    }
+
+    /// Height of `text` wrapped at about `charactersPerLine`, at most `limit`.
+    static func textHeight(_ text: String, charactersPerLine: Int, lineHeight: CGFloat, limit: CGFloat) -> CGFloat {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + max(1, Int((Double($1.count) / Double(charactersPerLine)).rounded(.up))) }
+        return min(CGFloat(lines) * lineHeight + 6, limit)
     }
 
     private func teamsBanner(_ title: String) -> some View {
@@ -2133,6 +2387,14 @@ final class TranscriptFocus: ObservableObject {
 final class LibraryAskDraft: ObservableObject {
     static let shared = LibraryAskDraft()
     @Published var text = ""
+    /// The answer card lists all its sources, not just the first four.
+    @Published var showAllSources = false
+    /// Text width of the answer card and height of the detail column, measured, for the card's scroll heights.
+    @Published var cardWidth: CGFloat = 600
+    @Published var detailHeight: CGFloat = 600
+    /// Answer and sources together take at most about 40 % of the column (and 520 points), so the open meeting
+    /// keeps room in a small window (review of 2026-12-16).
+    var bodyLimit: CGFloat { max(140, min(520, detailHeight * 0.4)) }
 }
 
 /// Inline title editing of the open meeting.

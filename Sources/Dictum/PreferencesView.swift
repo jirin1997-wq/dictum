@@ -544,6 +544,10 @@ struct PreferencesView: View {
             Text(L10n.t("Jinak se po zjištění schůzky (Teams, Zoom, Webex, Google Meet v prohlížeči) objeví dotaz, jestli nahrávat. Při automatickém nahrávání informuj ostatní účastníky."))
                 .font(.fig(12))
                 .foregroundStyle(.secondary)
+            Toggle(L10n.t("Ukládat snímky sdílené obrazovky"), isOn: $model.captureSharedScreens)
+            Text(L10n.t("Během nahrávání schůzky v Teams nebo Zoomu uloží snímek, když někdo sdílí slidy, dokument nebo ukázku a obrazovka se na chvíli zastaví. Tvoje vlastní sdílení se nesnímá. Snímky jsou jen v tomto Macu, u přepisu; jejich text pomáhá souhrnu jen u místního modelu."))
+                .font(.fig(12))
+                .foregroundStyle(.secondary)
         }
     }
 

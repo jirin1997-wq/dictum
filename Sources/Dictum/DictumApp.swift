@@ -20,6 +20,23 @@ struct DictumApp: App {
         if ProcessInfo.processInfo.environment["DICTUM_SELFTEST"] == "1" {
             exit(SelfTest.run())
         }
+        // Shared-screen check on saved pictures: DICTUM_SCREEN_CHECK=a.jpg:b.png prints what each reads and whether it
+        // would be kept as a shared screen (ScreenPick). Reads only the given files.
+        if let paths = ProcessInfo.processInfo.environment["DICTUM_SCREEN_CHECK"] {
+            Task { @MainActor in
+                for path in paths.split(separator: ":").map(String.init) {
+                    guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { print("\(path): nelze načíst"); continue }
+                    let started = Date()
+                    let text = await ScreenWatch.readStage(image)
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    let words = ScreenPick.words(text).count
+                    print("\(URL(fileURLWithPath: path).lastPathComponent): obsah=\(ScreenPick.isContent(text, names: [])) slov=\(words) ocr=\(ms) ms \(image.width)x\(image.height)")
+                }
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
         // Whole video pipeline on one YouTube link into a temporary root, JSON report, exit (see VideoHarness.swift).
         if let link = ProcessInfo.processInfo.environment["DICTUM_VIDEO_TEST"] {
             Task { @MainActor in
@@ -145,6 +162,57 @@ struct DictumApp: App {
             print("suggestions: \(SpeakerNaming.suggestions(lines: lines, participants: TeamsParticipants.load(for: url), owner: NSFullUserName()))")
             if ProcessInfo.processInfo.environment["DICTUM_CLEANUP_PREVIEW_TEXT"] == "1" { print(cleaned.text) }
             exit(0)
+        }
+        // Read only: retrieval check over the saved meetings. DICTUM_LIBRARY_EVAL=<file>, one case per line:
+        // question<TAB>expected text|other expected text. Prints the number of the first excerpt with any of them.
+        if let path = ProcessInfo.processInfo.environment["DICTUM_LIBRARY_EVAL"] {
+            Task { @MainActor in
+                let model = AppModel()
+                model.refreshMeetings()
+                let cases = ((try? String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)) ?? "")
+                    .split(separator: "\n").map { $0.split(separator: "\t").map(String.init) }.filter { $0.count == 2 }
+                var found = 0
+                for item in cases {
+                    let start = Date()
+                    let prepared = model.libraryRequest(for: item[0])
+                    let wanted = item[1].split(separator: "|").map { MeetingSearch.words(String($0)).joined(separator: " ") }
+                    func has(_ text: String) -> Bool {
+                        let folded = MeetingSearch.words(text).joined(separator: " ")
+                        return wanted.contains { folded.contains($0) }
+                    }
+                    let rank = prepared.context.excerpts.first { has($0.text) }?.number
+                    let inContext = has(prepared.user)
+                    if rank != nil || inContext { found += 1 }
+                    print(String(format: "%@ výpis=%@ kontext=%@ výpisů=%d schůzek=%d znaků=%d %.0f ms · %@",
+                                 rank != nil ? "OK " : (inContext ? "ctx" : "MISS"), rank.map(String.init) ?? "-",
+                                 inContext ? "ano" : "ne", prepared.context.excerpts.count,
+                                 Set(prepared.context.excerpts.map(\.url)).count, prepared.user.count,
+                                 Date().timeIntervalSince(start) * 1000, item[0]))
+                }
+                print("nalezeno \(found)/\(cases.count)")
+                exit(0)
+            }
+            RunLoop.main.run()
+        }
+        // Read only: what a question about all meetings sends (DICTUM_LIBRARY_ASK=<question>), and with
+        // DICTUM_LIBRARY_ANSWER=1 the model's answer, exactly as the question box under the meeting list does.
+        if let question = ProcessInfo.processInfo.environment["DICTUM_LIBRARY_ASK"] {
+            Task { @MainActor in
+                let model = AppModel()
+                model.refreshMeetings()
+                let prepared = model.libraryRequest(for: question)
+                print("MEETINGS \(model.meetings.count), CONTEXT \(prepared.user.count) znaků, VÝPISŮ \(prepared.context.excerpts.count)")
+                print(prepared.user)
+                if ProcessInfo.processInfo.environment["DICTUM_LIBRARY_ANSWER"] == "1" {
+                    let start = Date()
+                    let reply = (try? await LanguageModel.send(system: prepared.system, user: prepared.user, maxTokens: 1_500,
+                                                               temperature: 0.1)) ?? "-"
+                    print("\nANSWER (\(Int(Date().timeIntervalSince(start))) s):\n"
+                          + AppModel.cleanedLibraryAnswer(reply, excerpts: prepared.context.excerpts.count))
+                }
+                exit(0)
+            }
+            RunLoop.main.run()
         }
         // Read only: the name a meeting would get from its saved summary (MeetingTitles), next to its current name.
         // Read only: the answer to DICTUM_ASK_QUESTION about one meeting, with the same instructions as the app.

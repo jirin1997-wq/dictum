@@ -94,6 +94,20 @@ a aplikace v 16:11 spadla.
    schůzce určí mluvčí zpřesnění. Pokud `diarizace … s` tvoří velkou část minuty, lze živou diarizaci druhé strany
    vypnout úplně (nebo ji pouštět jen na každý druhý úsek) a popisky nechat na zpřesnění.
 
+## Snímky sdílené obrazovky (od 16. 12. 2026)
+
+Během nahrávání `ScreenWatch` (MeetingScreens.swift) každé 2 s vezme okno hovoru (Teams, Zoom) zmenšené na 320 px
+a porovná ho s minulým vzorkem (64×36 bodů, stejné prahy jako u slidů videí). Text čte (Vision, asi 100 ms na
+snímek 1080p) jen když se obrazovka zastavila na něčem novém; plný snímek uloží jen když na něm je text, který
+nejsou jména lidí. Nejvýš jeden snímek za 8 s a 150 za schůzku. Horký Mac nebo úsporný režim: jen každý třetí
+vzorek. Seznam oken se obnovuje každých 10 s. Přehled za schůzku je v logu:
+
+```
+grep "\[obrazovka\]" ~/Library/Application\ Support/Dictum/diagnostics.log | tail -n 20
+```
+
+Řádek `konec: vzorků N, čteno N, odmítnuto N, uloženo N` ukáže, kolikrát se četl text a kolik snímků zůstalo.
+
 ## Jak to sledovat
 
 ```

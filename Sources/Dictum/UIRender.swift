@@ -47,6 +47,14 @@ enum UIRender {
                 case "summary": MeetingDetailTab.shared.select(.summary, for: meeting.url)
                 default: break
                 }
+                // DICTUM_RENDER_LIBRARY_ASK=<question> shows the answer card with its real sources, the answer from
+                // DICTUM_RENDER_LIBRARY_ANSWER (or "asking" while it is written).
+                if let question = ProcessInfo.processInfo.environment["DICTUM_RENDER_LIBRARY_ASK"] {
+                    let answer = ProcessInfo.processInfo.environment["DICTUM_RENDER_LIBRARY_ANSWER"] ?? ""
+                    model.previewLibraryAnswer(question: question, answer: answer, asking: answer == "asking",
+                                               earlier: ["kdo pustil loyalty welcome", "kde se používá path optimizer"])
+                    if ProcessInfo.processInfo.environment["DICTUM_RENDER_ALL_SOURCES"] == "1" { LibraryAskDraft.shared.showAllSources = true }
+                }
                 // DICTUM_RENDER_LIBRARY_QUERY=<text> types that into the search under the meeting list.
                 if let query = ProcessInfo.processInfo.environment["DICTUM_RENDER_LIBRARY_QUERY"] {
                     LibraryAskDraft.shared.text = query
@@ -324,6 +332,52 @@ enum UIRender {
                 SpeakerNameDrafts.shared.editing = "chip:Tomáš Krejčí"
                 SpeakerPickerState.shared.highlight = 0
                 part = AnyView(MeetingsView(model: model))
+            // A made-up meeting with two shared-screen screenshots between its lines (temporary folder only).
+            case "meeting-screens":
+                let folder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                    .appendingPathComponent("dictum-render-screens-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let url = folder.appendingPathComponent("schuzka-2026-12-16_10-00 Render.md")
+                let transcript = """
+                # Výsledky kampaně · 16. 12. 2026 10:00
+
+                **Tomáš Krejčí** _00:04_: Nasdílím vám prezentaci s výsledky.
+
+                **Tomáš Krejčí** _00:15_: Tady je přehled za čtvrté čtvrtletí, otevíranost 41 procent.
+
+                **Já** _00:31_: A jak si vedl newsletter?
+
+                **Simona Horáková** _00:48_: Proklik šest procent, to je nejvíc za rok.
+
+                **Tomáš Krejčí** _01:05_: Další slide ukazuje plán na leden.
+
+                **Já** _01:20_: Super, pošlu to dál.
+
+                """
+                try? transcript.write(to: url, atomically: true, encoding: .utf8)
+                let slides: [(String, [String], Double)] = [
+                    ("Výsledky kampaně Q4", ["Otevíranost e-mailů: 41 %", "Proklik newsletteru: 6 %", "Nové registrace: 1 240"], 12),
+                    ("Plán na leden", ["Zimní kampaň od 8. 1.", "Nový newsletter pro firmy", "Rozpočet beze změny"], 63)
+                ]
+                var list: [MeetingScreen] = []
+                for (number, slide) in slides.enumerated() {
+                    let name = MeetingScreens.fileName(number: number + 1, t: slide.2)
+                    try? FileManager.default.createDirectory(at: MeetingScreens.folder(for: url), withIntermediateDirectories: true)
+                    if let image = Self.renderSlide(title: slide.0, lines: slide.1) {
+                        try? VideoAnalysis.writeJPEG(image, to: MeetingScreens.folder(for: url).appendingPathComponent(name))
+                    }
+                    list.append(MeetingScreen(file: name, time: VideoTime.clock(slide.2), t: slide.2,
+                                              ocrText: ([slide.0] + slide.1).joined(separator: "\n"), source: "teams"))
+                }
+                try? MeetingScreens.save(list, for: url)
+                let meeting = AppModel.MeetingFile(url: url, date: Date(), heading: "Výsledky kampaně")
+                if env["DICTUM_RENDER_DARK"] != "1" { app.appearance = NSAppearance(named: .aqua) }
+                model.previewModelReady()
+                model.meetings = [meeting]
+                model.section = .meetings
+                model.selected = meeting
+                MeetingDetailTab.shared.select(.transcript, for: url)
+                part = AnyView(MeetingsView(model: model))
             // The feedback sheet with sample text, on the window canvas as a sheet would sit.
             case "feedback":
                 let draft = FeedbackDraft.shared
@@ -495,5 +549,29 @@ enum UIRender {
             }
         }
         return records
+    }
+}
+
+extension UIRender {
+    /// A made-up slide for the render harness: a title and bullet lines on white, 1280×720.
+    static func renderSlide(title: String, lines: [String]) -> CGImage? {
+        let size = NSSize(width: 1280, height: 720)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1280, pixelsHigh: 720, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: size).fill()
+        NSColor(calibratedRed: 0.05, green: 0.23, blue: 0.18, alpha: 1).setFill()
+        NSRect(x: 0, y: 640, width: 1280, height: 80).fill()
+        (title as NSString).draw(at: NSPoint(x: 64, y: 520), withAttributes: [
+            .font: NSFont.boldSystemFont(ofSize: 60), .foregroundColor: NSColor.black])
+        for (index, line) in lines.enumerated() {
+            ("•  " + line as NSString).draw(at: NSPoint(x: 80, y: 400 - CGFloat(index) * 90), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 40), .foregroundColor: NSColor.darkGray])
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage
     }
 }

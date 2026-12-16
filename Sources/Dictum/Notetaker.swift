@@ -27,6 +27,8 @@ final class Notetaker {
     let diarizer: SpeakerDiarizer
     private var timer: Timer?
     private var startedAt: Date?
+    /// When the current recording started: t = 0 of its transcript lines (a moment after the microphone opened).
+    var recordingStartedAt: Date? { startedAt }
     private var lastFlushOffset: TimeInterval = 0
     private var outputURL: URL?
     private var meetingTitle: String?

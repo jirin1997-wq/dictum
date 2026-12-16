@@ -123,8 +123,12 @@ enum MeetingSummarizer {
     }
 
     /// `pause` runs before every model request (videos: waits while a recording or dictation runs).
+    /// `screenText`: text read from the screens shared in the meeting (`MeetingScreens.summaryText`). It goes to the
+    /// final request under its own heading, never as the user's notes, and only to a local model (never Claude or an
+    /// Ollama cloud model).
     static func summarize(transcript: String, notes: String, participants: [String] = [],
-                          subject: Subject = .meeting, pause: (() async throws -> Void)? = nil) async throws -> String {
+                          subject: Subject = .meeting, screenText: String = "",
+                          pause: (() async throws -> Void)? = nil) async throws -> String {
         let video = subject == .video
         let final = video ? videoFinalInstructions : finalInstructions
         let finalEnd = video ? videoFinalReminder : finalReminder
@@ -147,18 +151,34 @@ enum MeetingSummarizer {
             let lines = modelLines(transcript)
             guard !lines.isEmpty else { throw Failure.tooShort }
             let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notesPart = trimmedNotes.isEmpty ? "" : (video ? "\n\n" : "\n\nMoje poznámky:\n") + trimmedNotes
+            // Text of colleagues' shared screens stays on the Mac: sent to the local model only, like videos.
+            let screensLocal = provider(for: .video, available: LanguageModel.provider) != nil
+            let trimmedScreens = video || !screensLocal ? "" : screenText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let screensPart = trimmedScreens.isEmpty ? ""
+                : "\n\nText ze sdílené obrazovky (snímky během schůzky, doplněk k řeči; přesná čísla a názvy opiš z něj, "
+                    + "nejsou to poznámky uživatele):\n" + trimmedScreens
+            let notesPart = (trimmedNotes.isEmpty ? "" : (video ? "\n\n" : "\n\nMoje poznámky:\n") + trimmedNotes) + screensPart
             // One request whenever the meeting fits (review of 2026-11-30: one pass named topics and owners far better
             // than parts merged afterwards); longer meetings go in even parts.
             let total = lines.reduce(0) { $0 + $1.count + 1 }
             let chunks = LanguageModel.summaryChunkLimit.map { limit in
                 total <= OllamaConnector.summarySinglePassLimit ? [lines] : chunked(lines, limit: evenLimit(lines, limit: limit))
             } ?? [lines]
+            // Not the screen text: names on call tiles would count as said in the meeting.
             let evidence = Evidence(lines: speech, participants: participants, notes: trimmedNotes)
             // A video's requests go to the local model only (see `provider(for:available:)`).
             func ask(_ system: String, _ user: String, maxTokens: Int) async throws -> String {
                 try await pause?()
                 if video { return try await OllamaConnector.send(system: system, user: user, maxTokens: maxTokens, temperature: 0.2) }
+                // Screen text only to the local model, checked right before sending (the model may have changed
+                // while the parts were summarized); otherwise the request goes without it.
+                if !screensPart.isEmpty, user.contains(screensPart) {
+                    if provider(for: .video, available: LanguageModel.provider) == .ollama {
+                        return try await OllamaConnector.send(system: system, user: user, maxTokens: maxTokens, temperature: 0.2)
+                    }
+                    let without = user.replacingOccurrences(of: screensPart, with: "")
+                    return try await LanguageModel.send(system: system, user: without, maxTokens: maxTokens, temperature: 0.2)
+                }
                 return try await LanguageModel.send(system: system, user: user, maxTokens: maxTokens, temperature: 0.2)
             }
             func finish(_ answer: String) -> String {
